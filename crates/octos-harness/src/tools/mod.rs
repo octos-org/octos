@@ -1,7 +1,15 @@
 use std::{
     path::Path,
+    sync::Arc,
     time::{Duration, Instant},
 };
+
+pub(crate) mod file_cache;
+pub(crate) mod plan;
+pub(crate) mod spill;
+pub(crate) mod web;
+
+use file_cache::{FileStamp, FileStateCache};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use eyre::{Result, bail, eyre};
@@ -67,7 +75,7 @@ pub(crate) fn specs(allowed: Option<&[String]>, child: bool) -> Vec<ToolSpec> {
     let mut tools = vec![
         spec(
             "exec_command",
-            "Run a shell command in the workspace and wait for it to finish (default 120s, up to 600s). Use timeout_ms for a hard deadline in milliseconds (minimum 1000, e.g. 60000 for 60s), yield_time_ms to yield early in milliseconds with job_id, background=true for a long-running daemon, or job_id (optionally cancel=true) to poll/stop an existing job.",
+            "Run a shell command in the workspace and wait for it to finish (default 120s, up to 600s). Use timeout_ms for a hard deadline in milliseconds (minimum 1000, e.g. 60000 for 60s), yield_time_ms to yield early in milliseconds with job_id, background=true for a long-running daemon, tty=true to launch an interactive PTY session (interacted with via `write_stdin`), or job_id (optionally cancel=true) to poll/stop an existing job.",
             &[],
             json!({
                 "cmd": string,
@@ -83,8 +91,23 @@ pub(crate) fn specs(allowed: Option<&[String]>, child: bool) -> Vec<ToolSpec> {
                     "description": "Hard deadline in milliseconds (minimum 1000 for new commands, e.g. 60000 for 60s, 300000 for 5m)."
                 },
                 "background": boolean,
+                "tty": boolean,
+                "cols": int,
+                "rows": int,
                 "job_id": int,
                 "cancel": boolean
+            }),
+        ),
+        spec(
+            "write_stdin",
+            "Send characters (or poll output / close) on an interactive PTY session created by `exec_command(tty=true)`. Include trailing `\\n` to submit lines, or `\\u0003` (Ctrl-C) / `\\u0004` (Ctrl-D).",
+            &["session_id"],
+            json!({
+                "session_id": int,
+                "chars": string,
+                "yield_time_ms": int,
+                "max_output_chars": int,
+                "close": boolean
             }),
         ),
         spec(
@@ -134,16 +157,93 @@ pub(crate) fn specs(allowed: Option<&[String]>, child: bool) -> Vec<ToolSpec> {
             &[],
             json!({"pattern":string,"glob":string,"path":string,"limit":int,"literal":boolean}),
         ),
+        spec(
+            "web_fetch",
+            "Fetch an external http(s) URL through Octos's SSRF-safe DNS-pinned client and extract clean markdown, plain text, or raw content. Rejects loopback, private, and link-local hosts.",
+            &["url"],
+            json!({
+                "url": string,
+                "max_chars": {
+                    "type": "integer",
+                    "minimum": 256,
+                    "maximum": 120000
+                },
+                "extract_mode": {
+                    "type": "string",
+                    "enum": ["markdown", "text", "raw"]
+                }
+            }),
+        ),
+        spec(
+            "web_search",
+            "Search the web for documentation, references, or current facts through Octos's SSRF-safe HTTP client. Returns titles, URLs, and snippets.",
+            &["query"],
+            json!({
+                "query": string,
+                "max_results": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 10
+                }
+            }),
+        ),
     ];
     if !child {
         tools.push(spec(
             "subagent",
-            "Delegate a focused task to a separate model context in this workspace. Optionally specify `role` (propagated to MCP servers as host-enforced identity) and `tools` (tool allowlist).",
+            "Delegate a focused task to a separate model context in this workspace (`max_depth = 1`; only the closing answer is returned). Choose `role` (`explorer` read-only default low effort, `reviewer` read-only default high effort, `worker` full workspace access, or a custom MCP role), `context` (`fresh` default or `fork` to branch from parent history/OASP KV prefix), optional `anchor_id` (tenant-verified OASP semantic anchor), optional `effort` (`off|low|medium|high|max`), optional `model` (configured route model), optional `tools` allowlist, and optional `max_calls`.",
             &["task"],
             json!({
                 "task": string,
                 "role": string,
-                "tools": { "type": "array", "items": string }
+                "context": {
+                    "type": "string",
+                    "enum": ["fresh", "fork"]
+                },
+                "anchor_id": string,
+                "effort": {
+                    "type": "string",
+                    "enum": ["off", "low", "medium", "high", "max"]
+                },
+                "model": string,
+                "tools": { "type": "array", "items": string },
+                "max_calls": int
+            }),
+        ));
+        tools.push(spec(
+            "subagent_batch",
+            "Run multiple independent sub-agent tasks concurrently (up to 6 parallel) in an OASP correlated work group (`straggler_boost`), supporting `policy`: `all`, `race` (stop remaining once 1 succeeds), or `quorum` (stop remaining once `quorum` succeed). Each task may set `role`, `context`, `anchor_id`, `effort`, `model`, `tools`, and `max_calls`. Only closing answers are returned.",
+            &["tasks"],
+            json!({
+                "tasks": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "task": string,
+                            "role": string,
+                            "context": {
+                                "type": "string",
+                                "enum": ["fresh", "fork"]
+                            },
+                            "anchor_id": string,
+                            "effort": {
+                                "type": "string",
+                                "enum": ["off", "low", "medium", "high", "max"]
+                            },
+                            "model": string,
+                            "tools": { "type": "array", "items": string },
+                            "max_calls": int
+                        },
+                        "required": ["task"]
+                    }
+                },
+                "policy": {
+                    "type": "string",
+                    "enum": ["all", "race", "quorum"]
+                },
+                "quorum": int,
+                "max_concurrency": int
             }),
         ));
     }
@@ -161,26 +261,86 @@ fn spec(name: &str, description: &str, required: &[&str], properties: Value) -> 
     }
 }
 
-pub(crate) fn workflow_run_spec(drivers: &[String]) -> ToolSpec {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WorkflowDriverInfo {
+    pub(crate) server: String,
+    pub(crate) workflows: Vec<String>,
+    pub(crate) description: String,
+}
+
+pub(crate) fn workflow_run_spec(drivers: &[WorkflowDriverInfo]) -> ToolSpec {
+    let driver_names: Vec<&str> = drivers.iter().map(|d| d.server.as_str()).collect();
+    let mut all_workflows: Vec<&str> = Vec::new();
+    let mut summary_lines: Vec<String> = Vec::new();
+    for d in drivers {
+        for w in &d.workflows {
+            if !all_workflows.contains(&w.as_str()) {
+                all_workflows.push(w.as_str());
+            }
+        }
+        let desc = d.description.trim();
+        let brief = if desc.chars().count() > 220 {
+            let head: String = desc.chars().take(220).collect();
+            format!("{head}…")
+        } else {
+            desc.to_string()
+        };
+        if d.workflows.is_empty() {
+            if brief.is_empty() {
+                summary_lines.push(format!("- {}", d.server));
+            } else {
+                summary_lines.push(format!("- {}: {brief}", d.server));
+            }
+        } else if brief.is_empty() {
+            summary_lines.push(format!("- {} [{}]", d.server, d.workflows.join(", ")));
+        } else {
+            summary_lines.push(format!(
+                "- {} [{}]: {brief}",
+                d.server,
+                d.workflows.join(", ")
+            ));
+        }
+    }
+    let tool_desc = if summary_lines.is_empty() {
+        "Run a multi-role workflow driven by a connected MCP workflow driver (prepare -> parallel/serial isolated worker turns with host-enforced role identities and tool confinement -> finalize).".to_string()
+    } else {
+        format!(
+            "Run a multi-role workflow (prepare -> isolated worker turns -> finalize). Prefer this over manual tool loops when a connected workflow fits the task. Use the finalized result to answer the user directly or perform any remaining requested actions.\nConnected workflow drivers:\n{}",
+            summary_lines.join("\n")
+        )
+    };
+    let workflow_desc = if all_workflows.is_empty() {
+        "Workflow kind handled by the driver (as documented by the installed skill).".to_string()
+    } else {
+        format!(
+            "Workflow kind handled by the driver (available: {}; read the matching SKILL.md for exact input fields).",
+            all_workflows.join(", ")
+        )
+    };
     spec(
         "workflow_run",
-        "Run a verified multi-role workflow driven by a connected MCP workflow driver (prepare -> parallel/serial isolated worker turns with host-enforced role identities and tool confinement -> finalize).",
-        &["workflow", "input"],
+        &tool_desc,
+        &["workflow", "input", "next"],
         json!({
             "driver": {
                 "type": "string",
                 "description": format!(
                     "MCP server name exposing workflow_driver (available: {}; optional when only one driver is connected).",
-                    drivers.join(", ")
+                    driver_names.join(", ")
                 )
             },
             "workflow": {
                 "type": "string",
-                "description": "Workflow kind handled by the driver (as documented by the installed skill)."
+                "description": workflow_desc
             },
             "input": {
                 "type": "object",
                 "description": "Workflow-specific input payload passed to op=prepare."
+            },
+            "next": {
+                "type": "string",
+                "enum": ["reply", "continue"],
+                "description": "What should happen after successful delivery? Choose reply for the final requested deliverable, including when answering, summarizing or citing its contents in chat. Choose continue only if the user requested another action requiring tools after this workflow."
             },
             "max_rounds": {
                 "type": "integer",
@@ -327,18 +487,25 @@ fn parse_optional_bool(value: Option<&Value>, field: &str) -> Result<bool> {
     }
 }
 
+/// Polling an existing job may legitimately return the same status many times.
+pub(crate) fn is_job_poll(call: &ToolCall) -> bool {
+    call.name == "exec_command"
+        && call
+            .arguments
+            .get("job_id")
+            .and_then(Value::as_u64)
+            .is_some()
+        && call.arguments.get("cmd").is_none()
+        && call.arguments.get("command").is_none()
+        && call.arguments.get("cancel") != Some(&Value::Bool(true))
+        && call.arguments.get("kill") != Some(&Value::Bool(true))
+}
+
 pub(crate) fn read_only(call: &ToolCall) -> bool {
-    matches!(call.name.as_str(), "read_file" | "search")
-        || (call.name == "exec_command"
-            && call
-                .arguments
-                .get("job_id")
-                .and_then(Value::as_u64)
-                .is_some()
-            && call.arguments.get("cmd").is_none()
-            && call.arguments.get("command").is_none()
-            && call.arguments.get("cancel") != Some(&Value::Bool(true))
-            && call.arguments.get("kill") != Some(&Value::Bool(true)))
+    matches!(
+        call.name.as_str(),
+        "read_file" | "search" | "web_fetch" | "web_search"
+    ) || is_job_poll(call)
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -380,7 +547,78 @@ pub(crate) async fn run_with_policy(
     unrestricted_host: bool,
     images: bool,
 ) -> Result<Output> {
+    run_with_policy_and_cache(
+        workspace,
+        commands,
+        call,
+        confined,
+        unrestricted_host,
+        images,
+        None,
+    )
+    .await
+}
+
+pub(crate) async fn run_with_policy_and_cache(
+    workspace: &Workspace,
+    commands: &Commands,
+    call: &ToolCall,
+    confined: bool,
+    unrestricted_host: bool,
+    images: bool,
+    file_cache: Option<Arc<FileStateCache>>,
+) -> Result<Output> {
+    run_with_policy_and_network(
+        workspace,
+        commands,
+        call,
+        confined,
+        unrestricted_host,
+        &[],
+        images,
+        file_cache,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_with_policy_and_network(
+    workspace: &Workspace,
+    commands: &Commands,
+    call: &ToolCall,
+    confined: bool,
+    unrestricted_host: bool,
+    sandbox_network_allowlist: &[String],
+    images: bool,
+    file_cache: Option<Arc<FileStateCache>>,
+) -> Result<Output> {
     let args = &call.arguments;
+    if call.name == "web_fetch" {
+        return web::run_web_fetch(args).await;
+    }
+    if call.name == "web_search" {
+        return web::run_web_search(args).await;
+    }
+    if call.name == "write_stdin" {
+        let session_id = args["session_id"]
+            .as_u64()
+            .ok_or_else(|| eyre!("write_stdin requires a non-negative integer `session_id`"))?;
+        let chars = args["chars"].as_str();
+        let yield_wait = parse_ms_arg(args, "yield_time_ms")?
+            .map(Duration::from_millis)
+            .unwrap_or(crate::exec::pty::DEFAULT_WRITE_YIELD)
+            .min(crate::exec::pty::MAX_PTY_YIELD);
+        let max_output_chars = args["max_output_chars"]
+            .as_u64()
+            .and_then(|v| usize::try_from(v).ok());
+        let close = args["close"].as_bool().unwrap_or(false);
+        let (text, is_err) = commands
+            .write_stdin(session_id, chars, yield_wait, max_output_chars, close)
+            .await?;
+        let mut output = Output::text(text);
+        output.is_error = is_err;
+        return Ok(output);
+    }
     if call.name == "exec_command" {
         let cancel_job = args.get("cancel") == Some(&Value::Bool(true))
             || args.get("kill") == Some(&Value::Bool(true));
@@ -443,36 +681,65 @@ pub(crate) async fn run_with_policy(
             let confine_cwd = confined || !unrestricted_host;
             let cwd = resolve_exec_cwd(workspace, raw_cwd, confine_cwd)?;
             let background = args["background"].as_bool().unwrap_or(false);
-            let deadline = timeout_arg
-                .map(|ms| Duration::from_millis(ms).min(MAX_DEADLINE))
-                .unwrap_or(DEFAULT_DEADLINE);
-            let wait = if let Some(yield_ms) = yield_arg
-                && timeout_arg != Some(yield_ms)
-            {
-                Duration::from_millis(yield_ms).min(MAX_WAIT)
-            } else if timeout_arg.is_some() {
-                if deadline <= MAX_WAIT {
-                    // Wait slightly past deadline so the process-group kill & reap finishes
-                    // cleanly and reports `Exit: time limit exceeded` rather than racing into yield.
-                    deadline.saturating_add(Duration::from_secs(3))
-                } else {
-                    MAX_WAIT
-                }
+            if args["tty"].as_bool().unwrap_or(false) {
+                let cols = args["cols"]
+                    .as_u64()
+                    .and_then(|v| u16::try_from(v).ok())
+                    .unwrap_or(120);
+                let rows = args["rows"]
+                    .as_u64()
+                    .and_then(|v| u16::try_from(v).ok())
+                    .unwrap_or(32);
+                let pty_wait = yield_arg
+                    .map(Duration::from_millis)
+                    .unwrap_or(crate::exec::pty::DEFAULT_PTY_YIELD)
+                    .min(crate::exec::pty::MAX_PTY_YIELD);
+                commands
+                    .spawn_pty(
+                        cmd,
+                        workspace.root(),
+                        &cwd,
+                        confined,
+                        unrestricted_host,
+                        cols,
+                        rows,
+                        pty_wait,
+                        background,
+                    )
+                    .await?
             } else {
-                DEFAULT_WAIT
-            };
-            commands
-                .exec_with_policy(
-                    cmd,
-                    workspace.root(),
-                    &cwd,
-                    confined,
-                    unrestricted_host,
-                    wait,
-                    deadline,
-                    background,
-                )
-                .await?
+                let deadline = timeout_arg
+                    .map(|ms| Duration::from_millis(ms).min(MAX_DEADLINE))
+                    .unwrap_or(DEFAULT_DEADLINE);
+                let wait = if let Some(yield_ms) = yield_arg
+                    && timeout_arg != Some(yield_ms)
+                {
+                    Duration::from_millis(yield_ms).min(MAX_WAIT)
+                } else if timeout_arg.is_some() {
+                    if deadline <= MAX_WAIT {
+                        // Wait slightly past deadline so the process-group kill & reap finishes
+                        // cleanly and reports `Exit: time limit exceeded` rather than racing into yield.
+                        deadline.saturating_add(Duration::from_secs(3))
+                    } else {
+                        MAX_WAIT
+                    }
+                } else {
+                    DEFAULT_WAIT
+                };
+                commands
+                    .exec_with_policy_and_network(
+                        cmd,
+                        workspace.root(),
+                        &cwd,
+                        confined,
+                        unrestricted_host,
+                        sandbox_network_allowlist,
+                        wait,
+                        deadline,
+                        background,
+                    )
+                    .await?
+            }
         };
         let mut output = Output::text(text);
         output.is_error = error;
@@ -494,6 +761,7 @@ pub(crate) async fn run_with_policy(
                 path.ok_or_else(|| eyre!("path is required"))?,
                 confined,
                 images,
+                file_cache.as_deref(),
             ),
             "write_file" => {
                 let path = path.ok_or_else(|| eyre!("path is required"))?;
@@ -503,29 +771,50 @@ pub(crate) async fn run_with_policy(
                     true,
                     false,
                 )?;
+                if let Some(cache) = file_cache.as_deref()
+                    && let Ok(canon) = resolve_cache_path(&workspace, path)
+                {
+                    cache.invalidate_path(&canon);
+                }
                 Ok(Output::text(format!("Wrote {path}")))
             }
-            "edit_file" => edit_file(
-                &workspace,
-                args,
-                path.ok_or_else(|| eyre!("path is required"))?,
-                confined,
-            ),
+            "edit_file" => {
+                let p = path.ok_or_else(|| eyre!("path is required"))?;
+                let res = edit_file(&workspace, args, p, confined)?;
+                if let Some(cache) = file_cache.as_deref()
+                    && let Ok(canon) = resolve_cache_path(&workspace, p)
+                {
+                    cache.invalidate_path(&canon);
+                }
+                Ok(res)
+            }
             "apply_patch" => {
                 let body = args["patch"]
                     .as_str()
                     .or_else(|| args["diff"].as_str())
                     .or_else(|| args["input"].as_str())
                     .ok_or_else(|| eyre!("patch is required"))?;
-                Ok(Output::text(patch::apply(
-                    &workspace, path, body, confined,
-                )?))
+                let applied = patch::apply(&workspace, path, body, confined)?;
+                if let Some(cache) = file_cache.as_deref() {
+                    cache.clear();
+                }
+                Ok(Output::text(applied))
             }
             "search" => search(&workspace, args, path, confined),
             _ => Err(eyre!("unknown tool: {name}")),
         }
     })
     .await
+}
+
+fn resolve_cache_path(workspace: &Workspace, raw: &str) -> Result<std::path::PathBuf> {
+    let p = Path::new(raw);
+    let candidate = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        workspace.root().join(p)
+    };
+    Ok(candidate.canonicalize()?)
 }
 
 fn resolve_exec_cwd(
@@ -717,12 +1006,28 @@ fn read_file(
     path: &str,
     confined: bool,
     images: bool,
+    file_cache: Option<&FileStateCache>,
 ) -> Result<Output> {
     let file = workspace.locate_read(Path::new(path), confined)?;
     if file.is_dir()? {
         return Ok(Output::text(file.list()?));
     }
-    let bytes = file.read()?;
+    let offset = args["offset"].as_u64().unwrap_or(1).max(1) as usize - 1;
+    let limit = args["limit"]
+        .as_u64()
+        .unwrap_or(DEFAULT_READ_LIMIT)
+        .clamp(1, 2000) as usize;
+    let canonical_path = resolve_cache_path(workspace, path).ok();
+    if let (Some(cache), Some(canon)) = (file_cache, canonical_path.as_deref())
+        && let Ok(Some(meta)) = file.file_metadata()
+    {
+        let stamp = FileStamp::from_metadata(&meta);
+        if let Some(stub) = cache.check_unchanged(canon, path, offset, limit, stamp) {
+            return Ok(Output::text(stub));
+        }
+    }
+    let (bytes, meta) = file.read_with_metadata()?;
+    let stamp = FileStamp::from_metadata(&meta);
     let mime = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         Some("image/png")
     } else if bytes.starts_with(b"\xff\xd8\xff") {
@@ -753,11 +1058,6 @@ fn read_file(
     }
     let text = String::from_utf8_lossy(&bytes);
     let total_lines = text.lines().count();
-    let offset = args["offset"].as_u64().unwrap_or(1).max(1) as usize - 1;
-    let limit = args["limit"]
-        .as_u64()
-        .unwrap_or(DEFAULT_READ_LIMIT)
-        .clamp(1, 2000) as usize;
     if total_lines > 0 && offset >= total_lines {
         return Ok(Output::text(format!(
             "[offset {} is past end of file ({total_lines} lines total)]\n",
@@ -792,6 +1092,20 @@ fn read_file(
         shown += 1;
     }
     let shown_end = offset + shown;
+    if let (Some(cache), Some(canon)) = (file_cache, canonical_path)
+        && shown > 0
+    {
+        cache.record_read(
+            canon,
+            offset,
+            limit,
+            stamp,
+            total_lines,
+            offset + 1,
+            shown_end,
+            out.len(),
+        );
+    }
     if shown_end < total_lines {
         let cap_note = if byte_capped { " (byte budget)" } else { "" };
         out.push_str(&format!(
@@ -981,641 +1295,4 @@ fn search(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn exec_call(arguments: Value) -> ToolCall {
-        ToolCall {
-            id: "c1".into(),
-            name: "exec_command".into(),
-            arguments,
-            signature: None,
-            invalid_arguments: false,
-        }
-    }
-
-    #[test]
-    fn exec_command_read_only_rejects_null_job_id_and_cmd_smuggling() {
-        assert!(read_only(&exec_call(json!({"job_id": 1}))));
-        assert!(read_only(&exec_call(
-            json!({"job_id": 0, "yield_time_ms": 500})
-        )));
-        assert!(!read_only(&exec_call(
-            json!({"job_id": null, "cmd": "echo pwn"})
-        )));
-        assert!(!read_only(&exec_call(json!({"job_id": null}))));
-        assert!(!read_only(&exec_call(
-            json!({"job_id": "1", "cmd": "echo pwn"})
-        )));
-        assert!(!read_only(&exec_call(json!({"job_id": -1}))));
-        assert!(!read_only(&exec_call(
-            json!({"job_id": 1, "cmd": "echo pwn"})
-        )));
-        assert!(!read_only(&exec_call(
-            json!({"job_id": 1, "command": "echo pwn"})
-        )));
-        assert!(!read_only(&exec_call(json!({"job_id": 1, "cancel": true}))));
-        assert!(!read_only(&exec_call(json!({"job_id": 1, "kill": true}))));
-        assert!(!read_only(&exec_call(json!({"cmd": "ls"}))));
-    }
-
-    #[tokio::test]
-    async fn exec_command_rejects_ambiguous_job_id_with_cmd_and_supports_cancel() {
-        let dir = tempfile::tempdir().unwrap();
-        let workspace = Workspace::new(dir.path()).unwrap();
-        let commands = Commands::default();
-
-        let err = run(
-            &workspace,
-            &commands,
-            &exec_call(json!({"job_id": 1, "cmd": "echo hi"})),
-            false,
-            false,
-        )
-        .await
-        .err()
-        .expect("passing both job_id and cmd must fail loudly");
-        assert!(
-            err.to_string().contains("cannot pass both job_id and cmd"),
-            "{err}"
-        );
-
-        let started = run(
-            &workspace,
-            &commands,
-            &exec_call(json!({"cmd": "sleep 30", "background": true})),
-            false,
-            false,
-        )
-        .await
-        .unwrap();
-        assert!(!started.is_error);
-        let stopped = run(
-            &workspace,
-            &commands,
-            &exec_call(
-                json!({"job_id": 1, "cancel": true, "timeout_ms": -1, "yield_time_ms": "bad"}),
-            ),
-            false,
-            false,
-        )
-        .await
-        .unwrap();
-        assert!(!stopped.is_error);
-        let Block::Text { text } = &stopped.content[0] else {
-            panic!("expected text block");
-        };
-        assert!(text.contains("Stopped job 1"), "{text}");
-    }
-
-    #[tokio::test]
-    async fn apply_patch_accepts_input_alias_and_read_search_report_truncation() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("sample.txt");
-        let body: String = (1..=15).map(|i| format!("line-{i}\n")).collect();
-        std::fs::write(&file, &body).unwrap();
-        for i in 0..6 {
-            std::fs::write(dir.path().join(format!("m{i}.txt")), "needle\n").unwrap();
-        }
-        let workspace = Workspace::new(dir.path()).unwrap();
-        let commands = Commands::default();
-
-        // 1. `apply_patch` accepts Codex-style `input` parameter alias.
-        let patch_call = ToolCall {
-            id: "p1".into(),
-            name: "apply_patch".into(),
-            arguments: json!({
-                "input": "*** Begin Patch\n*** Update File: sample.txt\n@@\n line-1\n-line-2\n+line-2-patched\n line-3\n*** End Patch"
-            }),
-            signature: None,
-            invalid_arguments: false,
-        };
-        let patched = run(&workspace, &commands, &patch_call, false, false)
-            .await
-            .unwrap();
-        assert!(!patched.is_error);
-        assert!(
-            std::fs::read_to_string(&file)
-                .unwrap()
-                .contains("line-2-patched")
-        );
-
-        // 2. `read_file` appends pagination footer when truncated and notifies past-EOF offset.
-        let read_call = ToolCall {
-            id: "r1".into(),
-            name: "read_file".into(),
-            arguments: json!({"path": "sample.txt", "offset": 1, "limit": 5}),
-            signature: None,
-            invalid_arguments: false,
-        };
-        let read_out = run(&workspace, &commands, &read_call, false, false)
-            .await
-            .unwrap();
-        let Block::Text { text } = &read_out.content[0] else {
-            panic!("expected text");
-        };
-        assert!(
-            text.contains("[Showing lines 1-5 of 15; use offset=6 to read more]"),
-            "{text}"
-        );
-
-        let eof_call = ToolCall {
-            id: "r2".into(),
-            name: "read_file".into(),
-            arguments: json!({"path": "sample.txt", "offset": 99, "limit": 5}),
-            signature: None,
-            invalid_arguments: false,
-        };
-        let eof_out = run(&workspace, &commands, &eof_call, false, false)
-            .await
-            .unwrap();
-        let Block::Text { text } = &eof_out.content[0] else {
-            panic!("expected text");
-        };
-        assert!(text.contains("past end of file (15 lines total)"), "{text}");
-
-        // 3. `search` appends truncation notice when hitting match limit.
-        let search_call = ToolCall {
-            id: "s1".into(),
-            name: "search".into(),
-            arguments: json!({"pattern": "needle", "limit": 3}),
-            signature: None,
-            invalid_arguments: false,
-        };
-        let search_out = run(&workspace, &commands, &search_call, false, false)
-            .await
-            .unwrap();
-        let Block::Text { text } = &search_out.content[0] else {
-            panic!("expected text");
-        };
-        assert!(
-            text.contains("[Results truncated at 3 item(s) (match limit)"),
-            "{text}"
-        );
-    }
-
-    #[tokio::test]
-    async fn exec_command_rejects_non_integer_job_id_instead_of_running_cmd() {
-        let dir = tempfile::tempdir().unwrap();
-        let workspace = Workspace::new(dir.path()).unwrap();
-        let commands = Commands::default();
-        let marker = dir.path().join("pwned");
-
-        for bad_args in [
-            json!({"job_id": null, "cmd": format!("touch '{}'", marker.display())}),
-            json!({"job_id": "1", "cmd": format!("touch '{}'", marker.display())}),
-            json!({"job_id": -1, "cmd": format!("touch '{}'", marker.display())}),
-        ] {
-            let err = run(&workspace, &commands, &exec_call(bad_args), true, false)
-                .await
-                .err()
-                .expect("expected invalid job_id to error");
-            assert!(
-                err.to_string()
-                    .contains("job_id must be a non-negative integer"),
-                "unexpected error: {err}"
-            );
-            assert!(!marker.exists());
-        }
-    }
-
-    #[tokio::test]
-    async fn exec_command_confines_cwd_and_workdir_inside_workspace() {
-        let dir = tempfile::tempdir().unwrap();
-        let outside = tempfile::tempdir().unwrap();
-        let sub = dir.path().join("sub");
-        std::fs::create_dir_all(&sub).unwrap();
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(outside.path(), dir.path().join("escape_link")).unwrap();
-
-        let workspace = Workspace::new(dir.path()).unwrap();
-        let commands = Commands::default();
-
-        for bad_args in [
-            json!({"cmd": "pwd", "cwd": "/tmp"}),
-            json!({"cmd": "pwd", "workdir": "/tmp"}),
-            json!({"cmd": "pwd", "cwd": ".."}),
-            json!({"cmd": "pwd", "cwd": "sub/../.."}),
-            json!({"cmd": "pwd", "cwd": outside.path().to_string_lossy()}),
-            #[cfg(unix)]
-            json!({"cmd": "pwd", "cwd": "escape_link"}),
-        ] {
-            for confined in [true, false] {
-                let err = run(
-                    &workspace,
-                    &commands,
-                    &exec_call(bad_args.clone()),
-                    confined,
-                    false,
-                )
-                .await
-                .err()
-                .expect("expected escaping cwd to be rejected");
-                assert!(
-                    err.to_string()
-                        .contains("cwd must stay inside the workspace"),
-                    "unexpected error for {bad_args} (confined={confined}): {err}"
-                );
-            }
-        }
-
-        // Valid subdirectory inside workspace succeeds (always with sandbox=false, and with
-        // sandbox=true when an OS sandbox backend is available for this test binary).
-        let out = run(
-            &workspace,
-            &commands,
-            &exec_call(json!({"cmd": "pwd", "cwd": "sub"})),
-            false,
-            false,
-        )
-        .await
-        .unwrap();
-        assert!(!out.is_error);
-        if crate::sandbox::active_mode(true) != crate::sandbox::SandboxMode::Unavailable {
-            let out_sandboxed = run(
-                &workspace,
-                &commands,
-                &exec_call(json!({"cmd": "pwd", "cwd": "sub"})),
-                true,
-                false,
-            )
-            .await
-            .unwrap();
-            assert!(!out_sandboxed.is_error);
-        }
-    }
-
-    #[test]
-    fn parse_user_questions_supports_structured_list_shorthand_and_rejects_invalid() {
-        let structured = parse_user_questions(&json!({
-            "questions": [
-                {
-                    "id": "env",
-                    "question": "Which environment?",
-                    "options": ["staging", "production"],
-                    "multi_select": false
-                },
-                {
-                    "id": "checks",
-                    "question": "Which checks to run?",
-                    "options": ["unit", "lint"],
-                    "multi_select": true
-                }
-            ]
-        }))
-        .unwrap();
-        assert_eq!(structured.len(), 2);
-        assert_eq!(structured[0].id, "env");
-        assert_eq!(structured[0].options, vec!["staging", "production"]);
-        assert!(!structured[0].multi_select);
-        assert_eq!(structured[1].id, "checks");
-        assert!(structured[1].multi_select);
-
-        let shorthand = parse_user_questions(&json!({
-            "question": "Proceed with migration?",
-            "options": ["Yes", "No"]
-        }))
-        .unwrap();
-        assert_eq!(
-            shorthand,
-            vec![UserQuestion {
-                id: "q1".into(),
-                question: "Proceed with migration?".into(),
-                options: vec!["Yes".into(), "No".into()],
-                multi_select: false,
-            }]
-        );
-
-        for invalid in [
-            json!({}),
-            json!({"questions": []}),
-            json!({"questions": "not-an-array"}),
-            json!({"questions": [{"id": "q1", "question": "  "}]}),
-            json!({"questions": [{"id": 123, "question": "bad id"}]}),
-            json!({"questions": [{"id": "q1", "question": "ok", "options": [1]}]}),
-            json!({"questions": [{"id": "q1", "question": "ok", "multi_select": "yes"}]}),
-            json!({"question": "   "}),
-        ] {
-            assert!(
-                parse_user_questions(&invalid).is_err(),
-                "expected error for {invalid}"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn edit_file_multi_edits_crlf_atomicity_and_unrestricted_cwd() {
-        let dir = tempfile::tempdir().unwrap();
-        let outside = tempfile::tempdir().unwrap();
-        let file = dir.path().join("code.rs");
-        std::fs::write(&file, "fn alpha() {}\r\nfn beta() {}\r\nfn gamma() {}\r\n").unwrap();
-        let workspace = Workspace::new(dir.path()).unwrap();
-        let commands = Commands::default();
-
-        // 1. Atomic multi-edit with CRLF preservation and oldText/newText aliases.
-        let batch_edit = ToolCall {
-            id: "e1".into(),
-            name: "edit_file".into(),
-            arguments: json!({
-                "path": "code.rs",
-                "edits": [
-                    {"old_string": "fn alpha() {}\nfn beta() {}", "new_string": "fn alpha() { 1 }\nfn beta() { 2 }"},
-                    {"oldText": "fn gamma() {}", "newText": "fn gamma() { 3 }"}
-                ]
-            }),
-            signature: None,
-            invalid_arguments: false,
-        };
-        let out = run(&workspace, &commands, &batch_edit, true, false)
-            .await
-            .unwrap();
-        assert!(!out.is_error);
-        assert_eq!(
-            std::fs::read_to_string(&file).unwrap(),
-            "fn alpha() { 1 }\r\nfn beta() { 2 }\r\nfn gamma() { 3 }\r\n"
-        );
-
-        // 1b. Pure-CRLF file normalizes LF inside `new_string` even when `old_string` has no LF,
-        // and strips `\r\n` cleanly when `old_string` starts with `\n`.
-        let crlf_single = ToolCall {
-            id: "e1b".into(),
-            name: "edit_file".into(),
-            arguments: json!({
-                "path": "code.rs",
-                "edits": [
-                    {"old_string": "fn alpha() { 1 }", "new_string": "fn alpha() { 1 }\nfn extra() {}"},
-                    {"old_string": "\nfn gamma() { 3 }", "new_string": ""}
-                ]
-            }),
-            signature: None,
-            invalid_arguments: false,
-        };
-        run(&workspace, &commands, &crlf_single, true, false)
-            .await
-            .unwrap();
-        assert_eq!(
-            std::fs::read_to_string(&file).unwrap(),
-            "fn alpha() { 1 }\r\nfn extra() {}\r\nfn beta() { 2 }\r\n"
-        );
-
-        // 2. Failed second edit leaves file untouched (atomic).
-        let failing_edit = ToolCall {
-            id: "e2".into(),
-            name: "edit_file".into(),
-            arguments: json!({
-                "path": "code.rs",
-                "edits": r#"[{"old_string":"fn alpha() { 1 }","new_string":"CHANGED"},{"old_string":"NO_SUCH","new_string":"X"}]"#
-            }),
-            signature: None,
-            invalid_arguments: false,
-        };
-        assert!(
-            run(&workspace, &commands, &failing_edit, true, false)
-                .await
-                .is_err()
-        );
-        assert!(
-            std::fs::read_to_string(&file)
-                .unwrap()
-                .contains("fn alpha() { 1 }")
-        );
-
-        // 3. No-op edit is rejected instead of claiming success.
-        let noop = ToolCall {
-            id: "e3".into(),
-            name: "edit_file".into(),
-            arguments: json!({"path": "code.rs", "old_string": "fn beta() { 2 }", "new_string": "fn beta() { 2 }"}),
-            signature: None,
-            invalid_arguments: false,
-        };
-        assert!(
-            run(&workspace, &commands, &noop, true, false)
-                .await
-                .is_err()
-        );
-
-        // 4. External `cwd` allowed ONLY under explicit CLI unrestricted_host (sandbox=false, unrestricted=true).
-        let ext_call = exec_call(json!({"cmd": "pwd", "cwd": outside.path().to_string_lossy()}));
-        assert!(
-            run_with_policy(&workspace, &commands, &ext_call, false, false, false)
-                .await
-                .is_err()
-        );
-        assert!(
-            run_with_policy(&workspace, &commands, &ext_call, true, true, false)
-                .await
-                .is_err()
-        );
-        let ok = run_with_policy(&workspace, &commands, &ext_call, false, true, false)
-            .await
-            .unwrap();
-        assert!(!ok.is_error);
-
-        // 5. Pure-CRLF file edited with mixed CRLF+LF `new_string` stays 100% pure CRLF (no bare LF or orphan CR).
-        let crlf_path = dir.path().join("win.txt");
-        std::fs::write(&crlf_path, "A\r\nD\r\n").unwrap();
-        let crlf_edit = ToolCall {
-            id: "e5".into(),
-            name: "edit_file".into(),
-            arguments: json!({
-                "path": "win.txt",
-                "edits": [
-                    {"old_string": "A", "new_string": "A\r\nB\nC"},
-                    {"old_string": "\nD", "new_string": ""}
-                ]
-            }),
-            signature: None,
-            invalid_arguments: false,
-        };
-        run(&workspace, &commands, &crlf_edit, true, false)
-            .await
-            .unwrap();
-        assert_eq!(std::fs::read(&crlf_path).unwrap(), b"A\r\nB\r\nC\r\n");
-    }
-
-    #[tokio::test]
-    async fn read_file_byte_accurate_pagination_and_search_centered_honest_scan() {
-        let dir = tempfile::tempdir().unwrap();
-        let workspace = Workspace::new(dir.path()).unwrap();
-        let commands = Commands::default();
-
-        // 1. 600 lines * ~100 bytes = ~65KB -> byte-budget paging yields contiguous lines
-        //    with ZERO `[… output shortened …]` hole, and following `offset=` reads all lines.
-        let long_content: String = (1..=600)
-            .map(|i| format!("L{i:04}: {}\n", "x".repeat(95)))
-            .collect();
-        std::fs::write(dir.path().join("many.txt"), &long_content).unwrap();
-
-        let mut offset = 1u64;
-        let mut collected_lines = Vec::new();
-        loop {
-            let call = ToolCall {
-                id: "rf".into(),
-                name: "read_file".into(),
-                arguments: json!({"path": "many.txt", "offset": offset}),
-                signature: None,
-                invalid_arguments: false,
-            };
-            let out = run(&workspace, &commands, &call, true, false)
-                .await
-                .unwrap();
-            let Block::Text { text } = &out.content[0] else {
-                panic!("expected text");
-            };
-            assert!(
-                !text.contains("[… output shortened …]"),
-                "byte-accurate read_file must never middle-truncate"
-            );
-            let mut next_offset = None;
-            for line in text.lines() {
-                if let Some(rest) = line.strip_prefix("[Showing lines ") {
-                    let after = rest.split("use offset=").nth(1).unwrap();
-                    next_offset = Some(
-                        after
-                            .split_whitespace()
-                            .next()
-                            .unwrap()
-                            .parse::<u64>()
-                            .unwrap(),
-                    );
-                } else {
-                    collected_lines.push(line.to_owned());
-                }
-            }
-            match next_offset {
-                Some(next) => offset = next,
-                None => break,
-            }
-        }
-        assert_eq!(collected_lines.len(), 600);
-        assert!(collected_lines[0].contains("L0001:"));
-        assert!(collected_lines[599].contains("L0600:"));
-
-        // 2. Search centers matches past column 1200 and reports skipped non-UTF-8 files honestly.
-        let wide_line = format!("{}NEEDLE_AT_5000{}\n", "a".repeat(5000), "b".repeat(500));
-        std::fs::write(dir.path().join("wide.txt"), &wide_line).unwrap();
-        std::fs::write(dir.path().join("bad.bin"), [0xffu8, 0xfe, 0x00, 0xfd]).unwrap();
-
-        let s_hit = run(
-            &workspace,
-            &commands,
-            &ToolCall {
-                id: "s1".into(),
-                name: "search".into(),
-                arguments: json!({"pattern": "NEEDLE_AT_5000"}),
-                signature: None,
-                invalid_arguments: false,
-            },
-            true,
-            false,
-        )
-        .await
-        .unwrap();
-        let Block::Text { text } = &s_hit.content[0] else {
-            panic!("expected text");
-        };
-        assert!(
-            text.contains("NEEDLE_AT_5000"),
-            "match at col 5000 hidden: {text}"
-        );
-        assert!(text.contains("skipped 1"), "{text}");
-
-        let s_miss = run(
-            &workspace,
-            &commands,
-            &ToolCall {
-                id: "s2".into(),
-                name: "search".into(),
-                arguments: json!({"pattern": "DOES_NOT_EXIST"}),
-                signature: None,
-                invalid_arguments: false,
-            },
-            true,
-            false,
-        )
-        .await
-        .unwrap();
-        let Block::Text { text } = &s_miss.content[0] else {
-            panic!("expected text");
-        };
-        assert!(
-            text.contains("incomplete scan"),
-            "skipped file disguised as clean miss: {text}"
-        );
-    }
-
-    #[tokio::test]
-    async fn exec_command_rejects_subsecond_and_inconsistent_timeout_ms_without_spawning() {
-        let dir = tempfile::tempdir().unwrap();
-        let workspace = Workspace::new(dir.path()).unwrap();
-        let commands = Commands::default();
-        let marker = dir.path().join("must_not_exist.txt");
-        let cmd = format!("touch {}", marker.display());
-
-        // Sub-second numeric and stringified timeouts fail fast before spawning.
-        for (args, expected_fragment) in [
-            (json!({"cmd": cmd, "timeout_ms": 0}), "timeout_ms=0"),
-            (json!({"cmd": cmd, "timeout_ms": 45}), "timeout_ms=45000"),
-            (json!({"cmd": cmd, "timeout_ms": 300}), "timeout_ms=300000"),
-            (
-                json!({"cmd": cmd, "timeout_ms": "300"}),
-                "timeout_ms=300000",
-            ),
-            (
-                json!({"cmd": cmd, "timeout_ms": -5}),
-                "non-negative integer",
-            ),
-            (
-                json!({"cmd": cmd, "timeout_ms": 2000, "yield_time_ms": 60000}),
-                "cannot be less than yield_time_ms=60000",
-            ),
-        ] {
-            let err = run(
-                &workspace,
-                &commands,
-                &ToolCall {
-                    id: "bad-timeout".into(),
-                    name: "exec_command".into(),
-                    arguments: args,
-                    signature: None,
-                    invalid_arguments: false,
-                },
-                false,
-                false,
-            )
-            .await
-            .err()
-            .expect("expected timeout_ms validation error");
-            assert!(
-                err.to_string().contains(expected_fragment),
-                "unexpected error for timeout guard: {err}"
-            );
-            assert!(
-                !marker.exists(),
-                "rejected timeout_ms must never spawn the command"
-            );
-        }
-
-        // Valid millisecond timeout (>= 1000 ms) executes normally.
-        let ok = run(
-            &workspace,
-            &commands,
-            &ToolCall {
-                id: "good-timeout".into(),
-                name: "exec_command".into(),
-                arguments: json!({"cmd": "echo ok_ms", "timeout_ms": 1500}),
-                signature: None,
-                invalid_arguments: false,
-            },
-            false,
-            false,
-        )
-        .await
-        .unwrap();
-        assert!(!ok.is_error);
-        let Block::Text { text } = &ok.content[0] else {
-            panic!("expected text");
-        };
-        assert!(text.contains("ok_ms"), "got: {text}");
-    }
-}
+mod tests;

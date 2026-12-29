@@ -126,11 +126,8 @@ pub fn list_dir_entries(
             name,
             path: rel_path,
             kind: kind.to_string(),
-            size_bytes: if meta.is_file() {
-                Some(meta.len())
-            } else {
-                None
-            },
+            size_bytes: meta.is_file().then_some(meta.len()),
+            modified_at: meta.modified().ok().map(Into::into),
         });
     }
 
@@ -568,6 +565,7 @@ pub fn browse_host_directory(requested: Option<&str>) -> eyre::Result<WorkspaceL
                 path: entry.path().to_string_lossy().to_string(),
                 kind: "dir".to_string(),
                 size_bytes: None,
+                modified_at: None,
             });
         }
     }
@@ -725,6 +723,12 @@ fn guess_mime(path: &Path) -> &'static str {
         Some("gif") => "image/gif",
         Some("webp") => "image/webp",
         Some("svg") => "image/svg+xml",
+        Some("mp3") => "audio/mpeg",
+        Some("wav") => "audio/wav",
+        Some("m4a") => "audio/mp4",
+        Some("ogg") => "audio/ogg",
+        Some("webm") => "audio/webm",
+        Some("flac") => "audio/flac",
         Some("pdf") => "application/pdf",
         Some("json") => "application/json",
         Some("txt" | "md" | "rs" | "ts" | "tsx" | "js" | "py" | "toml" | "yaml" | "yml") => {
@@ -829,12 +833,37 @@ pub async fn get_file(
     Query(q): Query<FileReadQuery>,
 ) -> Result<Response, StatusCode> {
     if let Some(handle) = q.handle.as_deref().filter(|s| !s.is_empty()) {
-        let target = resolve_upload_handle(
+        let target = match resolve_upload_handle(
             &state.store.uploads_dir(),
             &identity.user.id,
             identity.is_admin(),
             handle,
-        )?;
+        ) {
+            Ok(path) => path,
+            Err(StatusCode::FORBIDDEN) => {
+                let Some(session_id) = q.session_id.as_deref().filter(|s| !s.is_empty()) else {
+                    return Err(StatusCode::FORBIDDEN);
+                };
+                let Some(sess) = state
+                    .store
+                    .get_session(session_id)
+                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+                else {
+                    return Err(StatusCode::FORBIDDEN);
+                };
+                crate::rpc::authorize_session_read(&state, &identity, &sess)
+                    .map_err(|_| StatusCode::FORBIDDEN)?;
+                let attached = state
+                    .store
+                    .session_has_notebook_file_handle(session_id, handle)
+                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                if !attached {
+                    return Err(StatusCode::FORBIDDEN);
+                }
+                resolve_upload_handle(&state.store.uploads_dir(), &identity.user.id, true, handle)?
+            }
+            Err(status) => return Err(status),
+        };
         let bytes = read_bounded_file(&target, MAX_HTTP_FILE_BYTES).await?;
         return binary_response(&target, bytes);
     }
@@ -1020,6 +1049,25 @@ mod tests {
         .unwrap();
         let big = git_diff_workspace(&repo, None).await.unwrap();
         assert_eq!(big.diff.len(), MAX_GIT_DIFF_BYTES);
+    }
+
+    #[test]
+    fn listing_pages_report_file_times_under_the_session_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::write(workspace.join("a.md"), b"report").unwrap();
+        let site = workspace.join("index.html");
+        std::fs::write(&site, b"site").unwrap();
+        let first = list_dir_entries(&workspace, None, None, 1).unwrap();
+        let page = list_dir_entries(&workspace, None, first.next_cursor.as_deref(), 1).unwrap();
+        assert_eq!(page.entries[0].path, "index.html");
+        assert_eq!(page.entries[0].size_bytes, Some(4));
+        assert_eq!(
+            page.entries[0].modified_at,
+            Some(site.metadata().unwrap().modified().unwrap().into())
+        );
+        assert!(list_dir_entries(&workspace, Some(".."), None, 1).is_err());
     }
 
     #[test]

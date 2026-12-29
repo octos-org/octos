@@ -23,7 +23,7 @@ jobs:
           set -euo pipefail
 
           case "$HEAD_REF" in
-            main|octos-dev)
+            main|next|release/*|octos-dev)
               echo "Skipping protected branch: $HEAD_REF"
               exit 0
               ;;

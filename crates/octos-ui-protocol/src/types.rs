@@ -206,6 +206,14 @@ pub struct TurnUsage {
     pub cache_read_tokens: u64,
     #[serde(default)]
     pub cache_write_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub semantic_boundary_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub semantic_restored_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub semantic_anchor_count: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tok_per_s: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -235,6 +243,8 @@ pub struct MessageRecord {
     pub tool_calls: Vec<ToolCallRecord>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub media: Vec<MediaAttachment>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub citations: Vec<crate::CitationRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<TurnUsage>,
     pub created_at: DateTime<Utc>,
@@ -251,6 +261,8 @@ pub struct SessionSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seat: Option<TeamSeat>,
     pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_mode: Option<crate::WorkMode>,
     pub permission_profile: PermissionProfile,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
@@ -273,6 +285,8 @@ pub struct SessionOpenParams {
     pub team_workspace_id: Option<String>,
     #[serde(default)]
     pub title: Option<String>,
+    #[serde(default)]
+    pub work_mode: Option<crate::WorkMode>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -314,6 +328,8 @@ pub struct PendingApproval {
     pub summary: String,
     #[serde(default)]
     pub input: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggested_scope: Option<String>,
     pub created_at: DateTime<Utc>,
 }
 
@@ -398,6 +414,8 @@ pub struct SessionForkParams {
 pub struct SessionRollbackParams {
     pub session_id: String,
     pub to_seq: i64,
+    #[serde(default)]
+    pub restore_files: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -417,14 +435,65 @@ pub struct TurnStartParams {
     pub permission_profile: Option<PermissionProfile>,
     #[serde(default)]
     pub model: Option<String>,
+    /// Omit to keep the session selection. With `turn.effort_default.v1`,
+    /// "default" clears it and applies the profile to this turn.
     #[serde(default)]
     pub effort: Option<String>,
+    #[serde(default)]
+    pub grounding_mode: Option<crate::GroundingMode>,
+    /// Omitted uses the session selection. An explicit empty selection stays empty.
+    #[serde(
+        default,
+        deserialize_with = "crate::notebook::deserialize_source_ids",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub source_ids: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TurnStartResult {
     pub session_id: String,
     pub turn_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum TurnSteerInput {
+    Text { text: String },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TurnSteerParams {
+    pub session_id: String,
+    #[serde(default)]
+    pub expected_turn_id: Option<String>,
+    #[serde(default)]
+    pub require_active: bool,
+    pub input: Vec<TurnSteerInput>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TurnSteerResult {
+    pub turn_id: String,
+    pub steered: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TurnFollowUpParams {
+    pub session_id: String,
+    #[serde(default)]
+    pub expected_turn_id: Option<String>,
+    #[serde(default)]
+    pub require_active: bool,
+    pub input: Vec<TurnSteerInput>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TurnFollowUpResult {
+    pub turn_id: String,
+    pub queued: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -494,6 +563,9 @@ pub struct FileEntry {
     pub kind: String, // "file" | "dir" | "symlink"
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size_bytes: Option<u64>,
+    /// The file's own modification time, when provided by the filesystem.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modified_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

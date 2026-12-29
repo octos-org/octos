@@ -1,4 +1,4 @@
-# Command Sandbox (`next` / Octos 3.0)
+# Octos 3.0 Command Sandbox
 
 `crates/octos-harness/src/sandbox.rs` confines shell commands invoked by `exec_command` when `sandbox = true`.
 File tools (`read_file`, `write_file`, `edit_file`, `apply_patch`, `search`) independently enforce canonical workspace containment and reject symlink escapes.

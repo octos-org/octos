@@ -7,19 +7,34 @@ use std::path::PathBuf;
 
 use eyre::{Result, eyre};
 use octos_ui_protocol::{
-    ApprovalScope, DailyUsage, MediaAttachment, MessageRecord, PermissionProfile, SessionSearchHit,
-    SessionSummary, ToolCallRecord, TurnUsage, UsageSummaryResult, UsageTotals,
+    ApprovalScope, CitationRef, DailyUsage, MediaAttachment, MessageRecord, PermissionProfile,
+    SessionSearchHit, SessionSummary, ToolCallRecord, TurnUsage, UsageSummaryResult, UsageTotals,
+    WorkMode,
 };
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use uuid::Uuid;
 
 use crate::{Store, ms_to_utc, now_ms, set_private_file_mode};
 
+/// Payload for inserting a persisted session message with optional citations.
+pub struct NewMessage<'a> {
+    pub session_id: &'a str,
+    pub turn_id: Option<&'a str>,
+    pub role: &'a str,
+    pub content: &'a str,
+    pub reasoning: Option<&'a str>,
+    pub tool_calls: &'a [ToolCallRecord],
+    pub media: &'a [MediaAttachment],
+    pub usage: Option<&'a TurnUsage>,
+    pub citations: &'a [CitationRef],
+}
+
 fn row_to_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionSummary> {
     let perm_str: String = row.get(6)?;
     let created_ms: i64 = row.get(9)?;
     let updated_ms: i64 = row.get(10)?;
-    let msg_count: i64 = row.get(11)?;
+    let work_mode_str: Option<String> = row.get(11)?;
+    let msg_count: i64 = row.get(12)?;
     Ok(SessionSummary {
         session_id: row.get(0)?,
         owner_user_id: row.get(1)?,
@@ -28,6 +43,7 @@ fn row_to_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionSummary> {
         team_workspace_id: row.get(4)?,
         seat: None,
         title: row.get(5)?,
+        work_mode: work_mode_str.as_deref().and_then(WorkMode::parse),
         permission_profile: PermissionProfile::parse(&perm_str).unwrap_or_default(),
         model: row.get(7)?,
         effort: row.get(8)?,
@@ -37,11 +53,12 @@ fn row_to_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionSummary> {
     })
 }
 
-fn row_to_message(row: &rusqlite::Row<'_>) -> rusqlite::Result<MessageRecord> {
+pub(crate) fn row_to_message(row: &rusqlite::Row<'_>) -> rusqlite::Result<MessageRecord> {
     let tool_calls_json: String = row.get(7)?;
     let media_json: String = row.get(8)?;
     let usage_json: Option<String> = row.get(9)?;
     let created_ms: i64 = row.get(10)?;
+    let citations_json: String = row.get(11)?;
     Ok(MessageRecord {
         id: row.get(0)?,
         session_id: row.get(1)?,
@@ -52,6 +69,7 @@ fn row_to_message(row: &rusqlite::Row<'_>) -> rusqlite::Result<MessageRecord> {
         reasoning: row.get(6)?,
         tool_calls: serde_json::from_str(&tool_calls_json).unwrap_or_default(),
         media: serde_json::from_str(&media_json).unwrap_or_default(),
+        citations: serde_json::from_str(&citations_json).unwrap_or_default(),
         usage: usage_json.and_then(|s| serde_json::from_str(&s).ok()),
         created_at: ms_to_utc(created_ms),
     })
@@ -86,14 +104,19 @@ pub fn validate_session_id(session_id: &str) -> Result<()> {
     if session_id.is_empty() || session_id.len() > 128 {
         eyre::bail!("session_id must be 1..=128 characters long");
     }
+    if session_id.starts_with('.') || session_id.ends_with('.') || session_id.contains("..") {
+        eyre::bail!("session_id may not contain `..` or leading/trailing `.`");
+    }
     let mut encoded_len = 0usize;
     for b in session_id.bytes() {
         if b.is_ascii_alphanumeric() || b == b'-' || b == b'_' {
             encoded_len += 1;
-        } else if b == b':' || b == b'#' {
+        } else if b == b':' || b == b'#' || b == b'.' {
             encoded_len += 3;
         } else {
-            eyre::bail!("session_id may contain only ASCII letters, digits, '-', '_', ':' and '#'");
+            eyre::bail!(
+                "session_id may contain only ASCII letters, digits, '-', '_', ':', '#' and '.'"
+            );
         }
     }
     if encoded_len > 240 {
@@ -118,7 +141,7 @@ impl Store {
         }
     }
 
-    fn rewrite_jsonl(&self, session_id: &str, messages: &[MessageRecord]) {
+    pub(crate) fn rewrite_jsonl(&self, session_id: &str, messages: &[MessageRecord]) {
         let path = self.jsonl_path(session_id);
         if let Ok(mut file) = OpenOptions::new()
             .create(true)
@@ -191,6 +214,7 @@ impl Store {
             .query_row(
                 "SELECT s.id, s.owner_user_id, s.profile_id, s.workspace_root, s.team_workspace_id,
                         s.title, s.permission_profile, s.model, s.effort, s.created_at_ms, s.updated_at_ms,
+                        s.work_mode,
                         (SELECT COUNT(*) FROM messages m WHERE m.session_id = s.id)
                  FROM sessions s WHERE s.id = ?1",
                 params![session_id],
@@ -212,6 +236,7 @@ impl Store {
         let mut sql = String::from(
             "SELECT s.id, s.owner_user_id, s.profile_id, s.workspace_root, s.team_workspace_id,
                     s.title, s.permission_profile, s.model, s.effort, s.created_at_ms, s.updated_at_ms,
+                    s.work_mode,
                     (SELECT COUNT(*) FROM messages m WHERE m.session_id = s.id)
              FROM sessions s WHERE 1=1",
         );
@@ -248,6 +273,30 @@ impl Store {
         Ok(changed > 0)
     }
 
+    /// Update a session title without touching `updated_at_ms` (used for
+    /// startup backfill of placeholder titles so sidebar recency order stays intact).
+    pub fn update_session_title_preserving_time(
+        &self,
+        session_id: &str,
+        title: &str,
+    ) -> Result<bool> {
+        let conn = self.lock_conn();
+        let changed = conn.execute(
+            "UPDATE sessions SET title = ?2 WHERE id = ?1",
+            params![session_id, title.trim()],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn update_session_work_mode(&self, session_id: &str, work_mode: WorkMode) -> Result<bool> {
+        let conn = self.lock_conn();
+        let changed = conn.execute(
+            "UPDATE sessions SET work_mode = ?2, updated_at_ms = ?3 WHERE id = ?1",
+            params![session_id, work_mode.as_str(), now_ms()],
+        )?;
+        Ok(changed > 0)
+    }
+
     pub fn update_session_permission(
         &self,
         session_id: &str,
@@ -261,6 +310,8 @@ impl Store {
         Ok(changed > 0)
     }
 
+    /// Keep the model when omitted. The caller supplies the resolved session
+    /// effort override, including `None` to resume following the profile.
     pub fn update_session_model(
         &self,
         session_id: &str,
@@ -269,15 +320,21 @@ impl Store {
     ) -> Result<bool> {
         let conn = self.lock_conn();
         let changed = conn.execute(
-            "UPDATE sessions SET model = COALESCE(?2, model), effort = COALESCE(?3, effort), updated_at_ms = ?4 WHERE id = ?1",
+            "UPDATE sessions SET model = COALESCE(?2, model), effort = ?3, updated_at_ms = ?4 WHERE id = ?1",
             params![session_id, model, effort, now_ms()],
         )?;
         Ok(changed > 0)
     }
 
     pub fn delete_session(&self, session_id: &str) -> Result<bool> {
-        let conn = self.lock_conn();
-        let changed = conn.execute("DELETE FROM sessions WHERE id = ?1", params![session_id])?;
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "DELETE FROM notebook_chunks_fts WHERE session_id = ?1",
+            params![session_id],
+        )?;
+        let changed = tx.execute("DELETE FROM sessions WHERE id = ?1", params![session_id])?;
+        tx.commit()?;
         drop(conn);
         if changed > 0 {
             let _ = std::fs::remove_file(self.jsonl_path(session_id));
@@ -297,58 +354,117 @@ impl Store {
         media: &[MediaAttachment],
         usage: Option<&TurnUsage>,
     ) -> Result<MessageRecord> {
+        self.append_message_with_citations(NewMessage {
+            session_id,
+            turn_id,
+            role,
+            content,
+            reasoning,
+            tool_calls,
+            media,
+            usage,
+            citations: &[],
+        })
+    }
+
+    /// Persist a message and its grounded inline citations atomically (single SQLite insert + JSONL line).
+    pub fn append_message_with_citations(&self, msg: NewMessage<'_>) -> Result<MessageRecord> {
         let id = format!("msg_{}", Uuid::now_v7().simple());
         let now = now_ms();
-        let tool_calls_json = serde_json::to_string(tool_calls)?;
-        let media_json = serde_json::to_string(media)?;
-        let usage_json = usage.map(serde_json::to_string).transpose()?;
+        let tool_calls_json = serde_json::to_string(msg.tool_calls)?;
+        let media_json = serde_json::to_string(msg.media)?;
+        let usage_json = msg.usage.map(serde_json::to_string).transpose()?;
+        let citations_json = serde_json::to_string(msg.citations)?;
 
         let mut conn = self.lock_conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let next_seq: i64 = tx.query_row(
             "SELECT COALESCE(MAX(seq), 0) + 1 FROM messages WHERE session_id = ?1",
-            params![session_id],
+            params![msg.session_id],
             |r| r.get(0),
         )?;
+        let active_leaf: Option<String> = tx
+            .query_row(
+                "SELECT active_leaf_id FROM sessions WHERE id = ?1",
+                params![msg.session_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        let parent_id: String = match active_leaf {
+            Some(leaf) => leaf,
+            None => tx
+                .query_row(
+                    "SELECT id FROM messages WHERE session_id = ?1 ORDER BY seq DESC LIMIT 1",
+                    params![msg.session_id],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+                .unwrap_or_else(|| crate::session_tree::EXPLICIT_ROOT_PARENT.to_string()),
+        };
         tx.execute(
-            "INSERT INTO messages (id, session_id, seq, turn_id, role, content, reasoning, tool_calls_json, media_json, usage_json, created_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            "INSERT INTO messages (id, session_id, seq, turn_id, role, content, reasoning, tool_calls_json, media_json, usage_json, created_at_ms, citations_json, parent_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             params![
                 id,
-                session_id,
+                msg.session_id,
                 next_seq,
-                turn_id,
-                role,
-                content,
-                reasoning,
+                msg.turn_id,
+                msg.role,
+                msg.content,
+                msg.reasoning,
                 tool_calls_json,
                 media_json,
                 usage_json,
-                now
+                now,
+                citations_json,
+                parent_id
             ],
         )?;
         tx.execute(
-            "UPDATE sessions SET updated_at_ms = ?2 WHERE id = ?1",
-            params![session_id, now],
+            "UPDATE sessions SET updated_at_ms = ?2, active_leaf_id = ?3 WHERE id = ?1",
+            params![msg.session_id, now, id],
         )?;
         tx.commit()?;
         drop(conn);
 
         let record = MessageRecord {
             id,
-            session_id: session_id.to_string(),
+            session_id: msg.session_id.to_string(),
             seq: next_seq,
-            turn_id: turn_id.map(ToOwned::to_owned),
-            role: role.to_string(),
-            content: content.to_string(),
-            reasoning: reasoning.map(ToOwned::to_owned),
-            tool_calls: tool_calls.to_vec(),
-            media: media.to_vec(),
-            usage: usage.cloned(),
+            turn_id: msg.turn_id.map(ToOwned::to_owned),
+            role: msg.role.to_string(),
+            content: msg.content.to_string(),
+            reasoning: msg.reasoning.map(ToOwned::to_owned),
+            tool_calls: msg.tool_calls.to_vec(),
+            media: msg.media.to_vec(),
+            citations: msg.citations.to_vec(),
+            usage: msg.usage.cloned(),
             created_at: ms_to_utc(now),
         };
         self.append_jsonl(&record);
         Ok(record)
+    }
+
+    /// Persist grounded inline citations onto an existing assistant message and refresh its JSONL mirror.
+    pub fn set_message_citations(
+        &self,
+        session_id: &str,
+        message_id: &str,
+        citations: &[CitationRef],
+    ) -> Result<()> {
+        if citations.is_empty() {
+            return Ok(());
+        }
+        let citations_json = serde_json::to_string(citations)?;
+        let conn = self.lock_conn();
+        conn.execute(
+            "UPDATE messages SET citations_json = ?3 WHERE session_id = ?1 AND id = ?2",
+            params![session_id, message_id, citations_json],
+        )?;
+        drop(conn);
+        self.rewrite_jsonl(session_id, &self.list_messages_after(session_id, 0)?);
+        Ok(())
     }
 
     /// Fill attachment lists omitted by earlier v2 imports. Leave all other
@@ -382,7 +498,7 @@ impl Store {
     ) -> Result<Vec<MessageRecord>> {
         let conn = self.read_conn();
         let mut stmt = conn.prepare(
-            "SELECT id, session_id, seq, turn_id, role, content, reasoning, tool_calls_json, media_json, usage_json, created_at_ms
+            "SELECT id, session_id, seq, turn_id, role, content, reasoning, tool_calls_json, media_json, usage_json, created_at_ms, citations_json
              FROM messages WHERE session_id = ?1 AND seq > ?2 ORDER BY seq ASC",
         )?;
         let rows = stmt
@@ -398,35 +514,24 @@ impl Store {
         limit: usize,
     ) -> Result<(Vec<MessageRecord>, bool, Option<i64>)> {
         let limit = limit.clamp(1, 200);
-        let fetch = (limit + 1) as i64;
-        let conn = self.read_conn();
-        let mut rows = if let Some(before) = before_seq {
-            let mut stmt = conn.prepare(
-                "SELECT id, session_id, seq, turn_id, role, content, reasoning, tool_calls_json, media_json, usage_json, created_at_ms
-                 FROM messages WHERE session_id = ?1 AND seq < ?2 ORDER BY seq DESC LIMIT ?3",
-            )?;
-            stmt.query_map(params![session_id, before, fetch], row_to_message)?
-                .collect::<std::result::Result<Vec<_>, _>>()?
-        } else {
-            let mut stmt = conn.prepare(
-                "SELECT id, session_id, seq, turn_id, role, content, reasoning, tool_calls_json, media_json, usage_json, created_at_ms
-                 FROM messages WHERE session_id = ?1 ORDER BY seq DESC LIMIT ?2",
-            )?;
-            stmt.query_map(params![session_id, fetch], row_to_message)?
-                .collect::<std::result::Result<Vec<_>, _>>()?
-        };
-
-        let has_more = rows.len() > limit;
+        // Paginate strictly along the active branch so hydrating a branched session
+        // never mixes in messages from abandoned sibling branches.
+        let mut branch: Vec<MessageRecord> = self
+            .list_active_branch_messages(session_id)?
+            .into_iter()
+            .filter(|m| before_seq.is_none_or(|before| m.seq < before))
+            .collect();
+        let has_more = branch.len() > limit;
         if has_more {
-            rows.truncate(limit);
+            let keep_from = branch.len() - limit;
+            branch.drain(..keep_from);
         }
-        rows.reverse();
         let next_before = if has_more {
-            rows.first().map(|m| m.seq)
+            branch.first().map(|m| m.seq)
         } else {
             None
         };
-        Ok((rows, has_more, next_before))
+        Ok((branch, has_more, next_before))
     }
 
     pub fn fork_session(
@@ -453,43 +558,40 @@ impl Store {
             src.team_workspace_id.as_deref(),
             Some(&fork_title),
         )?;
+        if let Some(work_mode) = src.work_mode {
+            self.update_session_work_mode(&forked.session_id, work_mode)?;
+        }
+        let notebook_maps =
+            self.clone_notebook_data_for_fork(source_session_id, &forked.session_id)?;
 
-        let msgs = self.list_messages_after(source_session_id, 0)?;
+        // Copy strictly from the active branch so sibling/abandoned branch messages
+        // never leak into the forked session.
+        let msgs = self.list_active_branch_messages(source_session_id)?;
         for msg in msgs {
             if let Some(max_seq) = up_to_seq
                 && msg.seq > max_seq
             {
                 break;
             }
-            self.append_message(
-                &forked.session_id,
-                msg.turn_id.as_deref(),
-                &msg.role,
-                &msg.content,
-                msg.reasoning.as_deref(),
-                &msg.tool_calls,
-                &msg.media,
-                None,
-            )?;
+            let remapped = crate::notebook_fork::remap_citations(
+                &msg.citations,
+                &notebook_maps.source_ids,
+                &notebook_maps.chunk_ids,
+            );
+            let _ = self.append_message_with_citations(NewMessage {
+                session_id: &forked.session_id,
+                turn_id: msg.turn_id.as_deref(),
+                role: &msg.role,
+                content: &msg.content,
+                reasoning: msg.reasoning.as_deref(),
+                tool_calls: &msg.tool_calls,
+                media: &msg.media,
+                usage: None,
+                citations: &remapped,
+            })?;
         }
         self.get_session(&forked.session_id)?
             .ok_or_else(|| eyre!("forked session missing"))
-    }
-
-    pub fn rollback_session(&self, session_id: &str, to_seq: i64) -> Result<usize> {
-        let conn = self.lock_conn();
-        let deleted = conn.execute(
-            "DELETE FROM messages WHERE session_id = ?1 AND seq > ?2",
-            params![session_id, to_seq],
-        )?;
-        conn.execute(
-            "UPDATE sessions SET updated_at_ms = ?2 WHERE id = ?1",
-            params![session_id, now_ms()],
-        )?;
-        drop(conn);
-        let remaining = self.list_messages_after(session_id, 0)?;
-        self.rewrite_jsonl(session_id, &remaining);
-        Ok(deleted)
     }
 
     // -----------------------------------------------------------------------

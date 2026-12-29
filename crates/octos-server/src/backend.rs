@@ -3,12 +3,15 @@
 //! `octos-harness` plugs in via [`crate::HarnessTurnBackend`], implementing [`TurnBackend`] and
 //! passing an `Arc<dyn TurnBackend>` into `AppState::new`.
 
+use std::sync::Arc;
+
 use async_trait::async_trait;
 use eyre::Result;
 use octos_store::LlmRouteSecret;
 use octos_ui_protocol::{
-    ApprovalDecision, McpConnectorConfig, MediaAttachment, MessageRecord, PendingApproval,
-    PendingUserQuestion, PermissionProfile, PlanStep, ToolCallRecord, ToolStatusItem, TurnUsage,
+    ApprovalDecision, CitationRef, McpConnectorConfig, MediaAttachment, MessageRecord,
+    PendingApproval, PendingUserQuestion, PermissionProfile, PlanStep, ToolCallRecord,
+    ToolStatusItem, TurnUsage,
 };
 use serde_json::Value;
 use tokio::sync::mpsc;
@@ -19,6 +22,7 @@ use tokio_util::sync::CancellationToken;
 pub struct TurnHandle {
     pub turn_id: String,
     cancel: CancellationToken,
+    pub(crate) input: Arc<std::sync::OnceLock<octos_harness::PendingInput>>,
 }
 
 impl TurnHandle {
@@ -26,6 +30,7 @@ impl TurnHandle {
         Self {
             turn_id: turn_id.into(),
             cancel: CancellationToken::new(),
+            input: Arc::default(),
         }
     }
 
@@ -66,17 +71,29 @@ pub struct TurnRequest {
     pub llm_route: Option<LlmRouteSecret>,
     pub fallback_routes: Vec<LlmRouteSecret>,
     pub mcp_connectors: Vec<McpConnectorConfig>,
+    pub notebook: Option<crate::notebook::NotebookTurnConfig>,
 }
 
 /// Streaming events produced by a [`TurnBackend`] during a turn.
 #[derive(Debug, Clone)]
 pub enum TurnEvent {
     Started,
+    SteerApplied {
+        text: String,
+    },
+    FollowUpApplied {
+        text: String,
+    },
     MessageDelta {
         delta: String,
     },
     ReasoningDelta {
         delta: String,
+    },
+    /// Discard only the pending model request. Completed tool steps stay intact.
+    DraftReset {
+        text_bytes: usize,
+        reasoning_bytes: usize,
     },
     ToolStarted {
         tool_call_id: String,
@@ -138,6 +155,7 @@ pub enum TurnEvent {
         content: String,
         reasoning: Option<String>,
         tool_calls: Vec<ToolCallRecord>,
+        citations: Vec<CitationRef>,
         usage: Option<TurnUsage>,
     },
     Error {
@@ -148,9 +166,51 @@ pub enum TurnEvent {
     },
 }
 
+/// Live OASP v0.3.0 semantic KV & anchor state observed for a session.
+#[derive(Clone)]
+pub struct SessionOaspState {
+    pub provider: Arc<octos_llm::oasp::OaspProvider>,
+    pub route_label: Option<String>,
+    /// Generation cap sent to this model on the last completed request.
+    pub last_max_output_tokens: Option<u32>,
+    pub server_ctx_id: Option<String>,
+    pub restored_boundary_id: Option<String>,
+    pub restored_prefix_tokens: Option<u64>,
+    pub re_prefill_tokens: Option<u64>,
+    pub anchor_count: Option<usize>,
+    pub tok_per_s: Option<f64>,
+    pub cache_read_tokens: u64,
+    pub input_tokens: u64,
+}
+
+impl SessionOaspState {
+    pub(crate) fn new(
+        provider: Arc<octos_llm::oasp::OaspProvider>,
+        route_label: Option<String>,
+    ) -> Self {
+        Self {
+            provider,
+            route_label,
+            last_max_output_tokens: None,
+            server_ctx_id: None,
+            restored_boundary_id: None,
+            restored_prefix_tokens: None,
+            re_prefill_tokens: None,
+            anchor_count: None,
+            tok_per_s: None,
+            cache_read_tokens: 0,
+            input_tokens: 0,
+        }
+    }
+}
+
 /// Minimal execution boundary between the thin server/CLI and an agent harness (`octos-harness`).
 #[async_trait]
 pub trait TurnBackend: Send + Sync + 'static {
+    fn supports_steering(&self) -> bool {
+        false
+    }
+
     /// Start executing a turn asynchronously, streaming [`TurnEvent`]s into `events`.
     async fn start_turn(
         &self,
@@ -180,6 +240,18 @@ pub trait TurnBackend: Send + Sync + 'static {
         decision: ApprovalDecision,
     ) -> Result<()>;
 
+    /// Deliver an approval decision with an optional granular scope (e.g. `exec_command:cargo test`).
+    async fn respond_approval_with_scope(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        decision: ApprovalDecision,
+        _scope: Option<&str>,
+    ) -> Result<()> {
+        self.respond_approval(session_id, request_id, decision)
+            .await
+    }
+
     /// Deliver structured user answers to a pending `user_question/requested` prompt.
     async fn respond_user_question(
         &self,
@@ -191,8 +263,26 @@ pub trait TurnBackend: Send + Sync + 'static {
     /// Advertise built-in tools supported by this backend for `tool/status/list`.
     async fn list_builtin_tools(&self) -> Vec<ToolStatusItem>;
 
+    /// Attach server-managed blackboard & peer runtime handles (called once from `AppState::with_memory`).
+    fn attach_peer_runtime(
+        &self,
+        _store: Arc<octos_store::Store>,
+        _hub: Arc<crate::hub::SessionHub>,
+        _peers: std::sync::Weak<crate::peers::PeerManager>,
+    ) {
+    }
+
+    /// Return live OASP provider and semantic KV telemetry for `session_id`, if active.
+    fn session_oasp_state(&self, _session_id: &str) -> Option<SessionOaspState> {
+        None
+    }
+
     /// Tear down a deleted session and reap any background commands it owns.
     async fn close_session(&self, _session_id: &str) {}
+
+    /// Invalidate cached session instructions and provider KV contexts for a profile
+    /// after long-term memory changes (`memory/delete`, `memory/edit`, `memory/consolidate`).
+    async fn invalidate_profile_sessions(&self, _profile_id: &str) {}
 
     /// Gracefully tear down all sessions and reap every background command process group.
     async fn shutdown(&self) {}
@@ -243,11 +333,13 @@ impl TurnBackend for StubTurnBackend {
                     content: reply,
                     reasoning: None,
                     tool_calls: Vec::new(),
+                    citations: Vec::new(),
                     usage: Some(TurnUsage {
                         input_tokens: req.input.len() as u64,
                         output_tokens: 16,
                         cache_read_tokens: 0,
                         cache_write_tokens: 0,
+                        ..Default::default()
                     }),
                 })
                 .await;

@@ -1,19 +1,17 @@
-# Testing (`next` / Octos 3.0)
+# Testing Octos 3.0
 
 CI behavior and governance are documented in [`CI_POLICY.md`](CI_POLICY.md).
 
 ## Workspace Checks (Exact CI Parity)
 
-Run the same checks that [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) runs on every `next` PR (Rust **`1.97.1`**):
+Run the same checks that [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) runs for PRs to `main` and `next` (Rust **`1.97.1`**):
 
 ```bash
 cargo +1.97.1 fmt --all -- --check
 cargo +1.97.1 check --workspace --all-targets --locked
-cargo +1.97.1 clippy --workspace --all-targets --locked
+cargo +1.97.1 clippy --workspace --all-targets --locked -- -D warnings
 cargo +1.97.1 test --workspace --locked
 ```
-
-> **Clippy note**: `.github/workflows/ci.yml` runs `cargo clippy --workspace --all-targets --locked` (without `-D warnings`); running with `-- -D warnings` locally is recommended before opening a PR.
 
 > **Local proxy note**: If your shell exports `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY`, unset them before running `cargo test --workspace` so loopback HTTP/WebSocket tests in `octos-llm` and `octos-server` connect directly to `127.0.0.1`.
 

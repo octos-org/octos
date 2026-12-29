@@ -346,22 +346,30 @@ pub(crate) async fn handle_memory_edit(
     let version = p.version.clone();
     let content = trimmed.to_string();
     let today = chrono::Local::now().date_naive();
+    let handle_sync = handle.clone();
     let res = tokio::task::spawn_blocking(move || {
         let _lock = consolidate::direct::lock_memory_writes_blocking(&mem_dir)?;
-        consolidate::direct::edit_entry(&mem_dir, &id, &version, &content, today)
+        let out = consolidate::direct::edit_entry(&mem_dir, &id, &version, &content, today)?;
+        if out.is_ok() {
+            let _ = handle_sync.sync_bank_to_recall_blocking();
+        }
+        Ok::<_, eyre::Report>(out)
     })
     .await
     .map_err(|_| RpcError::internal("memory edit task failed"))?
     .map_err(|e| RpcError::internal(format!("memory edit failed: {e}")))?;
 
     match res {
-        Ok(receipt) => Ok(json!({
-            "profile_id": profile_id,
-            "entry": {
-                "id": receipt.entry_id,
-                "version": receipt.version,
-            }
-        })),
+        Ok(receipt) => {
+            state.backend.invalidate_profile_sessions(&profile_id).await;
+            Ok(json!({
+                "profile_id": profile_id,
+                "entry": {
+                    "id": receipt.entry_id,
+                    "version": receipt.version,
+                }
+            }))
+        }
         Err(consolidate::direct::DirectError::NotFound) => {
             Err(RpcError::not_found("memory entry not found"))
         }
@@ -397,21 +405,29 @@ pub(crate) async fn handle_memory_delete(
     let id = p.id.clone();
     let version = p.version.clone();
     let today = chrono::Local::now().date_naive();
+    let handle_sync = handle.clone();
     let res = tokio::task::spawn_blocking(move || {
         let _lock = consolidate::direct::lock_memory_writes_blocking(&mem_dir)?;
-        consolidate::direct::delete_entry(&mem_dir, &id, &version, today)
+        let out = consolidate::direct::delete_entry(&mem_dir, &id, &version, today)?;
+        if out.is_ok() {
+            let _ = handle_sync.sync_bank_to_recall_blocking();
+        }
+        Ok::<_, eyre::Report>(out)
     })
     .await
     .map_err(|_| RpcError::internal("memory delete task failed"))?
     .map_err(|e| RpcError::internal(format!("memory delete failed: {e}")))?;
 
     match res {
-        Ok(receipt) => Ok(json!({
-            "profile_id": profile_id,
-            "ok": true,
-            "id": receipt.entry_id,
-            "version": receipt.version,
-        })),
+        Ok(receipt) => {
+            state.backend.invalidate_profile_sessions(&profile_id).await;
+            Ok(json!({
+                "profile_id": profile_id,
+                "ok": true,
+                "id": receipt.entry_id,
+                "version": receipt.version,
+            }))
+        }
         Err(consolidate::direct::DirectError::NotFound) => {
             Err(RpcError::not_found("memory entry not found"))
         }
@@ -625,11 +641,14 @@ pub(crate) async fn handle_memory_record_delete(
             .map_err(|e| RpcError::internal(format!("failed to delete memory record: {e}")))?;
 
     match outcome {
-        RecordDeleteOutcome::Deleted => Ok(json!({
-            "profile_id": profile_id,
-            "ok": true,
-            "id": p.id,
-        })),
+        RecordDeleteOutcome::Deleted => {
+            state.backend.invalidate_profile_sessions(&profile_id).await;
+            Ok(json!({
+                "profile_id": profile_id,
+                "ok": true,
+                "id": p.id,
+            }))
+        }
         RecordDeleteOutcome::NotFound => Err(RpcError::not_found("memory record not found")),
         RecordDeleteOutcome::Conflict(current_version) => Err(RpcError::conflict(format!(
             "version conflict (current version: {current_version})"
@@ -706,6 +725,12 @@ pub(crate) async fn handle_memory_consolidate(
         .consolidate(provider)
         .await
         .map_err(|e| RpcError::internal(format!("memory consolidation failed: {e}")))?;
+    if outcome.merge_applied || !outcome.hard_deleted.is_empty() {
+        let handle_sync = handle.clone();
+        let _ =
+            tokio::task::spawn_blocking(move || handle_sync.sync_bank_to_recall_blocking()).await;
+        state.backend.invalidate_profile_sessions(&profile_id).await;
+    }
     Ok(json!({
         "profile_id": profile_id,
         "skipped_clean": outcome.skipped_clean,
@@ -908,5 +933,139 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(overview["staging_notes_count"], 1);
+    }
+
+    #[tokio::test]
+    async fn memory_delete_invalidates_cached_sessions_and_bank_recall() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct TrackingBackend {
+            invalidated: Arc<std::sync::Mutex<Vec<String>>>,
+            calls: AtomicUsize,
+        }
+
+        #[async_trait::async_trait]
+        impl TurnBackend for TrackingBackend {
+            async fn start_turn(
+                &self,
+                req: TurnRequest,
+                _events: tokio::sync::mpsc::Sender<TurnEvent>,
+            ) -> eyre::Result<TurnHandle> {
+                Ok(TurnHandle::new(req.turn_id))
+            }
+            async fn respond_approval(
+                &self,
+                _session_id: &str,
+                _request_id: &str,
+                _decision: ApprovalDecision,
+            ) -> eyre::Result<()> {
+                Ok(())
+            }
+            async fn respond_user_question(
+                &self,
+                _session_id: &str,
+                _request_id: &str,
+                _answers: Value,
+            ) -> eyre::Result<()> {
+                Ok(())
+            }
+            async fn list_builtin_tools(&self) -> Vec<ToolStatusItem> {
+                Vec::new()
+            }
+            async fn invalidate_profile_sessions(&self, profile_id: &str) {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                self.invalidated
+                    .lock()
+                    .unwrap()
+                    .push(profile_id.to_string());
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let store = Arc::new(Store::open(dir.path()).unwrap());
+        let invalidated = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let backend: Arc<dyn TurnBackend> = Arc::new(TrackingBackend {
+            invalidated: invalidated.clone(),
+            calls: AtomicUsize::new(0),
+        });
+        let cfg = ServerConfig::new("127.0.0.1:0".parse().unwrap(), false, ws.clone());
+        let state = AppState::new(cfg, store.clone(), backend);
+
+        let alice = store
+            .create_user("alice2@example.com", "Alice", UserRole::User)
+            .unwrap();
+        let id_alice = AuthIdentity {
+            user: alice.clone(),
+            is_admin_token: false,
+            raw_token: None,
+        };
+
+        let alice_root = profile_memory_data_dir(dir.path(), &alice.id).unwrap();
+        let alice_mem = alice_root.join("memory");
+        let bank_dir = alice_mem.join("bank/entities");
+        std::fs::create_dir_all(&bank_dir).unwrap();
+        std::fs::write(
+            alice_mem.join("MEMORY.md"),
+            "- Secret launch code is ORBIT-9988 (updated: 2026-12-20) ^m4k2abq\n",
+        )
+        .unwrap();
+        std::fs::write(
+            bank_dir.join("launch.md"),
+            "# Launch\n\n- Secret launch code is ORBIT-9988 (updated: 2026-12-20) ^m4k2abq\n",
+        )
+        .unwrap();
+
+        // Search finds bank page BEFORE deletion.
+        let before = handle_memory_search(&state, &id_alice, json!({ "query": "ORBIT-9988" }))
+            .await
+            .unwrap();
+        assert_eq!(before["hits"].as_array().unwrap().len(), 1);
+
+        // Fetch entry version and delete it via `memory/delete`.
+        let entries = handle_memory_entries(&state, &id_alice, json!({}))
+            .await
+            .unwrap();
+        let version = entries["entries"][0]["version"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let deleted = handle_memory_delete(
+            &state,
+            &id_alice,
+            json!({ "id": "^m4k2abq", "version": version }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(deleted["ok"], true);
+
+        // 1. Profile sessions were invalidated immediately.
+        assert_eq!(
+            invalidated.lock().unwrap().as_slice(),
+            std::slice::from_ref(&alice.id)
+        );
+        // 2. Scrubbed bank page no longer contains ORBIT-9988 in RecallStore or memory_load.
+        let after = handle_memory_search(&state, &id_alice, json!({ "query": "ORBIT-9988" }))
+            .await
+            .unwrap();
+        let hits_json = serde_json::to_string(&after["hits"]).unwrap();
+        assert!(
+            !hits_json.contains("ORBIT-9988"),
+            "deleted memory must vanish from recall bank index immediately, got: {hits_json}"
+        );
+        let loaded = handle_memory_load(&state, &id_alice, json!({ "id": "bank:launch" }))
+            .await
+            .unwrap();
+        assert!(
+            !loaded["content"]
+                .as_str()
+                .unwrap_or("")
+                .contains("ORBIT-9988"),
+            "deleted memory must vanish from bank entity page"
+        );
+        // 3. Reloading workspace instructions no longer includes ORBIT-9988.
+        let fresh = octos_harness::instructions(&ws, Some(&alice_root)).unwrap();
+        assert!(!fresh.contains("ORBIT-9988"));
     }
 }

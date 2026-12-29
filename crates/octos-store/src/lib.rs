@@ -7,10 +7,17 @@
 //! - Minimal team workspaces, invitations, and per-workspace seat grants (`team`)
 
 pub mod auth;
+pub mod board;
 pub mod config;
 pub mod crypto;
 pub mod goal;
+pub mod notebook;
+mod notebook_fork;
+pub mod notebook_notes;
+pub mod notebook_search;
+pub mod peers;
 pub mod session;
+pub mod session_tree;
 pub mod team;
 
 use std::path::{Path, PathBuf};
@@ -29,7 +36,8 @@ pub use auth::AuthSessionRecord;
 pub use config::LlmRouteSecret;
 pub use crypto::MasterKey;
 pub use goal::{DEFAULT_GOAL_MAX_TURNS, GoalPatch, cron_is_due, validate_cron_expr};
-pub use session::validate_session_id;
+pub use notebook::{NewNotebookChunk, NewNotebookSource};
+pub use session::{NewMessage, validate_session_id};
 pub use team::{EffectiveGrant, TeamActor, TeamError};
 
 const READ_POOL_SIZE: usize = 4;
@@ -335,8 +343,193 @@ fn run_migrations(conn: &Connection) -> Result<()> {
         );
         CREATE INDEX IF NOT EXISTS idx_goals_profile ON goals(profile_id, updated_at_ms DESC);
         CREATE INDEX IF NOT EXISTS idx_goals_status ON goals(status, updated_at_ms ASC);
+
+        CREATE TABLE IF NOT EXISTS notebook_sources (
+            id TEXT PRIMARY KEY,
+            session_id TEXT NOT NULL,
+            title TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'ready',
+            selected INTEGER NOT NULL DEFAULT 1,
+            mime_type TEXT,
+            file_handle TEXT,
+            workspace_path TEXT,
+            source_url TEXT,
+            sensitivity_label TEXT,
+            page_count INTEGER,
+            chunk_count INTEGER NOT NULL DEFAULT 0,
+            word_count INTEGER NOT NULL DEFAULT 0,
+            error_message TEXT,
+            created_at_ms INTEGER NOT NULL,
+            updated_at_ms INTEGER NOT NULL,
+            FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_notebook_sources_session
+            ON notebook_sources(session_id, updated_at_ms DESC);
+
+        CREATE TABLE IF NOT EXISTS notebook_chunks (
+            id TEXT PRIMARY KEY,
+            source_id TEXT NOT NULL,
+            session_id TEXT NOT NULL,
+            chunk_index INTEGER NOT NULL,
+            page INTEGER,
+            line_start INTEGER,
+            line_end INTEGER,
+            section_heading TEXT,
+            text TEXT NOT NULL,
+            FOREIGN KEY (source_id) REFERENCES notebook_sources(id) ON DELETE CASCADE,
+            FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_notebook_chunks_source
+            ON notebook_chunks(source_id, chunk_index ASC);
+        CREATE INDEX IF NOT EXISTS idx_notebook_chunks_session
+            ON notebook_chunks(session_id);
+
+        CREATE VIRTUAL TABLE IF NOT EXISTS notebook_chunks_fts USING fts5(
+            chunk_id UNINDEXED,
+            source_id UNINDEXED,
+            session_id UNINDEXED,
+            title,
+            section_heading,
+            text,
+            tokenize = 'unicode61'
+        );
+
+        DROP TRIGGER IF EXISTS trg_notebook_chunks_ad;
+
+        CREATE TABLE IF NOT EXISTS notebook_notes (
+            id TEXT PRIMARY KEY,
+            session_id TEXT NOT NULL,
+            title TEXT NOT NULL,
+            content_markdown TEXT NOT NULL,
+            citations_json TEXT NOT NULL DEFAULT '[]',
+            promoted_source_id TEXT,
+            created_at_ms INTEGER NOT NULL,
+            updated_at_ms INTEGER NOT NULL,
+            FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_notebook_notes_session
+            ON notebook_notes(session_id, updated_at_ms DESC);
+
+        CREATE TABLE IF NOT EXISTS board_posts (
+            id TEXT PRIMARY KEY,
+            board_id TEXT NOT NULL,
+            seq INTEGER NOT NULL,
+            author TEXT NOT NULL,
+            topic TEXT NOT NULL,
+            body TEXT NOT NULL,
+            mentions_json TEXT NOT NULL DEFAULT '[]',
+            oasp_anchor_id TEXT,
+            created_at_ms INTEGER NOT NULL,
+            UNIQUE (board_id, seq)
+        );
+        CREATE INDEX IF NOT EXISTS idx_board_posts_board_seq
+            ON board_posts(board_id, seq ASC);
+        CREATE INDEX IF NOT EXISTS idx_board_posts_board_topic
+            ON board_posts(board_id, topic, seq ASC);
+
+        CREATE TABLE IF NOT EXISTS board_tasks (
+            id TEXT PRIMARY KEY,
+            board_id TEXT NOT NULL,
+            title TEXT NOT NULL,
+            description TEXT NOT NULL,
+            status TEXT NOT NULL,
+            owner TEXT,
+            created_by TEXT NOT NULL,
+            blocked_by_json TEXT NOT NULL DEFAULT '[]',
+            write_scopes_json TEXT NOT NULL DEFAULT '[]',
+            result_summary TEXT,
+            revision INTEGER NOT NULL DEFAULT 1,
+            created_at_ms INTEGER NOT NULL,
+            updated_at_ms INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_board_tasks_board_status
+            ON board_tasks(board_id, status, updated_at_ms DESC);
+
+        CREATE TABLE IF NOT EXISTS peers (
+            slug TEXT PRIMARY KEY,
+            originator_session_id TEXT NOT NULL,
+            owner_user_id TEXT NOT NULL,
+            profile_id TEXT NOT NULL,
+            peer_session_id TEXT NOT NULL UNIQUE,
+            kind TEXT NOT NULL,
+            status TEXT NOT NULL,
+            cwd TEXT NOT NULL,
+            worktree_branch TEXT,
+            parent_repo_root TEXT,
+            memory_namespace TEXT,
+            host_token_sha256 TEXT,
+            board_id TEXT NOT NULL,
+            group_id TEXT,
+            model TEXT,
+            effort TEXT,
+            last_summary TEXT,
+            last_error TEXT,
+            created_at_ms INTEGER NOT NULL,
+            updated_at_ms INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_peers_originator
+            ON peers(originator_session_id, updated_at_ms DESC);
+        CREATE INDEX IF NOT EXISTS idx_peers_owner
+            ON peers(owner_user_id, updated_at_ms DESC);
+        CREATE INDEX IF NOT EXISTS idx_peers_board
+            ON peers(board_id);
+
+        CREATE TABLE IF NOT EXISTS peer_contexts (
+            peer_slug TEXT NOT NULL,
+            context_id TEXT NOT NULL,
+            session_id TEXT NOT NULL UNIQUE,
+            cwd TEXT NOT NULL,
+            memory_namespace TEXT NOT NULL,
+            closed INTEGER NOT NULL DEFAULT 0,
+            share_history_json TEXT,
+            read_parent INTEGER NOT NULL DEFAULT 0,
+            initial_permission TEXT,
+            created_at_ms INTEGER NOT NULL,
+            updated_at_ms INTEGER NOT NULL,
+            PRIMARY KEY (peer_slug, context_id),
+            FOREIGN KEY (peer_slug) REFERENCES peers(slug) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_peer_contexts_session
+            ON peer_contexts(session_id);
+
+        CREATE TABLE IF NOT EXISTS peer_host_tools (
+            scope_key TEXT PRIMARY KEY,
+            version INTEGER NOT NULL DEFAULT 1,
+            tools_json TEXT NOT NULL,
+            generic_tools_json TEXT,
+            call_timeout_ms INTEGER NOT NULL,
+            approval_ttl_secs INTEGER NOT NULL,
+            max_result_bytes INTEGER NOT NULL,
+            updated_at_ms INTEGER NOT NULL
+        );
         ",
     )?;
+    ensure_column(conn, "sessions", "work_mode", "TEXT")?;
+    ensure_column(conn, "sessions", "active_leaf_id", "TEXT")?;
+    ensure_column(conn, "sessions", "pending_branch_summary", "TEXT")?;
+    ensure_column(
+        conn,
+        "messages",
+        "citations_json",
+        "TEXT NOT NULL DEFAULT '[]'",
+    )?;
+    ensure_column(conn, "messages", "parent_id", "TEXT")?;
+    ensure_column(conn, "messages", "branch_summary", "TEXT")?;
+    Ok(())
+}
+
+fn ensure_column(conn: &Connection, table: &str, column: &str, col_def: &str) -> Result<()> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let exists = stmt
+        .query_map([], |row| row.get::<_, String>(1))?
+        .filter_map(std::result::Result::ok)
+        .any(|name| name == column);
+    if !exists {
+        conn.execute_batch(&format!(
+            "ALTER TABLE {table} ADD COLUMN {column} {col_def};"
+        ))?;
+    }
     Ok(())
 }
 
@@ -458,6 +651,17 @@ mod tests {
             .open_or_create_session(None, &alice.id, "default", "/tmp/ws", None, Some("Test"))
             .unwrap();
         assert!(created);
+        store
+            .update_session_model(&sess.session_id, Some("model"), Some("high"))
+            .unwrap();
+        let selected = store.get_session(&sess.session_id).unwrap().unwrap();
+        assert_eq!(selected.effort.as_deref(), Some("high"));
+        store
+            .update_session_model(&sess.session_id, None, None)
+            .unwrap();
+        let reset = store.get_session(&sess.session_id).unwrap().unwrap();
+        assert_eq!(reset.model.as_deref(), Some("model"));
+        assert_eq!(reset.effort, None);
         let m1 = store
             .append_message(
                 &sess.session_id,
@@ -619,12 +823,14 @@ mod tests {
             output_tokens: 50,
             cache_read_tokens: 40,
             cache_write_tokens: 0,
+            ..Default::default()
         };
         let u2 = octos_ui_protocol::TurnUsage {
             input_tokens: 200,
             output_tokens: 30,
             cache_read_tokens: 60,
             cache_write_tokens: 0,
+            ..Default::default()
         };
         store
             .append_message(
@@ -699,6 +905,67 @@ mod tests {
         assert_eq!(mask_secret("sk-1234567890abcd"), "sk-1…abcd");
         assert_eq!(mask_secret("密钥测试abcdef尾缀结束"), "密钥测试…尾缀结束");
         assert_eq!(mask_secret("🔑🔐🔒🔓12345🎉🎊🎈🎁"), "🔑🔐🔒🔓…🎉🎊🎈🎁");
+    }
+
+    #[test]
+    fn profile_model_tracks_the_active_route_when_models_are_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        store.upsert_profile("alice", "Alice", None).unwrap();
+        let save = |id: &str, names: &[&str], primary: bool| {
+            let models = names.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+            store
+                .upsert_llm_route(
+                    Some(id),
+                    "alice",
+                    "openai",
+                    id,
+                    "https://api.openai.com/v1",
+                    None,
+                    &models,
+                    primary,
+                )
+                .unwrap();
+        };
+        let active = || store.get_profile("alice").unwrap().unwrap().default_model;
+        save("main", &["gpt-5", "gpt-4.1"], true);
+        save("backup", &["gpt-4o"], false);
+        assert_eq!(active().as_deref(), Some("gpt-5"));
+        store
+            .set_profile_default_model("alice", "custom", Some("medium"))
+            .unwrap();
+        save("main", &["gpt-5", "gpt-4.1"], true);
+        assert_eq!(active().as_deref(), Some("custom"));
+        store
+            .set_profile_default_model("alice", "gpt-4.1", None)
+            .unwrap();
+        save("main", &["gpt-5"], true);
+        assert_eq!(active().as_deref(), Some("gpt-5"));
+        assert!(store.delete_llm_route_for_profile("main", "alice").unwrap());
+        assert_eq!(active().as_deref(), Some("gpt-4o"));
+        assert!(
+            store
+                .get_llm_route("backup")
+                .unwrap()
+                .unwrap()
+                .config
+                .is_default
+        );
+        assert!(
+            store
+                .delete_llm_route_for_profile("backup", "alice")
+                .unwrap()
+        );
+        assert_eq!(active(), None);
+        assert_eq!(
+            store
+                .get_profile("alice")
+                .unwrap()
+                .unwrap()
+                .default_effort
+                .as_deref(),
+            Some("medium")
+        );
     }
 
     #[test]

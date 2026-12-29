@@ -1,0 +1,1197 @@
+use std::path::Path;
+use std::sync::Arc;
+
+use octos_ui_protocol::{
+    McpTransport, PermissionProfile, RpcError, SessionSummary, TurnFollowUpParams,
+    TurnFollowUpResult, TurnStartParams, TurnStartResult, TurnSteerInput, TurnSteerParams,
+    TurnSteerResult, events,
+};
+use serde_json::{Value, json};
+use tokio::sync::mpsc;
+use uuid::Uuid;
+
+use super::{load_session_for_write, map_store_err};
+use crate::AppState;
+use crate::auth::AuthIdentity;
+use crate::backend::{TurnEvent, TurnRequest};
+use crate::mcp::{allow_private_urls, validate_http_url_static};
+
+struct TurnSlotClear {
+    state: Arc<AppState>,
+    session_id: String,
+    turn_id: String,
+    active: bool,
+}
+
+impl TurnSlotClear {
+    fn new(state: Arc<AppState>, session_id: String, turn_id: String) -> Self {
+        Self {
+            state,
+            session_id,
+            turn_id,
+            active: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for TurnSlotClear {
+    fn drop(&mut self) {
+        if self.active
+            && let Ok(rt) = tokio::runtime::Handle::try_current()
+        {
+            let state = self.state.clone();
+            let session_id = std::mem::take(&mut self.session_id);
+            let turn_id = std::mem::take(&mut self.turn_id);
+            rt.spawn(async move {
+                state.hub.finish_turn(&session_id, &turn_id).await;
+            });
+        }
+    }
+}
+
+pub(super) async fn handle_turn_steer(
+    state: &Arc<AppState>,
+    identity: &AuthIdentity,
+    p: TurnSteerParams,
+) -> Result<TurnSteerResult, RpcError> {
+    load_session_for_write(state, identity, &p.session_id)?;
+    if p.require_active && p.expected_turn_id.is_none() {
+        return Err(RpcError::invalid_params(
+            "require_active needs expected_turn_id",
+        ));
+    }
+    let input = p
+        .input
+        .into_iter()
+        .map(|TurnSteerInput::Text { text }| text)
+        .collect::<Vec<_>>()
+        .join("\n");
+    if input.trim().is_empty() {
+        return Err(RpcError::invalid_params(
+            "turn/steer requires nonempty text",
+        ));
+    }
+    if let Some(turn_id) = state
+        .hub
+        .steer_turn(
+            &p.session_id,
+            &identity.user.id,
+            p.expected_turn_id.as_deref(),
+            &input,
+        )
+        .await?
+    {
+        return Ok(TurnSteerResult {
+            turn_id,
+            steered: true,
+        });
+    }
+    if p.require_active {
+        return Err(RpcError::invalid_request(
+            "the expected turn is no longer active",
+        ));
+    }
+    let started = handle_turn_start(
+        state,
+        identity,
+        TurnStartParams {
+            session_id: p.session_id,
+            input,
+            media: Vec::new(),
+            permission_profile: None,
+            model: None,
+            effort: None,
+            grounding_mode: None,
+            source_ids: None,
+        },
+    )
+    .await?;
+    Ok(TurnSteerResult {
+        turn_id: started.turn_id,
+        steered: false,
+    })
+}
+
+pub(super) async fn handle_turn_follow_up(
+    state: &Arc<AppState>,
+    identity: &AuthIdentity,
+    p: TurnFollowUpParams,
+) -> Result<TurnFollowUpResult, RpcError> {
+    load_session_for_write(state, identity, &p.session_id)?;
+    if p.require_active && p.expected_turn_id.is_none() {
+        return Err(RpcError::invalid_params(
+            "require_active needs expected_turn_id",
+        ));
+    }
+    let input = p
+        .input
+        .into_iter()
+        .map(|TurnSteerInput::Text { text }| text)
+        .collect::<Vec<_>>()
+        .join("\n");
+    if input.trim().is_empty() {
+        return Err(RpcError::invalid_params(
+            "turn/follow_up requires nonempty text",
+        ));
+    }
+    if let Some(turn_id) = state
+        .hub
+        .follow_up_turn(
+            &p.session_id,
+            &identity.user.id,
+            p.expected_turn_id.as_deref(),
+            &input,
+        )
+        .await?
+    {
+        return Ok(TurnFollowUpResult {
+            turn_id,
+            queued: true,
+        });
+    }
+    if p.require_active {
+        return Err(RpcError::invalid_request(
+            "the expected turn is no longer active",
+        ));
+    }
+    let started = handle_turn_start(
+        state,
+        identity,
+        TurnStartParams {
+            session_id: p.session_id,
+            input,
+            media: Vec::new(),
+            permission_profile: None,
+            model: None,
+            effort: None,
+            grounding_mode: None,
+            source_ids: None,
+        },
+    )
+    .await?;
+    Ok(TurnFollowUpResult {
+        turn_id: started.turn_id,
+        queued: false,
+    })
+}
+
+pub(super) async fn handle_turn_start(
+    state: &Arc<AppState>,
+    identity: &AuthIdentity,
+    p: TurnStartParams,
+) -> Result<TurnStartResult, RpcError> {
+    let sess = load_session_for_write(state, identity, &p.session_id)?;
+    let perm = p.permission_profile.unwrap_or(sess.permission_profile);
+    if perm == PermissionProfile::Full && !state.config.solo_mode && !identity.is_admin() {
+        return Err(RpcError::permission_denied(
+            "full permission profile requires solo mode or admin authority",
+        ));
+    }
+
+    let turn_id = format!("trn_{}", Uuid::now_v7().simple());
+    for att in &p.media {
+        match crate::files::resolve_upload_handle(
+            &state.store.uploads_dir(),
+            &identity.user.id,
+            identity.is_admin(),
+            &att.handle,
+        ) {
+            Ok(_) => {}
+            Err(axum::http::StatusCode::FORBIDDEN) => {
+                return Err(RpcError::permission_denied(format!(
+                    "attachment `{}` does not belong to this user",
+                    att.filename
+                )));
+            }
+            Err(_) => {
+                return Err(RpcError::invalid_params(format!(
+                    "attachment `{}` is invalid or missing",
+                    att.filename
+                )));
+            }
+        }
+    }
+    let notebook = crate::notebook::build_turn_context(
+        state,
+        &sess,
+        p.grounding_mode,
+        p.source_ids.as_deref(),
+    )?;
+
+    // Reserve the active turn slot BEFORE mutating session config/history or starting the
+    // backend so concurrent turn conflicts fail cleanly with zero SQLite pollution or
+    // active_cancels race. `slot_guard` ensures cancel-safety if this future is dropped or panics.
+    let slot_handle = crate::backend::TurnHandle::new(turn_id.clone());
+    if let Err(msg) = state
+        .hub
+        .register_turn(
+            &sess.session_id,
+            &identity.user.id,
+            sess.team_workspace_id.clone(),
+            slot_handle.clone(),
+        )
+        .await
+    {
+        return Err(RpcError::conflict(msg));
+    }
+    let mut slot_guard =
+        TurnSlotClear::new(state.clone(), sess.session_id.clone(), turn_id.clone());
+
+    if p.permission_profile.is_some() {
+        let _ = state
+            .store
+            .update_session_permission(&sess.session_id, perm);
+    }
+    let session_effort = p
+        .effort
+        .as_deref()
+        .or(sess.effort.as_deref())
+        .filter(|&level| level != "default");
+    if p.model.is_some() || p.effort.is_some() {
+        state
+            .store
+            .update_session_model(&sess.session_id, p.model.as_deref(), session_effort)
+            .map_err(map_store_err)?;
+    }
+
+    let history = match state.store.list_active_branch_messages(&sess.session_id) {
+        Ok(h) => h,
+        Err(err) => {
+            state.hub.finish_turn(&sess.session_id, &turn_id).await;
+            slot_guard.disarm();
+            return Err(map_store_err(err));
+        }
+    };
+
+    // Best-effort pre-turn workspace filesystem checkpoint for rollback/branch recovery.
+    // StrictSources turns only mount read-only `notebook_retrieve`, so they cannot write files.
+    let is_strict_sources = notebook
+        .as_ref()
+        .is_some_and(|nb| nb.grounding_mode == octos_ui_protocol::GroundingMode::StrictSources);
+    let capture_checkpoint = perm != PermissionProfile::ReadOnly && !is_strict_sources;
+    if capture_checkpoint {
+        let state_chk = state.clone();
+        let sid_chk = sess.session_id.clone();
+        let ws_chk = std::path::PathBuf::from(&sess.workspace_root);
+        let tid_chk = turn_id.clone();
+        let label_chk = p.input.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            state_chk
+                .checkpoints
+                .capture_before_turn(&sid_chk, &ws_chk, &tid_chk, &label_chk)
+        })
+        .await;
+    }
+
+    // Persist user message after holding the exclusive turn slot.
+    if let Err(err) = state.store.append_message(
+        &sess.session_id,
+        Some(&turn_id),
+        "user",
+        &p.input,
+        None,
+        &[],
+        &p.media,
+        None,
+    ) {
+        state.hub.finish_turn(&sess.session_id, &turn_id).await;
+        slot_guard.disarm();
+        return Err(map_store_err(err));
+    }
+
+    // Automatically name sessions that still carry the default placeholder title
+    // so the sidebar reflects the conversation's real subject immediately.
+    let auto_title_provisional = if crate::session_title::is_placeholder_title(&sess.title) {
+        let source_titles: Vec<String> = state
+            .store
+            .list_notebook_sources(&sess.session_id)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|s| s.selected)
+            .map(|s| s.title)
+            .collect();
+        let attachment_names: Vec<String> = p.media.iter().map(|m| m.filename.clone()).collect();
+        if let Some(provisional) = crate::session_title::derive_title_from_turn_start(
+            &p.input,
+            &source_titles,
+            &attachment_names,
+        ) {
+            let _ = state
+                .store
+                .update_session_title(&sess.session_id, &provisional);
+            Some(provisional)
+        } else {
+            Some(sess.title.clone())
+        }
+    } else {
+        None
+    };
+
+    match crate::notebook::maybe_short_circuit_empty_strict(
+        state,
+        &sess.session_id,
+        &turn_id,
+        notebook.as_ref(),
+    ) {
+        Ok(true) => {
+            state.hub.finish_turn(&sess.session_id, &turn_id).await;
+            slot_guard.disarm();
+            return Ok(TurnStartResult {
+                turn_id,
+                session_id: sess.session_id,
+            });
+        }
+        Ok(false) => {}
+        Err(err) => {
+            state.hub.finish_turn(&sess.session_id, &turn_id).await;
+            slot_guard.disarm();
+            return Err(err);
+        }
+    }
+
+    let (profile, routes) = match state.store.profile_llm_settings(&sess.profile_id) {
+        Ok(settings) => settings,
+        Err(err) => {
+            state.hub.finish_turn(&sess.session_id, &turn_id).await;
+            slot_guard.disarm();
+            return Err(map_store_err(err));
+        }
+    };
+    let model = p
+        .model
+        .or(sess.model.clone())
+        .or_else(|| profile.as_ref().and_then(|pr| pr.default_model.clone()));
+    let mut routes = routes.into_iter();
+    let llm_route = routes.next();
+    let fallback_routes = routes.collect();
+    let effective_model = model.as_deref().or_else(|| {
+        llm_route
+            .as_ref()
+            .and_then(|r| r.config.models.first().map(String::as_str))
+    });
+    let effort = session_effort
+        .map(str::to_owned)
+        .or_else(|| profile.as_ref().and_then(|pr| pr.default_effort.clone()))
+        .or_else(|| {
+            effective_model
+                .and_then(octos_llm::default_effort_for_model)
+                .map(|e| match e {
+                    octos_llm::Effort::Off => "off",
+                    octos_llm::Effort::Low => "low",
+                    octos_llm::Effort::Medium => "medium",
+                    octos_llm::Effort::High => "high",
+                    octos_llm::Effort::Max => "max",
+                })
+                .map(str::to_owned)
+        });
+    let allow_private = allow_private_urls(state.config.solo_mode);
+    let mcp_connectors: Vec<_> = state
+        .store
+        .list_mcp_connectors(&sess.profile_id)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|c| match &c.transport {
+            McpTransport::Stdio { .. } => state.config.solo_mode || identity.is_admin(),
+            McpTransport::Http { url, .. } => validate_http_url_static(url, allow_private).is_ok(),
+        })
+        .collect();
+
+    let approval_scopes: Vec<String> = match state.store.list_approval_scopes(&sess.session_id) {
+        Ok(scopes) => scopes.into_iter().map(|s| s.scope).collect(),
+        Err(err) => {
+            state.hub.finish_turn(&sess.session_id, &turn_id).await;
+            slot_guard.disarm();
+            return Err(map_store_err(err));
+        }
+    };
+
+    let followup_input = p.input.clone();
+    let followup_route = llm_route.clone();
+    let followup_model = model.clone();
+    let (ev_tx, mut ev_rx) = mpsc::channel::<TurnEvent>(128);
+    let req = TurnRequest {
+        session_id: sess.session_id.clone(),
+        turn_id: turn_id.clone(),
+        workspace_root: sess.workspace_root.clone(),
+        input: p.input,
+        media: p.media,
+        actor_user_id: Some(identity.user.id.clone()),
+        actor_is_admin: identity.is_admin(),
+        history,
+        permission_profile: perm,
+        approval_scopes,
+        allow_saved_approval_scopes: true,
+        allow_user_questions: true,
+        model,
+        effort,
+        llm_route,
+        fallback_routes,
+        mcp_connectors,
+        notebook,
+    };
+
+    let turn_started_at = std::time::SystemTime::now();
+    let backend_handle = match state
+        .backend
+        .start_turn_with_handle(req, ev_tx, slot_handle.clone())
+        .await
+    {
+        Ok(h) => h,
+        Err(err) => {
+            state.hub.finish_turn(&sess.session_id, &turn_id).await;
+            slot_guard.disarm();
+            return Err(map_store_err(err));
+        }
+    };
+
+    // Pump TurnEvents -> WebSocket notifications + SQLite assistant message persistence.
+    let st = state.clone();
+    let sess_for_pump = sess.clone();
+    let sid = sess.session_id.clone();
+    let tid = turn_id.clone();
+    tokio::spawn(async move {
+        let mut slot_guard = slot_guard;
+        let mut streamed_text = String::new();
+        let mut streamed_reasoning = String::new();
+        let mut turn_deliverables: Vec<octos_ui_protocol::MediaAttachment> = Vec::new();
+        let mut completed = false;
+        let close_input = || {
+            if let Some(input) = slot_handle.input.get() {
+                let inputs = input.close();
+                if !inputs.is_empty() {
+                    let reason = if slot_handle.is_cancelled() {
+                        "interrupted"
+                    } else {
+                        "turn_ended"
+                    };
+                    st.hub.emit_session_event(
+                        &sid,
+                        Some(&tid),
+                        events::TURN_STEER_DROPPED,
+                        json!({ "inputs": inputs, "reason": reason }),
+                    );
+                }
+            }
+        };
+        let mut forwarded_cancel = slot_handle.is_cancelled();
+        if forwarded_cancel {
+            backend_handle.cancel();
+        }
+
+        loop {
+            let ev = tokio::select! {
+                ev = ev_rx.recv() => match ev {
+                    Some(ev) => ev,
+                    None => break,
+                },
+                _ = slot_handle.cancelled(), if !forwarded_cancel => {
+                    forwarded_cancel = true;
+                    backend_handle.cancel();
+                    continue;
+                }
+            };
+            match ev {
+                TurnEvent::Started => {
+                    st.hub
+                        .emit_session_event(&sid, Some(&tid), events::TURN_STARTED, json!({}));
+                }
+                TurnEvent::SteerApplied { text } => {
+                    // Finish any text already shown before the new user message.
+                    // Tool records and usage belong to the turn's terminal reply.
+                    let partial = std::mem::take(&mut streamed_text);
+                    for (role, content) in [("assistant", &partial), ("user", &text)] {
+                        if !content.trim().is_empty()
+                            && let Err(err) = st.store.append_message(
+                                &sid,
+                                Some(&tid),
+                                role,
+                                content,
+                                None,
+                                &[],
+                                &[],
+                                None,
+                            )
+                        {
+                            st.hub.emit_session_event(
+                                &sid, Some(&tid), events::WARNING,
+                                json!({ "message": format!("Could not save {role} message: {err}") }),
+                            );
+                        }
+                    }
+                    st.hub.emit_session_event(
+                        &sid,
+                        Some(&tid),
+                        events::TURN_STEER_APPLIED,
+                        json!({ "text": text }),
+                    );
+                }
+                TurnEvent::FollowUpApplied { text } => {
+                    let partial = std::mem::take(&mut streamed_text);
+                    for (role, content) in [("assistant", &partial), ("user", &text)] {
+                        if !content.trim().is_empty()
+                            && let Err(err) = st.store.append_message(
+                                &sid,
+                                Some(&tid),
+                                role,
+                                content,
+                                None,
+                                &[],
+                                &[],
+                                None,
+                            )
+                        {
+                            st.hub.emit_session_event(
+                                &sid, Some(&tid), events::WARNING,
+                                json!({ "message": format!("Could not save {role} message: {err}") }),
+                            );
+                        }
+                    }
+                    st.hub.emit_session_event(
+                        &sid,
+                        Some(&tid),
+                        events::TURN_FOLLOW_UP_APPLIED,
+                        json!({ "text": text }),
+                    );
+                }
+                TurnEvent::DraftReset {
+                    text_bytes,
+                    reasoning_bytes,
+                } => {
+                    streamed_text.truncate(streamed_text.len() - text_bytes);
+                    streamed_reasoning.truncate(streamed_reasoning.len() - reasoning_bytes);
+                }
+                TurnEvent::MessageDelta { delta } => {
+                    streamed_text.push_str(&delta);
+                    st.hub.emit_session_event(
+                        &sid,
+                        Some(&tid),
+                        events::MESSAGE_DELTA,
+                        json!({ "delta": delta }),
+                    );
+                }
+                TurnEvent::ReasoningDelta { delta } => {
+                    streamed_reasoning.push_str(&delta);
+                    st.hub.emit_session_event(
+                        &sid,
+                        Some(&tid),
+                        events::MESSAGE_REASONING_DELTA,
+                        json!({ "delta": delta }),
+                    );
+                }
+                TurnEvent::ToolStarted {
+                    tool_call_id,
+                    name,
+                    arguments,
+                } => {
+                    st.hub.emit_session_event(
+                        &sid,
+                        Some(&tid),
+                        events::TOOL_STARTED,
+                        json!({ "tool_call_id": tool_call_id, "name": name, "arguments": arguments }),
+                    );
+                }
+                TurnEvent::ToolProgress {
+                    tool_call_id,
+                    output,
+                } => {
+                    st.hub.emit_session_event(
+                        &sid,
+                        Some(&tid),
+                        events::TOOL_PROGRESS,
+                        json!({ "tool_call_id": tool_call_id, "output": output }),
+                    );
+                }
+                TurnEvent::ToolCompleted {
+                    tool_call_id,
+                    name,
+                    output,
+                    is_error,
+                } => {
+                    st.hub.emit_session_event(
+                        &sid,
+                        Some(&tid),
+                        events::TOOL_COMPLETED,
+                        json!({
+                            "tool_call_id": tool_call_id,
+                            "name": name,
+                            "output": output,
+                            "is_error": is_error,
+                        }),
+                    );
+                }
+                TurnEvent::ApprovalRequested(approval) => {
+                    let payload = serde_json::to_value(&approval).unwrap_or(json!({}));
+                    st.hub.push_pending_approval(approval).await;
+                    st.hub.emit_session_event(
+                        &sid,
+                        Some(&tid),
+                        events::APPROVAL_REQUESTED,
+                        payload,
+                    );
+                }
+                TurnEvent::ApprovalAutoResolved { request_id, scope } => {
+                    st.hub.emit_session_event(
+                        &sid,
+                        Some(&tid),
+                        events::APPROVAL_AUTO_RESOLVED,
+                        json!({ "request_id": request_id, "scope": scope }),
+                    );
+                }
+                TurnEvent::ApprovalDecided {
+                    request_id,
+                    decision,
+                } => {
+                    st.hub.resolve_pending_approval(&sid, &request_id).await;
+                    st.hub.emit_session_event(
+                        &sid,
+                        Some(&tid),
+                        events::APPROVAL_DECIDED,
+                        json!({ "request_id": request_id, "decision": decision }),
+                    );
+                }
+                TurnEvent::ApprovalCancelled { request_id } => {
+                    st.hub.resolve_pending_approval(&sid, &request_id).await;
+                    st.hub.emit_session_event(
+                        &sid,
+                        Some(&tid),
+                        events::APPROVAL_CANCELLED,
+                        json!({ "request_id": request_id }),
+                    );
+                }
+                TurnEvent::UserQuestionRequested(q) => {
+                    let payload = serde_json::to_value(&q).unwrap_or(json!({}));
+                    st.hub.push_pending_question(q).await;
+                    st.hub.emit_session_event(
+                        &sid,
+                        Some(&tid),
+                        events::USER_QUESTION_REQUESTED,
+                        payload,
+                    );
+                }
+                TurnEvent::UserQuestionAnswered {
+                    request_id,
+                    answers,
+                } => {
+                    st.hub.resolve_pending_question(&sid, &request_id).await;
+                    st.hub.emit_session_event(
+                        &sid,
+                        Some(&tid),
+                        events::USER_QUESTION_ANSWERED,
+                        json!({ "request_id": request_id, "answers": answers }),
+                    );
+                }
+                TurnEvent::UserQuestionCancelled { request_id } => {
+                    st.hub.resolve_pending_question(&sid, &request_id).await;
+                    st.hub.emit_session_event(
+                        &sid,
+                        Some(&tid),
+                        events::USER_QUESTION_CANCELLED,
+                        json!({ "request_id": request_id }),
+                    );
+                }
+                TurnEvent::FileAttached {
+                    handle,
+                    filename,
+                    mime_type,
+                } => {
+                    let resolved_deliverable =
+                        crate::notebook_ingest::workspace_relative_deliverable(
+                            Path::new(&sess_for_pump.workspace_root),
+                            &handle,
+                        );
+                    let size_bytes = resolved_deliverable
+                        .as_ref()
+                        .and_then(|(_, abs)| std::fs::metadata(abs).ok().map(|m| m.len()));
+                    let deliverable_ref =
+                        resolved_deliverable.map(|(rel, _)| rel).unwrap_or(handle);
+                    if !deliverable_ref.is_empty()
+                        && !turn_deliverables
+                            .iter()
+                            .any(|item| item.handle == deliverable_ref)
+                    {
+                        turn_deliverables.push(octos_ui_protocol::MediaAttachment {
+                            handle: deliverable_ref.clone(),
+                            filename: filename.clone(),
+                            mime_type: mime_type.clone(),
+                            size_bytes,
+                        });
+                    }
+                    st.hub.emit_session_event(
+                        &sid,
+                        Some(&tid),
+                        events::FILE_ATTACHED,
+                        json!({
+                            "handle": deliverable_ref,
+                            "path": deliverable_ref,
+                            "filename": filename,
+                            "mime_type": mime_type,
+                            "size_bytes": size_bytes,
+                        }),
+                    );
+                }
+                TurnEvent::PlanUpdated { steps } => {
+                    st.hub.emit_session_event(
+                        &sid,
+                        Some(&tid),
+                        events::PLAN_UPDATED,
+                        json!({ "steps": steps }),
+                    );
+                }
+                TurnEvent::ProgressUpdated { message, percent } => {
+                    st.hub.emit_session_event(
+                        &sid,
+                        Some(&tid),
+                        events::PROGRESS_UPDATED,
+                        json!({ "message": message, "percent": percent }),
+                    );
+                }
+                TurnEvent::Warning { message } => {
+                    st.hub.emit_session_event(
+                        &sid,
+                        Some(&tid),
+                        events::WARNING,
+                        json!({ "message": message }),
+                    );
+                }
+                TurnEvent::ModelResponse {
+                    iteration,
+                    stop_reason,
+                    tool_calls,
+                    usage,
+                } => {
+                    st.hub.emit_session_event(
+                        &sid,
+                        Some(&tid),
+                        events::MODEL_RESPONSE,
+                        json!({
+                            "iteration": iteration,
+                            "stop_reason": stop_reason,
+                            "tool_calls": tool_calls,
+                            "usage": usage,
+                        }),
+                    );
+                }
+                TurnEvent::Completed {
+                    content,
+                    reasoning,
+                    tool_calls,
+                    citations,
+                    usage,
+                } => {
+                    completed = true;
+                    close_input();
+                    if capture_checkpoint {
+                        let st_f = st.clone();
+                        let sid_f = sid.clone();
+                        let tid_f = tid.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            st_f.checkpoints.finalize_turn(&sid_f, &tid_f);
+                        })
+                        .await;
+                    }
+                    let final_text = if content.is_empty() {
+                        streamed_text.clone()
+                    } else {
+                        content
+                    };
+                    let final_reasoning = reasoning.or_else(|| {
+                        if streamed_reasoning.is_empty() {
+                            None
+                        } else {
+                            Some(streamed_reasoning.clone())
+                        }
+                    });
+                    // The preview is available at delivery. Index the finished
+                    // version once, after any remaining tool edits in this turn.
+                    let root = Path::new(&sess_for_pump.workspace_root);
+                    for item in &mut turn_deliverables {
+                        if let Some((_, path)) =
+                            crate::notebook_ingest::workspace_relative_deliverable(
+                                root,
+                                &item.handle,
+                            )
+                        {
+                            item.size_bytes = std::fs::metadata(path).ok().map(|meta| meta.len());
+                            auto_import_deliverable_to_notebook(&st, &sess_for_pump, &item.handle)
+                                .await;
+                        }
+                    }
+                    for (rel, abs) in
+                        collect_turn_deliverables(root, &final_text, &tool_calls, turn_started_at)
+                    {
+                        if turn_deliverables.iter().any(|item| item.handle == rel) {
+                            continue;
+                        }
+                        let filename = abs
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or(&rel)
+                            .to_string();
+                        let ext = abs
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .map(str::to_ascii_lowercase)
+                            .unwrap_or_default();
+                        let mime_type = if ext.is_empty() {
+                            None
+                        } else {
+                            Some(crate::notebook_chunk::guess_mime(&ext).to_string())
+                        };
+                        let size_bytes = std::fs::metadata(&abs).ok().map(|m| m.len());
+                        st.hub.emit_session_event(
+                            &sid,
+                            Some(&tid),
+                            events::FILE_ATTACHED,
+                            json!({
+                                "handle": rel,
+                                "path": rel,
+                                "filename": filename,
+                                "mime_type": mime_type,
+                                "size_bytes": size_bytes,
+                            }),
+                        );
+                        turn_deliverables.push(octos_ui_protocol::MediaAttachment {
+                            handle: rel,
+                            filename,
+                            mime_type,
+                            size_bytes,
+                        });
+                    }
+                    let _ = st
+                        .store
+                        .append_message_with_citations(octos_store::NewMessage {
+                            session_id: &sid,
+                            turn_id: Some(&tid),
+                            role: "assistant",
+                            content: &final_text,
+                            reasoning: final_reasoning.as_deref(),
+                            tool_calls: &tool_calls,
+                            media: &turn_deliverables,
+                            usage: usage.as_ref(),
+                            citations: &citations,
+                        });
+                    // Refine the auto-generated provisional title with the assistant's
+                    // opening topic heading when present, unless the user renamed it.
+                    if let Some(ref provisional) = auto_title_provisional
+                        && let Some(refined) =
+                            crate::session_title::extract_title_from_assistant_reply(&final_text)
+                        && let Ok(Some(current)) = st.store.get_session(&sid)
+                        && (current.title == *provisional
+                            || crate::session_title::is_placeholder_title(&current.title))
+                    {
+                        let _ = st.store.update_session_title(&sid, &refined);
+                    }
+                    let deliverable_handles: Vec<String> = turn_deliverables
+                        .iter()
+                        .map(|item| item.handle.clone())
+                        .collect();
+                    let mut done_payload = json!({ "usage": usage, "citations": citations });
+                    if !deliverable_handles.is_empty() {
+                        done_payload["media"] = json!(deliverable_handles);
+                    }
+                    st.hub.emit_session_event(
+                        &sid,
+                        Some(&tid),
+                        events::TURN_COMPLETED,
+                        done_payload,
+                    );
+                    if followup_route.is_some() && final_text.trim().chars().count() >= 40 {
+                        let st_f = st.clone();
+                        let sid_f = sid.clone();
+                        let tid_f = tid.clone();
+                        let route_f = followup_route.clone();
+                        let model_f = followup_model.clone();
+                        let input_f = followup_input.clone();
+                        let reply_f = final_text.clone();
+                        tokio::spawn(async move {
+                            let Some(suggestion) =
+                                crate::harness_backend::generate_followup_suggestion(
+                                    route_f.as_ref(),
+                                    model_f.as_deref(),
+                                    allow_private,
+                                    &input_f,
+                                    &reply_f,
+                                    &deliverable_handles,
+                                )
+                                .await
+                            else {
+                                return;
+                            };
+                            if st_f.hub.turn_state(&sid_f).await.active_turn_id.is_some() {
+                                return;
+                            }
+                            st_f.hub.emit_session_event(
+                                &sid_f,
+                                Some(&tid_f),
+                                events::TURN_FOLLOWUP_SUGGESTED,
+                                json!({
+                                    "turn_id": tid_f,
+                                    "suggestion": suggestion,
+                                }),
+                            );
+                        });
+                    }
+                    break;
+                }
+                TurnEvent::Error {
+                    message,
+                    tool_calls,
+                    usage,
+                } => {
+                    completed = true;
+                    close_input();
+                    if capture_checkpoint {
+                        let st_f = st.clone();
+                        let sid_f = sid.clone();
+                        let tid_f = tid.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            st_f.checkpoints.finalize_turn(&sid_f, &tid_f);
+                        })
+                        .await;
+                    }
+                    let has_partial = !tool_calls.is_empty()
+                        || !streamed_text.trim().is_empty()
+                        || !streamed_reasoning.trim().is_empty();
+                    if has_partial {
+                        let partial_reasoning = if streamed_reasoning.is_empty() {
+                            None
+                        } else {
+                            Some(streamed_reasoning.as_str())
+                        };
+                        let _ = st.store.append_message(
+                            &sid,
+                            Some(&tid),
+                            "assistant",
+                            &streamed_text,
+                            partial_reasoning,
+                            &tool_calls,
+                            &[],
+                            usage.as_ref(),
+                        );
+                    } else if let Some(usage) = &usage {
+                        let _ = st.store.set_turn_usage(&sid, &tid, usage);
+                    }
+                    st.hub.emit_session_event(
+                        &sid,
+                        Some(&tid),
+                        events::TURN_ERROR,
+                        json!({ "message": message, "usage": usage }),
+                    );
+                    break;
+                }
+            }
+        }
+
+        if !completed {
+            close_input();
+            if capture_checkpoint {
+                let st_f = st.clone();
+                let sid_f = sid.clone();
+                let tid_f = tid.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    st_f.checkpoints.finalize_turn(&sid_f, &tid_f);
+                })
+                .await;
+            }
+            st.hub.emit_session_event(
+                &sid,
+                Some(&tid),
+                events::TURN_ERROR,
+                json!({ "message": "turn stream ended unexpectedly" }),
+            );
+        }
+        st.hub.finish_turn(&sid, &tid).await;
+        slot_guard.disarm();
+    });
+
+    Ok(TurnStartResult {
+        session_id: sess.session_id,
+        turn_id,
+    })
+}
+
+/// Discover user-facing deliverable files (`.html`, `.md`, `.pdf`, `.svg`, images,
+/// Office docs, audio/video) written during this turn either by `write_file`/`edit_file`
+/// or by scripts and explicitly referenced in the final reply.
+pub(super) fn collect_turn_deliverables(
+    workspace_root: &Path,
+    reply: &str,
+    tool_calls: &[octos_ui_protocol::ToolCallRecord],
+    turn_started_at: std::time::SystemTime,
+) -> Vec<(String, std::path::PathBuf)> {
+    let mut found: Vec<(String, std::path::PathBuf)> = Vec::new();
+    let mut push_if_deliverable = |raw: &str, require_recent: bool| {
+        let Some((rel, abs)) =
+            crate::notebook_ingest::workspace_relative_deliverable(workspace_root, raw)
+        else {
+            return;
+        };
+        let ext = abs
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+        if !crate::notebook_ingest::is_previewable_deliverable_ext(&ext) {
+            return;
+        }
+        if require_recent {
+            let cutoff = turn_started_at
+                .checked_sub(std::time::Duration::from_secs(2))
+                .unwrap_or(std::time::UNIX_EPOCH);
+            let Ok(meta) = std::fs::metadata(&abs) else {
+                return;
+            };
+            let Ok(mtime) = meta.modified() else {
+                return;
+            };
+            if mtime < cutoff {
+                return;
+            }
+        }
+        if !found.iter().any(|(existing, _)| existing == &rel) {
+            found.push((rel, abs));
+        }
+    };
+
+    for call in tool_calls {
+        if call.is_error || !matches!(call.name.as_str(), "write_file" | "edit_file") {
+            continue;
+        }
+        for key in ["path", "file_path", "filepath", "filePath", "file"] {
+            if let Some(p) = call.arguments.get(key).and_then(Value::as_str) {
+                push_if_deliverable(p, false);
+                break;
+            }
+        }
+    }
+
+    for token in reply.split(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '`' | '\''
+                    | '"'
+                    | '('
+                    | ')'
+                    | '['
+                    | ']'
+                    | '<'
+                    | '>'
+                    | ','
+                    | ';'
+                    | '*'
+                    | '（'
+                    | '）'
+                    | '，'
+                    | '。'
+                    | '：'
+                    | '；'
+                    | '、'
+                    | '「'
+                    | '」'
+                    | '『'
+                    | '』'
+            )
+    }) {
+        let candidate = token.trim_matches(|c: char| matches!(c, '.' | ':' | '!' | '?'));
+        if candidate.is_empty()
+            || candidate.starts_with("http://")
+            || candidate.starts_with("https://")
+            || !candidate.contains('.')
+        {
+            continue;
+        }
+        push_if_deliverable(candidate, true);
+    }
+
+    found
+}
+
+pub(super) async fn auto_import_deliverable_to_notebook(
+    state: &Arc<AppState>,
+    sess: &SessionSummary,
+    raw_path: &str,
+) {
+    let ingested = match crate::notebook_ingest::ingest_workspace_deliverable(sess, raw_path).await
+    {
+        Ok(Some(pair)) => pair,
+        Ok(None) => return,
+        Err(err) => {
+            tracing::warn!(
+                session_id = %sess.session_id,
+                path = %raw_path,
+                error = %err.message,
+                "auto-import of workflow deliverable into notebook sources skipped"
+            );
+            return;
+        }
+    };
+    let (rel_path, doc) = ingested;
+    let existing = state
+        .store
+        .list_notebook_sources(&sess.session_id)
+        .ok()
+        .and_then(|sources| {
+            sources.into_iter().find(|s| {
+                s.kind == octos_ui_protocol::NotebookSourceKind::WorkspaceFile
+                    && s.workspace_path.as_deref() == Some(rel_path.as_str())
+            })
+        });
+    let result = if let Some(prev) = existing {
+        state
+            .store
+            .replace_notebook_source_content(
+                &sess.session_id,
+                &prev.id,
+                &doc.title,
+                doc.word_count,
+                &doc.chunks,
+            )
+            .map(|opt| opt.map(|source| ("updated", source)))
+    } else {
+        state
+            .store
+            .create_notebook_source(
+                octos_store::NewNotebookSource {
+                    session_id: sess.session_id.clone(),
+                    title: doc.title,
+                    kind: octos_ui_protocol::NotebookSourceKind::WorkspaceFile,
+                    status: octos_ui_protocol::NotebookSourceStatus::Ready,
+                    selected: true,
+                    mime_type: doc.mime_type,
+                    file_handle: None,
+                    workspace_path: Some(rel_path.clone()),
+                    source_url: None,
+                    sensitivity_label: None,
+                    page_count: doc.page_count,
+                    word_count: doc.word_count,
+                    error_message: None,
+                },
+                &doc.chunks,
+            )
+            .map(|source| Some(("added", source)))
+    };
+    match result {
+        Ok(Some((action, source))) => {
+            state.hub.emit_session_event(
+                &sess.session_id,
+                None,
+                events::NOTEBOOK_SOURCE_UPDATED,
+                json!({ "action": action, "source": source }),
+            );
+        }
+        Ok(None) => {}
+        Err(err) => {
+            tracing::warn!(
+                session_id = %sess.session_id,
+                path = %rel_path,
+                error = %err,
+                "failed to persist auto-imported deliverable notebook source"
+            );
+        }
+    }
+}

@@ -1,8 +1,9 @@
-# Branch Lifecycle (`next` / Octos 3.0)
+# Branch lifecycle
 
-This is the contributor-facing companion to [`docs/CI_POLICY.md`](../docs/CI_POLICY.md).
+This is the contributor-facing half of [`docs/CI_POLICY.md`](../docs/CI_POLICY.md).
+It answers one question: *what do I name my branch, and when does it go away?*
 
-## Branch Naming
+## Naming
 
 ```
 <type>/<description>
@@ -10,29 +11,74 @@ This is the contributor-facing companion to [`docs/CI_POLICY.md`](../docs/CI_POL
 
 | type | use for | example |
 | --- | --- | --- |
-| `feat/` | new feature | `feat/oasp-context-reuse` |
+| `feat/` | new feature | `feat/2789-cache-economics` |
 | `feature/` | legacy spelling of `feat/` | `feature/ominix-runtime` |
-| `fix/` | bug fix | `fix/sandbox-fail-closed` |
-| `hotfix/` | urgent fix off a release | `hotfix/3.0.1` |
-| `docs/` | documentation only | `docs/next-ci-policy` |
-| `refactor/` | behaviour-preserving refactor | `refactor/fallback-cleanup` |
-| `ci/` | CI/CD, workflows, tooling | `ci/ephemeral-runners` |
-| `chore/` | maintenance, deps, cleanup | `chore/bump-office-ext` |
-| `test/` | test-only change | `test/sandbox-confinement` |
-| `perf/` | performance | `perf/prompt-cache` |
-| `release/` | release branch (protected) | `release/v2` |
+| `fix/` | bug fix | `fix/2498-monitor-budget` |
+| `hotfix/` | urgent fix off a release | `hotfix/2.0.3-rc2` |
+| `docs/` | documentation only | `docs/readme-refresh` |
+| `refactor/` | behaviour-preserving refactor | `refactor/r1-peers-dead-code` |
+| `ci/` | CI/CD, workflows, tooling | `ci/cancelled-not-fail` |
+| `chore/` | maintenance, deps, cleanup | `chore/model-catalog` |
+| `test/` | test-only change | `test/peer-supervisor-wiring` |
+| `perf/` | performance | `perf/voice-tts-latency` |
+| `release/` | release branch (protected) | `release/v2.0.3` |
 
 Rules: lower-case; the part after `/` starts with a letter or digit and may
-contain only `[a-z0-9._-]`. Enforced on PRs by `.github/workflows/ci-branch-naming.yml`.
+contain only `[a-z0-9._-]`. `dependabot/`, `renovate/` and
+`gh-readonly-queue/` are exempt. The check is
+`.github/workflows/ci-branch-naming.yml`; exceptions live in
+`.github/branch-name-allowlist.txt` and should be removed once the branch is
+gone.
 
-## Fork-First Workflow
+## Create
 
-- Push feature branches to your personal fork rather than creating ad-hoc branches on `octos-org/octos`.
-- Branch from up-to-date `next` and open PRs targeting `next`.
-- Any PR modifying `.github/workflows/` requires review from `@BH3GEI` before merging.
+- Branch from up-to-date `main` and push to your personal fork.
+- Name it per the table above. CI enforces this on the PR.
+- Open the PR early (draft is fine) and link the issue — a branch with an open
+  PR is never swept by the automated cleanup.
 
-## Merge Gates (`next`)
+## While working
 
-- `Branch naming / Branch name` green
-- `CI / check` green (`cargo fmt --check`, `cargo check`, `cargo clippy`, `cargo test --workspace --locked`)
-- Squash merge to keep `next` history linear
+- Commit and push often. Long-idle branches rot and become expensive to merge.
+- Sync with `main` before requesting review. The merge queue tests the
+  proposed merge against the latest base.
+
+## Merge
+
+- Wait for `CI required` to pass. Changes to workflows or the CI budget
+  check need a maintainer review under the [CI policy](../docs/CI_POLICY.md).
+- Submit the PR to the merge queue, which squashes it into `main`.
+
+## Delete
+
+| branch | deleted |
+| --- | --- |
+| merged into `main` (incl. squash/rebase) | automatically on merge, and by the weekly sweep if missed |
+| no commit in 30 days, unmerged, no open PR | **not** automatic — appears in the audit for human review |
+| ancestor of `main` / patch-equivalent | automatically by the weekly sweep |
+| `backup/`, `archive/` snapshots | treated as stale; swept once idle |
+| `main`, `next`, `develop`, `master`, `release/*`, `hotfix*`, `chore/release*`, `appcard/*` | never |
+| any branch with an open PR | never |
+
+Every sweep is reversible: the workflow uploads a SHA manifest and a git bundle
+for 90 days. Restore with
+`git fetch <bundle> 'refs/remotes/origin/*:refs/remotes/origin/*'` then
+`git push origin <sha>:refs/heads/<branch>`.
+
+## Weekly sweep vs. audit
+
+- `scripts/branch-cleanup.sh` — **deletes** only provably-merged branches.
+- `scripts/branch-audit.sh --deep` — **reports** merged, patch-equivalent,
+  stale, and valuable branches. Use it to decide what to review or close.
+
+See [`docs/reports/branch-audit-2026-10.md`](https://github.com/octos-org/octos/blob/release/v2/docs/reports/branch-audit-2026-10.md)
+for the baseline audit that started this policy.
+
+## Merging into `main`
+
+`main` requires the CI checks and goes through the merge queue; force-pushes and
+deletion of `main` are blocked. Since 2026-12-01 no approving review is required
+(the required approving review count was lowered from 1 to 0), so that small
+cleanups and fixes do not wait on reviewer availability. Reviews are still
+welcome and can be requested on any PR. Changes to workflows or the CI budget
+check still require review under the [CI policy](../docs/CI_POLICY.md).

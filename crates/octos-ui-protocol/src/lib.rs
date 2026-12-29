@@ -2,10 +2,20 @@
 //!
 //! Aligned with the `v3-slim` minimal API surface for `octos` <-> `octoscode-web`.
 
+pub mod board;
+pub mod notebook;
+pub mod oasp;
+pub mod peers;
 pub mod rpc;
+pub mod tree;
 pub mod types;
 
+pub use board::*;
+pub use notebook::*;
+pub use oasp::*;
+pub use peers::*;
 pub use rpc::*;
+pub use tree::*;
 pub use types::*;
 
 /// Protocol identifier negotiated for Octos 3.0 OUP v2 (slim wire surface).
@@ -36,6 +46,10 @@ pub mod features {
     pub const SESSION_WORKSPACE_CWD_V1: &str = "session.workspace_cwd.v1";
     pub const STATE_SESSION_HYDRATE_V1: &str = "state.session_hydrate.v1";
     pub const STATE_TURN_STATE_GET_V1: &str = "state.turn_state_get.v1";
+    pub const TURN_EFFORT_DEFAULT_V1: &str = "turn.effort_default.v1";
+    pub const TURN_STEER_ACTIVE_ONLY_V1: &str = "turn.steer_active_only.v1";
+    pub const TURN_FOLLOW_UP_V1: &str = "turn.follow_up.v1";
+    pub const EVENT_TURN_STEER_DROPPED_V1: &str = "event.turn_steer_dropped.v1";
     pub const SESSION_FILES_READ_V1: &str = "session.files.read.v1";
     pub const EVENT_FILE_ATTACHED_V1: &str = "event.file_attached.v1";
     pub const USER_QUESTION_V1: &str = "user_question.v1";
@@ -43,7 +57,17 @@ pub mod features {
     pub const ONBOARDING_WORKSPACE_BROWSE_V1: &str = "onboarding.workspace_browse.v1";
     pub const MCP_CONNECTOR_MANAGE_V1: &str = "mcp.connector.manage.v1";
     pub const GOALS_V1: &str = "goals.v1";
+    pub const NOTEBOOK_V1: &str = "notebook.v1";
     pub const MEMORY_V1: &str = "memory.v1";
+    pub const PEERS_V1: &str = "peers.v1";
+    pub const PEERS_APP_BINDING_V1: &str = "peers.app_binding.v1";
+    pub const BOARD_V1: &str = "board.v1";
+    pub const OASP_CONTROL_V1: &str = "oasp.control.v1";
+    pub const CODEMODE_V1: &str = "codemode.v1";
+    pub const SESSION_TREE_V1: &str = "session.tree.v1";
+    pub const SESSION_CHECKPOINTS_V1: &str = "session.checkpoints.v1";
+    pub const EXTENSIONS_V1: &str = "extensions.v1";
+    pub const COMMANDS_V1: &str = "commands.v1";
     pub const TEAM_WORKSPACES_V1: &str = "team.workspaces.v1";
     pub const TEAM_CONDITIONAL_WRITES_V1: &str = "team.conditional-writes.v1";
 
@@ -52,6 +76,7 @@ pub mod features {
         SESSION_WORKSPACE_CWD_V1,
         STATE_SESSION_HYDRATE_V1,
         STATE_TURN_STATE_GET_V1,
+        TURN_EFFORT_DEFAULT_V1,
         SESSION_FILES_READ_V1,
         EVENT_FILE_ATTACHED_V1,
         USER_QUESTION_V1,
@@ -59,7 +84,17 @@ pub mod features {
         ONBOARDING_WORKSPACE_BROWSE_V1,
         MCP_CONNECTOR_MANAGE_V1,
         GOALS_V1,
+        NOTEBOOK_V1,
         MEMORY_V1,
+        PEERS_V1,
+        PEERS_APP_BINDING_V1,
+        BOARD_V1,
+        OASP_CONTROL_V1,
+        CODEMODE_V1,
+        SESSION_TREE_V1,
+        SESSION_CHECKPOINTS_V1,
+        EXTENSIONS_V1,
+        COMMANDS_V1,
     ];
 }
 
@@ -80,10 +115,16 @@ pub mod methods {
     pub const SESSION_DELETE: &str = "session/delete";
     pub const SESSION_FORK: &str = "session/fork";
     pub const SESSION_ROLLBACK: &str = "session/rollback";
+    pub const SESSION_TREE_GET: &str = "session/tree/get";
+    pub const SESSION_TREE_SWITCH: &str = "session/tree/switch";
+    pub const SESSION_CHECKPOINTS_LIST: &str = "session/checkpoints/list";
+    pub const SESSION_CHECKPOINT_RESTORE: &str = "session/checkpoint/restore";
     pub const SESSION_APPEND_MESSAGE: &str = "session/append_message";
     pub const SESSION_SEARCH: &str = "session/search";
     pub const USAGE_SUMMARY: &str = "usage/summary";
     pub const TURN_START: &str = "turn/start";
+    pub const TURN_STEER: &str = "turn/steer";
+    pub const TURN_FOLLOW_UP: &str = "turn/follow_up";
     pub const TURN_INTERRUPT: &str = "turn/interrupt";
     pub const TURN_STATE_GET: &str = "turn/state/get";
 
@@ -124,6 +165,9 @@ pub mod methods {
     pub const SKILL_READ: &str = "skill/read";
     pub const SKILL_INSTALL: &str = "skill/install";
     pub const SKILL_REMOVE: &str = "skill/remove";
+    pub const EXTENSION_LIST: &str = "extension/list";
+    pub const COMMAND_LIST: &str = "command/list";
+    pub const COMMAND_EXPAND: &str = "command/expand";
 
     // Goals
     pub const GOAL_LIST: &str = "goal/list";
@@ -132,6 +176,18 @@ pub mod methods {
     pub const GOAL_UPDATE: &str = "goal/update";
     pub const GOAL_RUN_NOW: &str = "goal/run_now";
     pub const GOAL_DELETE: &str = "goal/delete";
+
+    // Notebook sources & notes (notebook.v1)
+    pub const NOTEBOOK_SOURCE_LIST: &str = "notebook/source/list";
+    pub const NOTEBOOK_SOURCE_ADD: &str = "notebook/source/add";
+    pub const NOTEBOOK_SOURCE_UPDATE: &str = "notebook/source/update";
+    pub const NOTEBOOK_SOURCE_REMOVE: &str = "notebook/source/remove";
+    pub const NOTEBOOK_SOURCE_SEARCH: &str = "notebook/source/search";
+    pub const NOTEBOOK_SOURCE_CHUNKS: &str = "notebook/source/chunks";
+    pub const NOTEBOOK_NOTE_LIST: &str = "notebook/note/list";
+    pub const NOTEBOOK_NOTE_UPSERT: &str = "notebook/note/upsert";
+    pub const NOTEBOOK_NOTE_DELETE: &str = "notebook/note/delete";
+    pub const NOTEBOOK_NOTE_PROMOTE_TO_SOURCE: &str = "notebook/note/promote_to_source";
 
     // Core memory (three-tier personal memory & recall index)
     pub const MEMORY_OVERVIEW: &str = "memory/overview";
@@ -146,6 +202,35 @@ pub mod methods {
     pub const MEMORY_RECORD_DELETE: &str = "memory/record_delete";
     pub const MEMORY_INGEST: &str = "memory/ingest";
     pub const MEMORY_CONSOLIDATE: &str = "memory/consolidate";
+
+    // Peers & host-owned app bindings (peers.v1 / peers.app_binding.v1)
+    pub const PEER_PREPARE: &str = "peer/prepare";
+    pub const PEER_LIST: &str = "peer/list";
+    pub const PEER_GET: &str = "peer/get";
+    pub const PEER_SEND_INPUT: &str = "peer/send_input";
+    pub const PEER_FORK: &str = "peer/fork";
+    pub const PEER_GATHER: &str = "peer/gather";
+    pub const PEER_CLOSE: &str = "peer/close";
+    pub const PEER_REOPEN: &str = "peer/reopen";
+    pub const PEER_PURGE: &str = "peer/purge";
+    pub const PEER_CONTEXT_OPEN: &str = "peer/context/open";
+    pub const PEER_CONTEXT_CLOSE: &str = "peer/context/close";
+    pub const PEER_TOOLS_REGISTER: &str = "peer/tools/register";
+    pub const PEER_TOOL_RESULT: &str = "peer/tool/result";
+
+    // Agent blackboard (board.v1)
+    pub const BOARD_POST: &str = "board/post";
+    pub const BOARD_READ: &str = "board/read";
+    pub const BOARD_TASK_CREATE: &str = "board/task/create";
+    pub const BOARD_TASK_LIST: &str = "board/task/list";
+    pub const BOARD_TASK_CLAIM: &str = "board/task/claim";
+    pub const BOARD_TASK_UPDATE: &str = "board/task/update";
+
+    // Native OASP control (oasp.control.v1)
+    pub const OASP_STATUS: &str = "oasp/status";
+    pub const OASP_ANCHORS_LIST: &str = "oasp/anchors/list";
+    pub const OASP_ANCHOR_PREFETCH: &str = "oasp/anchor/prefetch";
+    pub const OASP_ANCHOR_DROP: &str = "oasp/anchor/drop";
 
     // Team workspaces
     pub const TEAM_OWNER_SET: &str = "team/owner/set";
@@ -175,6 +260,10 @@ pub mod methods {
         SESSION_DELETE,
         SESSION_FORK,
         SESSION_ROLLBACK,
+        SESSION_TREE_GET,
+        SESSION_TREE_SWITCH,
+        SESSION_CHECKPOINTS_LIST,
+        SESSION_CHECKPOINT_RESTORE,
         SESSION_APPEND_MESSAGE,
         SESSION_SEARCH,
         USAGE_SUMMARY,
@@ -211,12 +300,25 @@ pub mod methods {
         SKILL_READ,
         SKILL_INSTALL,
         SKILL_REMOVE,
+        EXTENSION_LIST,
+        COMMAND_LIST,
+        COMMAND_EXPAND,
         GOAL_LIST,
         GOAL_CREATE,
         GOAL_GET,
         GOAL_UPDATE,
         GOAL_RUN_NOW,
         GOAL_DELETE,
+        NOTEBOOK_SOURCE_LIST,
+        NOTEBOOK_SOURCE_ADD,
+        NOTEBOOK_SOURCE_UPDATE,
+        NOTEBOOK_SOURCE_REMOVE,
+        NOTEBOOK_SOURCE_SEARCH,
+        NOTEBOOK_SOURCE_CHUNKS,
+        NOTEBOOK_NOTE_LIST,
+        NOTEBOOK_NOTE_UPSERT,
+        NOTEBOOK_NOTE_DELETE,
+        NOTEBOOK_NOTE_PROMOTE_TO_SOURCE,
         MEMORY_OVERVIEW,
         MEMORY_ENTRIES,
         MEMORY_EDIT,
@@ -229,6 +331,29 @@ pub mod methods {
         MEMORY_RECORD_DELETE,
         MEMORY_INGEST,
         MEMORY_CONSOLIDATE,
+        PEER_PREPARE,
+        PEER_LIST,
+        PEER_GET,
+        PEER_SEND_INPUT,
+        PEER_FORK,
+        PEER_GATHER,
+        PEER_CLOSE,
+        PEER_REOPEN,
+        PEER_PURGE,
+        PEER_CONTEXT_OPEN,
+        PEER_CONTEXT_CLOSE,
+        PEER_TOOLS_REGISTER,
+        PEER_TOOL_RESULT,
+        BOARD_POST,
+        BOARD_READ,
+        BOARD_TASK_CREATE,
+        BOARD_TASK_LIST,
+        BOARD_TASK_CLAIM,
+        BOARD_TASK_UPDATE,
+        OASP_STATUS,
+        OASP_ANCHORS_LIST,
+        OASP_ANCHOR_PREFETCH,
+        OASP_ANCHOR_DROP,
     ];
 
     pub const TEAM_METHODS: &[&str] = &[
@@ -252,7 +377,11 @@ pub mod methods {
 /// Server -> client push notification method names.
 pub mod events {
     pub const TURN_STARTED: &str = "turn/started";
+    pub const TURN_STEER_APPLIED: &str = "turn/steer_applied";
+    pub const TURN_STEER_DROPPED: &str = "turn/steer_dropped";
+    pub const TURN_FOLLOW_UP_APPLIED: &str = "turn/follow_up_applied";
     pub const TURN_COMPLETED: &str = "turn/completed";
+    pub const TURN_FOLLOWUP_SUGGESTED: &str = "turn/followup_suggested";
     pub const TURN_ERROR: &str = "turn/error";
     pub const MODEL_RESPONSE: &str = "model/response";
     pub const MESSAGE_DELTA: &str = "message/delta";
@@ -274,10 +403,21 @@ pub mod events {
     pub const PROTOCOL_REPLAY_LOSSY: &str = "protocol/replay_lossy";
     pub const TEAM_GRANT_REVOKED: &str = "team/grant/revoked";
     pub const GOAL_UPDATED: &str = "goal/updated";
+    pub const NOTEBOOK_SOURCE_UPDATED: &str = "notebook/source/updated";
+    pub const NOTEBOOK_NOTE_UPDATED: &str = "notebook/note/updated";
+    pub const PEER_UPDATED: &str = "peer/updated";
+    pub const PEER_INPUT: &str = "peer/input";
+    pub const PEER_TOOL_CALL: &str = "peer/tool/call";
+    pub const PEER_TOOL_CANCEL: &str = "peer/tool/cancel";
+    pub const BOARD_POST_CREATED: &str = "board/post/created";
+    pub const BOARD_TASK_UPDATED: &str = "board/task/updated";
+    pub const BUDGET_WARNING: &str = "budget/warning";
+    pub const SUBAGENT_UPDATED: &str = "subagent/updated";
 
     pub const ALL_BASE_EVENTS: &[&str] = &[
         TURN_STARTED,
         TURN_COMPLETED,
+        TURN_FOLLOWUP_SUGGESTED,
         TURN_ERROR,
         MODEL_RESPONSE,
         MESSAGE_DELTA,
@@ -298,6 +438,16 @@ pub mod events {
         WARNING,
         PROTOCOL_REPLAY_LOSSY,
         GOAL_UPDATED,
+        NOTEBOOK_SOURCE_UPDATED,
+        NOTEBOOK_NOTE_UPDATED,
+        PEER_UPDATED,
+        PEER_INPUT,
+        PEER_TOOL_CALL,
+        PEER_TOOL_CANCEL,
+        BOARD_POST_CREATED,
+        BOARD_TASK_UPDATED,
+        BUDGET_WARNING,
+        SUBAGENT_UPDATED,
     ];
 
     pub const TEAM_EVENTS: &[&str] = &[TEAM_GRANT_REVOKED];

@@ -15,8 +15,8 @@ Primary control documents:
 
 ## Baseline Discipline
 
-- Prefer synced `origin/next` over stale or dirty local worktrees.
-- Push feature branches to your personal fork and open PRs targeting `next`.
+- Prefer synced `origin/main` over stale or dirty local worktrees.
+- Push feature branches to your personal fork and open PRs targeting `main`.
 - Keep changes minimal, scoped, and backed by exact verification commands.
 
 ## Scope Discipline

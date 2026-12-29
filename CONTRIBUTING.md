@@ -1,4 +1,4 @@
-# Contributing to Octos (`next` / 3.0)
+# Contributing to Octos 3.0
 
 Thanks for helping. This file is intentionally short — the authoritative
 rules live in the documents linked below, so they never have two sources.
@@ -13,7 +13,7 @@ rules live in the documents linked below, so they never have two sources.
 
 ## Making a change
 
-1. Push feature branches to your personal fork and open PRs against `octos-org/octos` (`base: next`).
+1. Push feature branches to your personal fork and open PRs against `octos-org/octos` (`base: main`).
 2. Keep PRs small and single-purpose; verify with `cargo +1.97.1 fmt --all -- --check`,
    `cargo +1.97.1 check --workspace --all-targets --locked`,
    `cargo +1.97.1 clippy --workspace --all-targets --locked -- -D warnings`,

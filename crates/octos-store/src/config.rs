@@ -2,7 +2,7 @@
 
 use eyre::{Result, eyre};
 use octos_ui_protocol::{LlmRouteConfig, McpConnectorConfig, McpTransport, ProfileSummary};
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use uuid::Uuid;
 
 use crate::{Store, mask_secret, ms_to_utc, now_ms};
@@ -72,6 +72,72 @@ fn row_to_raw_mcp(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawMcpRow> {
     })
 }
 
+fn read_profile(conn: &Connection, id: &str) -> Result<Option<ProfileSummary>> {
+    Ok(conn
+        .query_row(
+            "SELECT id, name, default_model, default_effort, workspace_root, created_at_ms, updated_at_ms
+             FROM profiles WHERE id = ?1",
+            params![id],
+            row_to_profile,
+        )
+        .optional()?)
+}
+
+fn select_route(conn: &Connection, id: &str, profile_id: &str) -> Result<bool> {
+    let owner: Option<String> = conn
+        .query_row(
+            "SELECT profile_id FROM llm_routes WHERE id = ?1",
+            params![id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(owner_profile_id) = owner else {
+        return Ok(false);
+    };
+    if owner_profile_id != profile_id {
+        eyre::bail!("llm route `{id}` belongs to a different profile");
+    }
+    conn.execute(
+        "UPDATE llm_routes SET is_default = 0 WHERE profile_id = ?1",
+        params![profile_id],
+    )?;
+    let changed = conn.execute(
+        "UPDATE llm_routes SET is_default = 1, updated_at_ms = ?3 WHERE id = ?1 AND profile_id = ?2",
+        params![id, profile_id, now_ms()],
+    )?;
+    Ok(changed > 0)
+}
+
+/// The runtime takes the first route in this order. If the primary was removed,
+/// promote its successor and drop the old model unless the successor offers it.
+fn promote_remaining_route(conn: &Connection, profile_id: &str) -> Result<()> {
+    let next: Option<(String, String, bool)> = conn
+        .query_row(
+            "SELECT id, models_json, is_default FROM llm_routes
+             WHERE profile_id = ?1 ORDER BY is_default DESC, updated_at_ms DESC LIMIT 1",
+            params![profile_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    let models = match next {
+        Some((_, _, true)) => return Ok(()),
+        Some((id, models, false)) => {
+            conn.execute(
+                "UPDATE llm_routes SET is_default = 1 WHERE id = ?1",
+                params![id],
+            )?;
+            Some(models)
+        }
+        None => None,
+    };
+    conn.execute(
+        "UPDATE profiles SET default_model = json_extract(?2, '$[0]'), updated_at_ms = ?3
+         WHERE id = ?1 AND (default_model IS NULL OR default_model NOT IN (SELECT value FROM json_each(?2)))",
+        params![profile_id, models, now_ms()],
+    )?;
+    Ok(())
+}
+
 impl Store {
     /// The same personal workspace for imported and newly opened sessions.
     pub fn personal_workspace_dir(&self, user_id: &str) -> Result<std::path::PathBuf> {
@@ -117,16 +183,7 @@ impl Store {
     }
 
     pub fn get_profile(&self, id: &str) -> Result<Option<ProfileSummary>> {
-        let conn = self.read_conn();
-        let p = conn
-            .query_row(
-                "SELECT id, name, default_model, default_effort, workspace_root, created_at_ms, updated_at_ms
-                 FROM profiles WHERE id = ?1",
-                params![id],
-                row_to_profile,
-            )
-            .optional()?;
-        Ok(p)
+        read_profile(&self.read_conn(), id)
     }
 
     pub fn list_profiles(&self) -> Result<Vec<ProfileSummary>> {
@@ -147,18 +204,35 @@ impl Store {
         model: &str,
         effort: Option<&str>,
     ) -> Result<ProfileSummary> {
-        if self.get_profile(profile_id)?.is_none() {
-            self.upsert_profile(profile_id, profile_id, None)?;
+        self.select_profile_model(profile_id, model, effort, None)
+    }
+
+    pub fn select_profile_model(
+        &self,
+        profile_id: &str,
+        model: &str,
+        effort: Option<&str>,
+        route_id: Option<&str>,
+    ) -> Result<ProfileSummary> {
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(id) = route_id
+            && !select_route(&tx, id, profile_id)?
+        {
+            eyre::bail!("llm route not found: {id}");
         }
-        let conn = self.lock_conn();
-        conn.execute(
-            "UPDATE profiles SET default_model = ?2, default_effort = COALESCE(?3, default_effort), updated_at_ms = ?4
-             WHERE id = ?1",
+        let profile = tx.query_row(
+            "INSERT INTO profiles (id, name, default_model, default_effort, created_at_ms, updated_at_ms)
+             VALUES (?1, ?1, ?2, ?3, ?4, ?4)
+             ON CONFLICT(id) DO UPDATE SET default_model = excluded.default_model,
+               default_effort = COALESCE(excluded.default_effort, profiles.default_effort),
+               updated_at_ms = excluded.updated_at_ms
+             RETURNING id, name, default_model, default_effort, workspace_root, created_at_ms, updated_at_ms",
             params![profile_id, model.trim(), effort, now_ms()],
+            row_to_profile,
         )?;
-        drop(conn);
-        self.get_profile(profile_id)?
-            .ok_or_else(|| eyre!("profile not found"))
+        tx.commit()?;
+        Ok(profile)
     }
 
     // -----------------------------------------------------------------------
@@ -233,31 +307,52 @@ impl Store {
             .transpose()?;
         let now = now_ms();
 
-        let conn = self.lock_conn();
-        let existing: Option<(String, String)> = conn
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing: Option<(String, String, Option<String>)> = tx
             .query_row(
-                "SELECT profile_id, base_url FROM llm_routes WHERE id = ?1",
+                "SELECT profile_id, base_url, CASE WHEN is_default THEN models_json END
+                 FROM llm_routes WHERE id = ?1",
                 params![route_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?;
-        let base_url_changed = match existing {
-            Some((owner_profile_id, existing_base_url)) => {
+        let (base_url_changed, previous_models) = match existing {
+            Some((owner_profile_id, existing_base_url, previous_models)) => {
                 if owner_profile_id != profile_id {
                     eyre::bail!("llm route `{route_id}` belongs to a different profile");
                 }
-                existing_base_url.trim().trim_end_matches('/') != base_url.trim_end_matches('/')
+                (
+                    existing_base_url.trim().trim_end_matches('/')
+                        != base_url.trim_end_matches('/'),
+                    previous_models,
+                )
             }
-            None => false,
+            None => (false, None),
         };
         if is_default {
-            conn.execute(
+            // Preserve a custom model explicitly selected outside this route's list.
+            // Removing a listed model switches to the first model still on the route.
+            tx.execute(
+                "UPDATE profiles SET default_model = ?2, updated_at_ms = ?3
+                 WHERE id = ?1 AND (default_model IS NULL OR
+                    ((?4 IS NULL OR default_model IN (SELECT value FROM json_each(?4)))
+                     AND default_model NOT IN (SELECT value FROM json_each(?5))))",
+                params![
+                    profile_id,
+                    models.first(),
+                    now,
+                    previous_models,
+                    models_json
+                ],
+            )?;
+            tx.execute(
                 "UPDATE llm_routes SET is_default = 0 WHERE profile_id = ?1",
                 params![profile_id],
             )?;
         }
         let preserve_existing_key = i32::from(!base_url_changed);
-        conn.execute(
+        tx.execute(
             "INSERT INTO llm_routes (id, profile_id, provider, label, base_url, api_key, models_json, is_default, updated_at_ms)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
              ON CONFLICT(id) DO UPDATE SET
@@ -286,6 +381,10 @@ impl Store {
                 preserve_existing_key
             ],
         )?;
+        if !is_default && previous_models.is_some() {
+            promote_remaining_route(&tx, profile_id)?;
+        }
+        tx.commit()?;
         drop(conn);
         self.get_llm_route_for_profile(&route_id, profile_id)?
             .map(|s| s.config)
@@ -325,34 +424,33 @@ impl Store {
     }
 
     pub fn select_llm_route(&self, id: &str, profile_id: &str) -> Result<bool> {
-        let conn = self.lock_conn();
-        let owner: Option<String> = conn
-            .query_row(
-                "SELECT profile_id FROM llm_routes WHERE id = ?1",
-                params![id],
-                |r| r.get(0),
-            )
-            .optional()?;
-        let Some(owner_profile_id) = owner else {
-            return Ok(false);
-        };
-        if owner_profile_id != profile_id {
-            eyre::bail!("llm route `{id}` belongs to a different profile");
-        }
-        conn.execute(
-            "UPDATE llm_routes SET is_default = 0 WHERE profile_id = ?1",
-            params![profile_id],
-        )?;
-        let changed = conn.execute(
-            "UPDATE llm_routes SET is_default = 1, updated_at_ms = ?3 WHERE id = ?1 AND profile_id = ?2",
-            params![id, profile_id, now_ms()],
-        )?;
-        Ok(changed > 0)
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let changed = select_route(&tx, id, profile_id)?;
+        tx.commit()?;
+        Ok(changed)
     }
 
     pub fn list_llm_routes(&self, profile_id: &str) -> Result<Vec<LlmRouteSecret>> {
+        self.read_llm_routes(&self.read_conn(), profile_id)
+    }
+
+    /// Use one database snapshot so a concurrent selection cannot pair the
+    /// previous model with the new provider's endpoint and credentials.
+    pub fn profile_llm_settings(
+        &self,
+        profile_id: &str,
+    ) -> Result<(Option<ProfileSummary>, Vec<LlmRouteSecret>)> {
+        let mut conn = self.read_conn();
+        let tx = conn.transaction()?;
+        let profile = read_profile(&tx, profile_id)?;
+        let routes = self.read_llm_routes(&tx, profile_id)?;
+        tx.commit()?;
+        Ok((profile, routes))
+    }
+
+    fn read_llm_routes(&self, conn: &Connection, profile_id: &str) -> Result<Vec<LlmRouteSecret>> {
         let raw_rows = {
-            let conn = self.read_conn();
             let mut stmt = conn.prepare(
                 "SELECT id, profile_id, provider, label, base_url, api_key, models_json, is_default
                  FROM llm_routes WHERE profile_id = ?1 ORDER BY is_default DESC, updated_at_ms DESC",
@@ -364,30 +462,36 @@ impl Store {
     }
 
     pub fn delete_llm_route(&self, id: &str) -> Result<bool> {
-        let conn = self.lock_conn();
-        let changed = conn.execute("DELETE FROM llm_routes WHERE id = ?1", params![id])?;
-        Ok(changed > 0)
+        self.remove_llm_route(id, None)
     }
 
     pub fn delete_llm_route_for_profile(&self, id: &str, profile_id: &str) -> Result<bool> {
-        let conn = self.lock_conn();
-        let owner: Option<String> = conn
+        self.remove_llm_route(id, Some(profile_id))
+    }
+
+    fn remove_llm_route(&self, id: &str, profile_id: Option<&str>) -> Result<bool> {
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let owner: Option<String> = tx
             .query_row(
                 "SELECT profile_id FROM llm_routes WHERE id = ?1",
                 params![id],
                 |r| r.get(0),
             )
             .optional()?;
-        if let Some(owner_profile_id) = owner
-            && owner_profile_id != profile_id
-        {
+        let Some(owner) = owner else {
+            return Ok(false);
+        };
+        if profile_id.is_some_and(|profile| profile != owner) {
             eyre::bail!("llm route `{id}` belongs to a different profile");
         }
-        let changed = conn.execute(
+        tx.execute(
             "DELETE FROM llm_routes WHERE id = ?1 AND profile_id = ?2",
-            params![id, profile_id],
+            params![id, owner],
         )?;
-        Ok(changed > 0)
+        promote_remaining_route(&tx, &owner)?;
+        tx.commit()?;
+        Ok(true)
     }
 
     // -----------------------------------------------------------------------
