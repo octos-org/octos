@@ -781,10 +781,11 @@ async fn failed_turn_persists_tool_calls_and_emits_model_response_usage() {
     assert!(assistant.tool_calls[0].output.is_some());
     assert!(!assistant.tool_calls[0].is_error);
 
-    // Usage must be recorded exactly once (no double counting).
+    // Usage must be recorded once and include estimated output tokens for the
+    // aborted partial draft ("Halfway through..." = 18 bytes -> 5 tokens).
     let totals = state.store.usage_summary(&user.id, None).unwrap().totals;
     assert_eq!(totals.input_tokens, 42);
-    assert_eq!(totals.output_tokens, 13);
+    assert_eq!(totals.output_tokens, 18);
     assert_eq!(totals.cache_read_tokens, 7);
     assert_eq!(totals.turns, 1);
 

@@ -734,6 +734,7 @@ impl WorkflowRunner<'_> {
                     job.allowed_tools.as_deref(),
                     model_override,
                     None,
+                    None,
                 )
                 .await;
             // The next worker for this identity reuses the session. Finish this
@@ -773,6 +774,7 @@ impl WorkflowRunner<'_> {
                     mcp.as_deref(),
                     job.allowed_tools.as_deref(),
                     model_override,
+                    None,
                     None,
                 )
                 .await;

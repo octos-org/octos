@@ -158,6 +158,40 @@ impl SessionHub {
         Ok(Some(handle.turn_id.clone()))
     }
 
+    pub async fn follow_up_turn(
+        &self,
+        session_id: &str,
+        actor: &str,
+        expected: Option<&str>,
+        text: &str,
+    ) -> Result<Option<String>, RpcError> {
+        let map = self.sessions.read().await;
+        let Some(st) = map.get(session_id) else {
+            return Ok(None);
+        };
+        let Some(handle) = &st.active_turn else {
+            return Ok(None);
+        };
+        if st.owner_user_id != actor {
+            return Err(RpcError::permission_denied(
+                "only the user who started this turn can queue a follow-up on it",
+            ));
+        }
+        if expected.is_some_and(|id| id != handle.turn_id) {
+            return Err(RpcError::invalid_params(
+                "expected_turn_id does not match the active turn",
+            ));
+        }
+        let input = handle
+            .input
+            .get()
+            .ok_or_else(|| RpcError::invalid_request("this turn cannot receive input"))?;
+        if handle.is_cancelled() || !input.push_follow_up(text.to_owned()) {
+            return Err(RpcError::invalid_request("this turn is already ending"));
+        }
+        Ok(Some(handle.turn_id.clone()))
+    }
+
     pub async fn interrupt_turn(&self, session_id: &str, turn_id: Option<&str>) -> bool {
         let map = self.sessions.read().await;
         if let Some(st) = map.get(session_id)

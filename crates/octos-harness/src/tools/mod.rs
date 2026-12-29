@@ -5,7 +5,9 @@ use std::{
 };
 
 pub(crate) mod file_cache;
+pub(crate) mod plan;
 pub(crate) mod spill;
+pub(crate) mod web;
 
 use file_cache::{FileStamp, FileStateCache};
 
@@ -73,7 +75,7 @@ pub(crate) fn specs(allowed: Option<&[String]>, child: bool) -> Vec<ToolSpec> {
     let mut tools = vec![
         spec(
             "exec_command",
-            "Run a shell command in the workspace and wait for it to finish (default 120s, up to 600s). Use timeout_ms for a hard deadline in milliseconds (minimum 1000, e.g. 60000 for 60s), yield_time_ms to yield early in milliseconds with job_id, background=true for a long-running daemon, or job_id (optionally cancel=true) to poll/stop an existing job.",
+            "Run a shell command in the workspace and wait for it to finish (default 120s, up to 600s). Use timeout_ms for a hard deadline in milliseconds (minimum 1000, e.g. 60000 for 60s), yield_time_ms to yield early in milliseconds with job_id, background=true for a long-running daemon, tty=true to launch an interactive PTY session (interacted with via `write_stdin`), or job_id (optionally cancel=true) to poll/stop an existing job.",
             &[],
             json!({
                 "cmd": string,
@@ -89,8 +91,23 @@ pub(crate) fn specs(allowed: Option<&[String]>, child: bool) -> Vec<ToolSpec> {
                     "description": "Hard deadline in milliseconds (minimum 1000 for new commands, e.g. 60000 for 60s, 300000 for 5m)."
                 },
                 "background": boolean,
+                "tty": boolean,
+                "cols": int,
+                "rows": int,
                 "job_id": int,
                 "cancel": boolean
+            }),
+        ),
+        spec(
+            "write_stdin",
+            "Send characters (or poll output / close) on an interactive PTY session created by `exec_command(tty=true)`. Include trailing `\\n` to submit lines, or `\\u0003` (Ctrl-C) / `\\u0004` (Ctrl-D).",
+            &["session_id"],
+            json!({
+                "session_id": int,
+                "chars": string,
+                "yield_time_ms": int,
+                "max_output_chars": int,
+                "close": boolean
             }),
         ),
         spec(
@@ -140,11 +157,41 @@ pub(crate) fn specs(allowed: Option<&[String]>, child: bool) -> Vec<ToolSpec> {
             &[],
             json!({"pattern":string,"glob":string,"path":string,"limit":int,"literal":boolean}),
         ),
+        spec(
+            "web_fetch",
+            "Fetch an external http(s) URL through Octos's SSRF-safe DNS-pinned client and extract clean markdown, plain text, or raw content. Rejects loopback, private, and link-local hosts.",
+            &["url"],
+            json!({
+                "url": string,
+                "max_chars": {
+                    "type": "integer",
+                    "minimum": 256,
+                    "maximum": 120000
+                },
+                "extract_mode": {
+                    "type": "string",
+                    "enum": ["markdown", "text", "raw"]
+                }
+            }),
+        ),
+        spec(
+            "web_search",
+            "Search the web for documentation, references, or current facts through Octos's SSRF-safe HTTP client. Returns titles, URLs, and snippets.",
+            &["query"],
+            json!({
+                "query": string,
+                "max_results": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 10
+                }
+            }),
+        ),
     ];
     if !child {
         tools.push(spec(
             "subagent",
-            "Delegate a focused task to a separate model context in this workspace (`max_depth = 1`; only the closing answer is returned). Choose `role` (`explorer` read-only, `reviewer` read-only structured audit, `worker` full workspace access, or a custom MCP role), `context` (`fresh` default or `fork` to branch from parent history/OASP KV prefix), optional `anchor_id` (tenant-verified OASP semantic anchor), optional `tools` allowlist, and optional `max_calls`.",
+            "Delegate a focused task to a separate model context in this workspace (`max_depth = 1`; only the closing answer is returned). Choose `role` (`explorer` read-only default low effort, `reviewer` read-only default high effort, `worker` full workspace access, or a custom MCP role), `context` (`fresh` default or `fork` to branch from parent history/OASP KV prefix), optional `anchor_id` (tenant-verified OASP semantic anchor), optional `effort` (`off|low|medium|high|max`), optional `model` (configured route model), optional `tools` allowlist, and optional `max_calls`.",
             &["task"],
             json!({
                 "task": string,
@@ -154,13 +201,18 @@ pub(crate) fn specs(allowed: Option<&[String]>, child: bool) -> Vec<ToolSpec> {
                     "enum": ["fresh", "fork"]
                 },
                 "anchor_id": string,
+                "effort": {
+                    "type": "string",
+                    "enum": ["off", "low", "medium", "high", "max"]
+                },
+                "model": string,
                 "tools": { "type": "array", "items": string },
                 "max_calls": int
             }),
         ));
         tools.push(spec(
             "subagent_batch",
-            "Run multiple independent sub-agent tasks concurrently (up to 6 parallel) in an OASP correlated work group (`straggler_boost`), supporting `policy`: `all`, `race` (stop remaining once 1 succeeds), or `quorum` (stop remaining once `quorum` succeed). Only closing answers are returned.",
+            "Run multiple independent sub-agent tasks concurrently (up to 6 parallel) in an OASP correlated work group (`straggler_boost`), supporting `policy`: `all`, `race` (stop remaining once 1 succeeds), or `quorum` (stop remaining once `quorum` succeed). Each task may set `role`, `context`, `anchor_id`, `effort`, `model`, `tools`, and `max_calls`. Only closing answers are returned.",
             &["tasks"],
             json!({
                 "tasks": {
@@ -175,6 +227,11 @@ pub(crate) fn specs(allowed: Option<&[String]>, child: bool) -> Vec<ToolSpec> {
                                 "enum": ["fresh", "fork"]
                             },
                             "anchor_id": string,
+                            "effort": {
+                                "type": "string",
+                                "enum": ["off", "low", "medium", "high", "max"]
+                            },
+                            "model": string,
                             "tools": { "type": "array", "items": string },
                             "max_calls": int
                         },
@@ -445,7 +502,10 @@ pub(crate) fn is_job_poll(call: &ToolCall) -> bool {
 }
 
 pub(crate) fn read_only(call: &ToolCall) -> bool {
-    matches!(call.name.as_str(), "read_file" | "search") || is_job_poll(call)
+    matches!(
+        call.name.as_str(),
+        "read_file" | "search" | "web_fetch" | "web_search"
+    ) || is_job_poll(call)
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -508,7 +568,57 @@ pub(crate) async fn run_with_policy_and_cache(
     images: bool,
     file_cache: Option<Arc<FileStateCache>>,
 ) -> Result<Output> {
+    run_with_policy_and_network(
+        workspace,
+        commands,
+        call,
+        confined,
+        unrestricted_host,
+        &[],
+        images,
+        file_cache,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_with_policy_and_network(
+    workspace: &Workspace,
+    commands: &Commands,
+    call: &ToolCall,
+    confined: bool,
+    unrestricted_host: bool,
+    sandbox_network_allowlist: &[String],
+    images: bool,
+    file_cache: Option<Arc<FileStateCache>>,
+) -> Result<Output> {
     let args = &call.arguments;
+    if call.name == "web_fetch" {
+        return web::run_web_fetch(args).await;
+    }
+    if call.name == "web_search" {
+        return web::run_web_search(args).await;
+    }
+    if call.name == "write_stdin" {
+        let session_id = args["session_id"]
+            .as_u64()
+            .ok_or_else(|| eyre!("write_stdin requires a non-negative integer `session_id`"))?;
+        let chars = args["chars"].as_str();
+        let yield_wait = parse_ms_arg(args, "yield_time_ms")?
+            .map(Duration::from_millis)
+            .unwrap_or(crate::exec::pty::DEFAULT_WRITE_YIELD)
+            .min(crate::exec::pty::MAX_PTY_YIELD);
+        let max_output_chars = args["max_output_chars"]
+            .as_u64()
+            .and_then(|v| usize::try_from(v).ok());
+        let close = args["close"].as_bool().unwrap_or(false);
+        let (text, is_err) = commands
+            .write_stdin(session_id, chars, yield_wait, max_output_chars, close)
+            .await?;
+        let mut output = Output::text(text);
+        output.is_error = is_err;
+        return Ok(output);
+    }
     if call.name == "exec_command" {
         let cancel_job = args.get("cancel") == Some(&Value::Bool(true))
             || args.get("kill") == Some(&Value::Bool(true));
@@ -571,36 +681,65 @@ pub(crate) async fn run_with_policy_and_cache(
             let confine_cwd = confined || !unrestricted_host;
             let cwd = resolve_exec_cwd(workspace, raw_cwd, confine_cwd)?;
             let background = args["background"].as_bool().unwrap_or(false);
-            let deadline = timeout_arg
-                .map(|ms| Duration::from_millis(ms).min(MAX_DEADLINE))
-                .unwrap_or(DEFAULT_DEADLINE);
-            let wait = if let Some(yield_ms) = yield_arg
-                && timeout_arg != Some(yield_ms)
-            {
-                Duration::from_millis(yield_ms).min(MAX_WAIT)
-            } else if timeout_arg.is_some() {
-                if deadline <= MAX_WAIT {
-                    // Wait slightly past deadline so the process-group kill & reap finishes
-                    // cleanly and reports `Exit: time limit exceeded` rather than racing into yield.
-                    deadline.saturating_add(Duration::from_secs(3))
-                } else {
-                    MAX_WAIT
-                }
+            if args["tty"].as_bool().unwrap_or(false) {
+                let cols = args["cols"]
+                    .as_u64()
+                    .and_then(|v| u16::try_from(v).ok())
+                    .unwrap_or(120);
+                let rows = args["rows"]
+                    .as_u64()
+                    .and_then(|v| u16::try_from(v).ok())
+                    .unwrap_or(32);
+                let pty_wait = yield_arg
+                    .map(Duration::from_millis)
+                    .unwrap_or(crate::exec::pty::DEFAULT_PTY_YIELD)
+                    .min(crate::exec::pty::MAX_PTY_YIELD);
+                commands
+                    .spawn_pty(
+                        cmd,
+                        workspace.root(),
+                        &cwd,
+                        confined,
+                        unrestricted_host,
+                        cols,
+                        rows,
+                        pty_wait,
+                        background,
+                    )
+                    .await?
             } else {
-                DEFAULT_WAIT
-            };
-            commands
-                .exec_with_policy(
-                    cmd,
-                    workspace.root(),
-                    &cwd,
-                    confined,
-                    unrestricted_host,
-                    wait,
-                    deadline,
-                    background,
-                )
-                .await?
+                let deadline = timeout_arg
+                    .map(|ms| Duration::from_millis(ms).min(MAX_DEADLINE))
+                    .unwrap_or(DEFAULT_DEADLINE);
+                let wait = if let Some(yield_ms) = yield_arg
+                    && timeout_arg != Some(yield_ms)
+                {
+                    Duration::from_millis(yield_ms).min(MAX_WAIT)
+                } else if timeout_arg.is_some() {
+                    if deadline <= MAX_WAIT {
+                        // Wait slightly past deadline so the process-group kill & reap finishes
+                        // cleanly and reports `Exit: time limit exceeded` rather than racing into yield.
+                        deadline.saturating_add(Duration::from_secs(3))
+                    } else {
+                        MAX_WAIT
+                    }
+                } else {
+                    DEFAULT_WAIT
+                };
+                commands
+                    .exec_with_policy_and_network(
+                        cmd,
+                        workspace.root(),
+                        &cwd,
+                        confined,
+                        unrestricted_host,
+                        sandbox_network_allowlist,
+                        wait,
+                        deadline,
+                        background,
+                    )
+                    .await?
+            }
         };
         let mut output = Output::text(text);
         output.is_error = error;

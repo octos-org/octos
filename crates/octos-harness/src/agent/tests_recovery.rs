@@ -1285,6 +1285,7 @@ async fn usage_calibrated_compaction_avoids_false_trim_and_on_reply_preserves_mo
             None,
             Some(worker_override.clone()),
             None,
+            None,
         )
         .await
         .unwrap();
@@ -1319,4 +1320,180 @@ async fn usage_calibrated_compaction_avoids_false_trim_and_on_reply_preserves_mo
         &[1, 3, 3, 5, 7],
         "history must remain uncompacted across all turns: {counts:?}"
     );
+}
+
+#[tokio::test]
+async fn non_periodic_reasoning_cap_and_stream_aborted_degrade_effort_and_account_usage() {
+    struct RamblingThenDirectProvider {
+        calls: AtomicUsize,
+        efforts: Mutex<Vec<Option<Effort>>>,
+    }
+    impl LlmProvider for RamblingThenDirectProvider {
+        fn stream(
+            &self,
+            request: Request,
+        ) -> futures::stream::BoxStream<'static, Result<Event, octos_llm::Error>> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            self.efforts.lock().unwrap().push(request.options.effort);
+            if n == 0 {
+                // Non-periodic unique reasoning lines exceeding 20 KiB without Usage event.
+                let events: Vec<Result<Event, octos_llm::Error>> = (0..600)
+                    .map(|i| {
+                        Ok(Event::ReasoningDelta(format!(
+                            "Unique analytical branch #{i}: checking edge invariant {i:04}.\n"
+                        )))
+                    })
+                    .collect();
+                Box::pin(futures::stream::iter(events))
+            } else {
+                Box::pin(futures::stream::iter(vec![
+                    Ok(Event::Usage(Usage {
+                        input_tokens: 50,
+                        output_tokens: 12,
+                        cache_read_tokens: 0,
+                    })),
+                    Ok(Event::Done {
+                        reason: StopReason::EndTurn,
+                        blocks: vec![Block::Text {
+                            text: "concise final answer".into(),
+                        }],
+                    }),
+                ]))
+            }
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let provider = Arc::new(RamblingThenDirectProvider {
+        calls: AtomicUsize::new(0),
+        efforts: Mutex::new(Vec::new()),
+    });
+    let mut cfg = AgentConfig::default();
+    cfg.model.effort = Some(Effort::High);
+    cfg.max_reasoning_bytes_per_call = Some(16 * 1024);
+    let agent = Agent::new(provider.clone(), cfg);
+    let mut session = Session::new(dir.path()).unwrap();
+    let cancel = CancellationToken::new();
+
+    let res = agent
+        .turn(&mut session, "analyze everything", &(), &cancel)
+        .await
+        .unwrap();
+    assert_eq!(res.text, "concise final answer");
+    assert_eq!(
+        *provider.efforts.lock().unwrap(),
+        vec![Some(Effort::High), Some(Effort::Off)]
+    );
+    // First attempt's ~16 KiB (~4096 tokens) of reasoning must be counted in final stats!
+    assert!(
+        res.usage.output_tokens >= 4096 + 12,
+        "expected first-attempt reasoning usage accounted, got {}",
+        res.usage.output_tokens
+    );
+
+    // Also verify Error::StreamAborted after partial output degrades to Effort::Off
+    // and accounts partial streamed output tokens.
+    struct AbortAfterPartialProvider {
+        calls: AtomicUsize,
+        efforts: Mutex<Vec<Option<Effort>>>,
+    }
+    impl LlmProvider for AbortAfterPartialProvider {
+        fn stream(
+            &self,
+            request: Request,
+        ) -> futures::stream::BoxStream<'static, Result<Event, octos_llm::Error>> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            self.efforts.lock().unwrap().push(request.options.effort);
+            if n == 0 {
+                Box::pin(futures::stream::iter(vec![
+                    Ok(Event::ReasoningDelta("x".repeat(4000))),
+                    Err(octos_llm::Error::StreamAborted("connection reset".into())),
+                ]))
+            } else {
+                Box::pin(futures::stream::iter(vec![
+                    Ok(Event::Usage(Usage {
+                        input_tokens: 40,
+                        output_tokens: 20,
+                        cache_read_tokens: 0,
+                    })),
+                    Ok(Event::Done {
+                        reason: StopReason::EndTurn,
+                        blocks: vec![Block::Text {
+                            text: "recovered answer".into(),
+                        }],
+                    }),
+                ]))
+            }
+        }
+    }
+    let p2 = Arc::new(AbortAfterPartialProvider {
+        calls: AtomicUsize::new(0),
+        efforts: Mutex::new(Vec::new()),
+    });
+    let mut cfg2 = AgentConfig::default();
+    cfg2.model.effort = Some(Effort::High);
+    let agent2 = Agent::new(p2.clone(), cfg2);
+    let mut session2 = Session::new(dir.path()).unwrap();
+    let res2 = agent2
+        .turn(&mut session2, "inspect", &(), &cancel)
+        .await
+        .unwrap();
+    assert_eq!(res2.text, "recovered answer");
+    assert_eq!(
+        *p2.efforts.lock().unwrap(),
+        vec![Some(Effort::High), Some(Effort::Off)]
+    );
+    assert_eq!(res2.usage.output_tokens, 1020);
+}
+
+#[tokio::test]
+async fn read_only_shell_commands_advance_and_exhaust_exploration_budget() {
+    struct ReadOnlyShellProvider(AtomicUsize);
+    impl LlmProvider for ReadOnlyShellProvider {
+        fn stream(
+            &self,
+            request: Request,
+        ) -> futures::stream::BoxStream<'static, Result<Event, octos_llm::Error>> {
+            let n = self.0.fetch_add(1, Ordering::SeqCst);
+            if request.tools.is_empty() {
+                return Box::pin(futures::stream::iter(vec![Ok(Event::Done {
+                    reason: StopReason::EndTurn,
+                    blocks: vec![Block::Text {
+                        text: "converged after read-only shell".into(),
+                    }],
+                })]));
+            }
+            let cmd = if n == 0 { "pwd" } else { "ls -la" };
+            Box::pin(futures::stream::iter(vec![Ok(Event::Done {
+                reason: StopReason::ToolUse,
+                blocks: vec![Block::ToolCall(ToolCall {
+                    id: format!("sh_{n}"),
+                    name: "exec_command".into(),
+                    arguments: serde_json::json!({ "cmd": cmd }),
+                    signature: None,
+                    invalid_arguments: false,
+                })],
+            })]))
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let provider = Arc::new(ReadOnlyShellProvider(AtomicUsize::new(0)));
+    let cfg = AgentConfig {
+        require_approval: false,
+        sandbox: false,
+        max_read_only_calls: Some(2),
+        ..AgentConfig::default()
+    };
+    let agent = Agent::new(provider.clone(), cfg);
+    let mut session = Session::new(dir.path()).unwrap();
+    let cancel = CancellationToken::new();
+
+    let res = agent
+        .turn(&mut session, "inspect directory", &(), &cancel)
+        .await
+        .unwrap();
+    assert_eq!(res.text, "converged after read-only shell");
+    // 2 read-only shell calls + 1 wrap-up call (must NOT have reset exploration counter!).
+    assert_eq!(provider.0.load(Ordering::SeqCst), 3);
 }

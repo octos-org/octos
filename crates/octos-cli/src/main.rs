@@ -5,6 +5,7 @@ mod goal_cli;
 mod helpers;
 mod memory_cli;
 mod migrate;
+mod repl;
 mod request_sizes;
 
 use std::collections::BTreeMap;
@@ -413,6 +414,7 @@ struct ConsoleHook {
     record: octos_harness::Record,
     reasoning: std::sync::Mutex<String>,
     tool_calls: std::sync::Mutex<Vec<octos_ui_protocol::ToolCallRecord>>,
+    session_scopes: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
 }
 
 impl ConsoleHook {
@@ -423,6 +425,7 @@ impl ConsoleHook {
             record,
             reasoning: std::sync::Mutex::new(String::new()),
             tool_calls: std::sync::Mutex::new(Vec::new()),
+            session_scopes: std::sync::Arc::default(),
         }
     }
 
@@ -443,21 +446,12 @@ impl ConsoleHook {
 #[async_trait]
 impl ApprovalSink for ConsoleHook {
     async fn approve(&self, call: &ToolCall, cwd: &std::path::Path) -> bool {
-        let name = call.name.clone();
-        let arguments = call.arguments.to_string();
+        let call = call.clone();
         let cwd = cwd.to_owned();
-        tokio::task::spawn_blocking(move || {
-            eprint!(
-                "Allow {name} in {} with {}? [y/N] ",
-                cwd.display(),
-                arguments
-            );
-            let _ = io::stderr().flush();
-            let mut answer = String::new();
-            io::stdin().read_line(&mut answer).is_ok() && matches!(answer.trim(), "y" | "Y" | "yes")
-        })
-        .await
-        .unwrap_or(false)
+        let scopes = self.session_scopes.clone();
+        tokio::task::spawn_blocking(move || repl::prompt_cli_approval(&call, &cwd, &scopes))
+            .await
+            .unwrap_or(false)
     }
 }
 
@@ -484,6 +478,19 @@ impl Hook for ConsoleHook {
                 usage.cache_read_tokens,
             ),
             HarnessEvent::Warning { message } => eprintln!("{message}"),
+            HarnessEvent::PlanUpdated { explanation, plan } if !self.json => {
+                if let Some(exp) = explanation {
+                    eprintln!("Plan updated: {exp}");
+                }
+                for item in plan {
+                    let mark = match item.status.as_str() {
+                        "completed" => "[x]",
+                        "in_progress" => "[>]",
+                        _ => "[ ]",
+                    };
+                    eprintln!("  {mark} {}", item.step);
+                }
+            }
             HarnessEvent::Truncated {
                 how,
                 max_output_tokens,
@@ -1057,6 +1064,7 @@ async fn run_chat(data_dir: PathBuf, args: ChatArgs) -> Result<()> {
     agent_config.sandbox = !args.dangerously_bypass_approvals_and_sandbox;
     agent_config.require_approval = !args.dangerously_bypass_approvals_and_sandbox;
     agent_config.unrestricted_host = args.dangerously_bypass_approvals_and_sandbox;
+    agent_config.exec_policy = octos_harness::ExecPolicyRules::load(&cwd, Some(&data_dir));
     // A run of one prompt has no later turn to keep a provider's context for.
     agent_config.keep_between_turns = interactive;
     agent_config.context_window = args
@@ -1189,6 +1197,10 @@ async fn run_chat(data_dir: PathBuf, args: ChatArgs) -> Result<()> {
             provider
         };
     let mut agent = Agent::new(provider, agent_config).with_mcp(mcp);
+    let extensions = octos_harness::discover_extensions(&cwd, Some(&data_dir));
+    if !extensions.is_empty() {
+        agent = agent.with_extensions(extensions);
+    }
     match MemoryHandle::open(&data_dir, embedder) {
         Ok(mem) => agent = agent.with_memory(mem),
         Err(err) => eprintln!("warning: core memory disabled: {err}"),
@@ -1202,25 +1214,31 @@ async fn run_chat(data_dir: PathBuf, args: ChatArgs) -> Result<()> {
         .with_read_roots(skill_read_roots(&cwd, Some(&data_dir)))
         .with_instructions(inst);
 
-    // Optional store session tracking when `--session` is explicitly provided.
-    let tracked_session_id = if let (Some(s), Some(sid)) = (&store, args.session.as_deref()) {
-        let ws_str = cwd.to_string_lossy().to_string();
-        let _ = s.ensure_user_with_id(
-            SOLO_USER_ID,
-            "local@octos.local",
-            "Local Owner",
-            UserRole::Admin,
-        );
-        let _ = s.upsert_profile(SOLO_USER_ID, "Local Owner", Some(&ws_str));
-        s.open_or_create_session(Some(sid), SOLO_USER_ID, SOLO_USER_ID, &ws_str, None, None)
-            .ok()
-            .map(|(sess, _)| sess.session_id)
-    } else {
-        None
-    };
-    // A session that was here before goes on from what was said in it.
+    let checkpoints = octos_server::workspace_checkpoints::CheckpointManager::new(data_dir.clone());
+    // Optional store session tracking when `--session` is provided (or auto-tracked in interactive mode).
+    let effective_session_arg = args
+        .session
+        .clone()
+        .or_else(|| interactive.then(|| format!("cli_{}", uuid::Uuid::now_v7().simple())));
+    let tracked_session_id =
+        if let (Some(s), Some(sid)) = (&store, effective_session_arg.as_deref()) {
+            let ws_str = cwd.to_string_lossy().to_string();
+            let _ = s.ensure_user_with_id(
+                SOLO_USER_ID,
+                "local@octos.local",
+                "Local Owner",
+                UserRole::Admin,
+            );
+            let _ = s.upsert_profile(SOLO_USER_ID, "Local Owner", Some(&ws_str));
+            s.open_or_create_session(Some(sid), SOLO_USER_ID, SOLO_USER_ID, &ws_str, None, None)
+                .ok()
+                .map(|(sess, _)| sess.session_id)
+        } else {
+            None
+        };
+    // A session that was here before goes on from its active branch.
     if let (Some(s), Some(sid)) = (&store, tracked_session_id.as_deref()) {
-        let stored_messages = s.list_messages_after(sid, 0)?;
+        let stored_messages = s.list_active_branch_messages(sid)?;
         let last_message_id = stored_messages.last().map(|m| m.id.as_str());
         session = session.with_history(convert_history(&stored_messages));
         if protocol == Protocol::Oasp
@@ -1247,6 +1265,9 @@ async fn run_chat(data_dir: PathBuf, args: ChatArgs) -> Result<()> {
 
     if interactive {
         let mut persisted_oasp_ctx = false;
+        eprintln!(
+            "Octos interactive chat (type /help for commands, /review for diff review, /exit to quit)"
+        );
         loop {
             eprint!("octos> ");
             io::stderr().flush()?;
@@ -1258,11 +1279,28 @@ async fn run_chat(data_dir: PathBuf, args: ChatArgs) -> Result<()> {
             if trimmed.is_empty() {
                 continue;
             }
-            if matches!(trimmed, "/exit" | "/quit") {
-                break;
+            let (display_prompt, effective_prompt) = match repl::handle_repl_input(
+                trimmed,
+                &cwd,
+                &data_dir,
+                &mut session,
+                store.as_ref(),
+                tracked_session_id.as_deref(),
+                &checkpoints,
+            )? {
+                repl::ReplAction::Exit => break,
+                repl::ReplAction::Handled => continue,
+                repl::ReplAction::RunPrompt { display, prompt } => (display, prompt),
+            };
+            if let Some(sid) = tracked_session_id.as_deref() {
+                let tid = format!("trn_{}", uuid::Uuid::now_v7().simple());
+                let _ = checkpoints.capture_before_turn(sid, &cwd, &tid, &display_prompt);
             }
             let _ = console.take_captured();
-            let result = match agent.turn(&mut session, trimmed, &console, &cancel).await {
+            let result = match agent
+                .turn(&mut session, &effective_prompt, &console, &cancel)
+                .await
+            {
                 Ok(result) => result,
                 Err(error) => {
                     finish_session(session, persisted_oasp_ctx).await;
@@ -1273,7 +1311,7 @@ async fn run_chat(data_dir: PathBuf, args: ChatArgs) -> Result<()> {
             let last_message_id = persist_turn_if_tracked(
                 &store,
                 tracked_session_id.as_deref(),
-                trimmed,
+                &display_prompt,
                 &result,
                 reasoning.as_deref(),
                 &tool_calls,
@@ -1291,7 +1329,7 @@ async fn run_chat(data_dir: PathBuf, args: ChatArgs) -> Result<()> {
         }
         finish_session(session, persisted_oasp_ctx).await;
     } else {
-        let prompt = match (args.prompt, args.message_file) {
+        let raw_prompt = match (args.prompt, args.message_file) {
             (Some(prompt), None) => prompt,
             (None, Some(path)) => std::fs::read_to_string(&path)
                 .wrap_err_with(|| format!("failed to read --message-file {}", path.display()))?,
@@ -1302,9 +1340,12 @@ async fn run_chat(data_dir: PathBuf, args: ChatArgs) -> Result<()> {
             }
             (Some(_), Some(_)) => bail!("cannot pass both --prompt/--message and --message-file"),
         };
-        if prompt.trim().is_empty() {
+        if raw_prompt.trim().is_empty() {
             bail!("a prompt is required");
         }
+        let prompt = octos_harness::try_expand_slash_command(&raw_prompt, &cwd, Some(&data_dir))
+            .map(|(_, expanded)| expanded)
+            .unwrap_or(raw_prompt);
         let _ = console.take_captured();
         let result = match agent.turn(&mut session, &prompt, &console, &cancel).await {
             Ok(result) => result,

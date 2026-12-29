@@ -384,7 +384,7 @@ pub fn shared_history_for_turn(
         let share: ShareHistory = serde_json::from_str(ctx.share_history_json.as_deref()?).ok()?;
         let peer = store.get_peer(slug).ok()??;
         let messages = store
-            .list_messages_after(&peer.peer_session_id, 0)
+            .list_active_branch_messages(&peer.peer_session_id)
             .ok()
             .unwrap_or_default();
         let rows = with_running(
@@ -422,7 +422,7 @@ pub fn shared_history_for_turn(
     let mut running_groups: Vec<Vec<SharedRow>> = Vec::new();
     for (ctx_id, ctx_session_id, _) in &sharing {
         let messages = store
-            .list_messages_after(ctx_session_id, 0)
+            .list_active_branch_messages(ctx_session_id)
             .ok()
             .unwrap_or_default();
         let conv = multi.then_some(ctx_id.as_str());

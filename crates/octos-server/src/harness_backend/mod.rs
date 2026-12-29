@@ -68,7 +68,7 @@ impl SessionState {
 }
 
 pub(super) type PendingApprovalMap =
-    Arc<StdMutex<HashMap<String, (String, oneshot::Sender<ApprovalDecision>)>>>;
+    Arc<StdMutex<HashMap<String, (String, oneshot::Sender<(ApprovalDecision, Option<String>)>)>>>;
 pub(super) type PendingQuestionMap =
     Arc<StdMutex<HashMap<String, (String, oneshot::Sender<Value>)>>>;
 pub(super) type SessionAllowedMap = Arc<StdMutex<HashMap<String, HashSet<String>>>>;
@@ -422,8 +422,10 @@ mod routes;
 
 pub use hook::convert_history;
 use hook::{HarnessHook, connect_mcp_connectors};
-use routes::{build_provider, resolve_route, turn_config};
-pub(crate) use routes::{build_provider_for_route, generate_followup_suggestion};
+use routes::{build_provider, build_subagent_model_resolver, resolve_route, turn_config};
+pub(crate) use routes::{
+    build_provider_for_route, generate_branch_summary, generate_followup_suggestion,
+};
 pub use routes::{
     catalog_model_id, is_dedicated_env_provider, is_provider_default_url, parse_protocol,
 };
@@ -553,7 +555,10 @@ impl TurnBackend for HarnessTurnBackend {
                     config.tools = Some(vec![
                         "read_file".into(),
                         "search".into(),
+                        "web_fetch".into(),
+                        "web_search".into(),
                         "run_code".into(),
+                        "update_plan".into(),
                         "board_read".into(),
                         "board_task_list".into(),
                         "memory_search".into(),
@@ -571,6 +576,8 @@ impl TurnBackend for HarnessTurnBackend {
             }
 
             let ws_path = PathBuf::from(&req.workspace_root);
+            config.exec_policy =
+                octos_harness::ExecPolicyRules::load(&ws_path, data_dir.as_deref());
             let runtime_snapshot = peer_runtime
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -649,8 +656,23 @@ impl TurnBackend for HarnessTurnBackend {
                 )
                 .await
             };
+            let subagent_resolver = build_subagent_model_resolver(
+                provider.clone(),
+                req.model.as_deref(),
+                req.llm_route.as_ref(),
+                &req.fallback_routes,
+                allow_private_mcp_urls,
+            )
+            .await;
             let (mut agent, recorded_citations) =
                 crate::notebook::build_turn_agent(store.as_ref(), &req, provider, config, mcp);
+            agent = agent.with_subagent_model_resolver(subagent_resolver);
+            if !strict && binding_policy.is_none() {
+                let discovered = octos_harness::discover_extensions(&ws_path, data_dir.as_deref());
+                if !discovered.is_empty() {
+                    agent = agent.with_extensions(discovered);
+                }
+            }
             if !strict && let Some(ref mgr) = memory_manager {
                 let profile_id = req
                     .actor_user_id
@@ -732,6 +754,22 @@ impl TurnBackend for HarnessTurnBackend {
             };
 
             let mut turn_input = crate::notebook::decorate_turn_input(store.as_ref(), &req);
+            if !strict
+                && let Some((_, expanded)) = octos_harness::try_expand_slash_command(
+                    &turn_input,
+                    &ws_path,
+                    data_dir.as_deref(),
+                )
+            {
+                turn_input = expanded;
+            }
+            if let Some(ref st) = store
+                && let Ok(Some(branch_sum)) = st.take_pending_branch_summary(&req.session_id)
+            {
+                turn_input = format!(
+                    "<abandoned-branch-summary>\n{branch_sum}\n</abandoned-branch-summary>\n\n{turn_input}"
+                );
+            }
             // Inject bounded read-only `<shared_history>` projection between separate peer/context lanes
             // (prompt-only, never merged into transcript).
             let _running_turn_guard = if let Some((rt_store, _, rt_peers_weak)) =
@@ -812,6 +850,17 @@ impl TurnBackend for HarnessTurnBackend {
         request_id: &str,
         decision: ApprovalDecision,
     ) -> Result<()> {
+        self.respond_approval_with_scope(session_id, request_id, decision, None)
+            .await
+    }
+
+    async fn respond_approval_with_scope(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        decision: ApprovalDecision,
+        scope: Option<&str>,
+    ) -> Result<()> {
         let mut map = self
             .pending_approvals
             .lock()
@@ -824,7 +873,11 @@ impl TurnBackend for HarnessTurnBackend {
             }
             Some(_) => {
                 if let Some((_, tx)) = map.remove(request_id) {
-                    let _ = tx.send(decision);
+                    let clean_scope = scope
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                    let _ = tx.send((decision, clean_scope));
                 }
             }
             None => {}
@@ -863,7 +916,13 @@ impl TurnBackend for HarnessTurnBackend {
             ToolStatusItem {
                 name: "exec_command".into(),
                 source: "builtin".into(),
-                description: Some("Run a shell command in the workspace".into()),
+                description: Some("Run a shell command (or interactive PTY with tty=true) in the workspace".into()),
+                enabled: true,
+            },
+            ToolStatusItem {
+                name: "write_stdin".into(),
+                source: "builtin".into(),
+                description: Some("Write stdin, poll output, or close an interactive PTY session".into()),
                 enabled: true,
             },
             ToolStatusItem {
@@ -894,6 +953,18 @@ impl TurnBackend for HarnessTurnBackend {
                 name: "search".into(),
                 source: "builtin".into(),
                 description: Some("Search file contents or find paths with glob".into()),
+                enabled: true,
+            },
+            ToolStatusItem {
+                name: "web_fetch".into(),
+                source: "builtin".into(),
+                description: Some("Fetch an external http(s) URL with SSRF protection and extract markdown/text".into()),
+                enabled: true,
+            },
+            ToolStatusItem {
+                name: "web_search".into(),
+                source: "builtin".into(),
+                description: Some("Search the web through Octos's SSRF-safe HTTP client".into()),
                 enabled: true,
             },
             ToolStatusItem {
@@ -1003,6 +1074,15 @@ impl TurnBackend for HarnessTurnBackend {
                 source: "builtin".into(),
                 description: Some(
                     "Ask the user structured clarifying questions during an interactive turn"
+                        .into(),
+                ),
+                enabled: true,
+            },
+            ToolStatusItem {
+                name: "update_plan".into(),
+                source: "builtin".into(),
+                description: Some(
+                    "Maintain a structured step checklist surfaced to the UI and preserved across compaction"
                         .into(),
                 ),
                 enabled: true,

@@ -2,9 +2,12 @@ mod agent;
 pub mod board;
 mod checkpoint;
 pub mod codemode;
+pub mod commands;
 mod context;
 mod context_aging;
 mod exec;
+pub mod exec_policy;
+pub mod extensions;
 mod fs_pool;
 mod mcp;
 mod memory;
@@ -20,8 +23,8 @@ mod workspace;
 mod workspace_state;
 
 pub use agent::{
-    Agent, AgentConfig, ApprovalSink, Compaction, Hook, QuestionSink, Session, TurnError,
-    TurnEvent, TurnResult, UserQuestion, parse_effort,
+    Agent, AgentConfig, ApprovalSink, Compaction, Hook, QuestionSink, Session,
+    SubagentModelResolver, TurnError, TurnEvent, TurnResult, UserQuestion, parse_effort,
 };
 pub use board::{
     BoardBackend, BoardClaimOutcome, BoardError, BoardHandle, BoardNotifier, BoardPost, BoardTask,
@@ -32,9 +35,17 @@ pub use checkpoint::{
     KvFallbackReason, VerificationEvidence, VerificationOutcome,
 };
 pub use codemode::CodeModeStore;
+pub use commands::{
+    PromptCommand, PromptCommandInfo, discover_prompt_commands, expand_template,
+    find_prompt_command, try_expand_slash_command,
+};
+pub use exec_policy::{ExecPolicyDecision, ExecPolicyRules, suggest_exec_scope};
+pub use extensions::{
+    AgentExtension, BeforeToolAction, BoaJsExtension, ExtensionInfo, discover_extensions,
+};
 pub use mcp::{McpConfig, McpManager};
 pub use memory::{LoadedMemory, MEMORY_TOOL_NAMES, MemoryHandle};
-pub use octos_kernel::{Output, PendingInput, Tools};
+pub use octos_kernel::{Output, PendingInput, PlanItem, QueueDeliveryMode, Tools};
 pub use octos_llm::{
     Block, ContextSnapshot, Effort, Message, Options, Role, ToolCall, ToolSpec, Usage,
 };

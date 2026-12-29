@@ -790,13 +790,15 @@ impl OaspProvider {
                         && reconnect_epoch != submit_epoch
                     {
                         running.live = false;
-                        return Err((
-                            Error::Interrupted(format!(
-                                "OASP engine restarted ({submit_epoch} -> {reconnect_epoch}) during stream"
-                            )),
-                            None,
-                            forwarded,
-                        ));
+                        let msg = format!(
+                            "OASP engine restarted ({submit_epoch} -> {reconnect_epoch}) during stream"
+                        );
+                        let err = if forwarded {
+                            Error::StreamAborted(msg)
+                        } else {
+                            Error::Interrupted(msg)
+                        };
+                        return Err((err, None, forwarded));
                     }
                     running.client = client.clone();
                     match client.task_attach(&task, decoder.last_seq).await {
@@ -806,25 +808,37 @@ impl OaspProvider {
                         }
                         Err(sdk_err) => {
                             if sdk_err.rpc_code() == Some(OaspErrorCode::TaskNotFound) {
-                                // Server lost the in-flight task across reconnect (-32011):
-                                // classify as retryable interruption so the caller can retry fresh.
+                                // Server lost the in-flight task across reconnect (-32011).
+                                // If output was already streamed, bubble up as non-retryable
+                                // StreamAborted so policy degrades parameters instead of blindly
+                                // replaying the same request on the transport layer.
                                 running.live = false;
-                                return Err((
-                                    Error::Interrupted(format!(
-                                        "OASP task missing on attach: {sdk_err}"
-                                    )),
-                                    None,
-                                    forwarded,
-                                ));
+                                let msg = format!("OASP task missing on attach: {sdk_err}");
+                                let err = if forwarded {
+                                    Error::StreamAborted(msg)
+                                } else {
+                                    Error::Interrupted(msg)
+                                };
+                                return Err((err, None, forwarded));
                             }
                             let (mapped, retry) = map_sdk_error(sdk_err);
-                            return Err((mapped, retry, forwarded));
+                            let err = if forwarded && mapped.is_retryable() {
+                                Error::StreamAborted(mapped.to_string())
+                            } else {
+                                mapped
+                            };
+                            return Err((err, retry, forwarded));
                         }
                     }
                 }
                 Ok(None) => {
                     let message = "OASP stream closed before task.completed";
-                    return Err((Error::Interrupted(message.into()), None, forwarded));
+                    let err = if forwarded {
+                        Error::StreamAborted(message.into())
+                    } else {
+                        Error::Interrupted(message.into())
+                    };
+                    return Err((err, None, forwarded));
                 }
             };
             let pushed = decoder.push_event(&event, &mut out);

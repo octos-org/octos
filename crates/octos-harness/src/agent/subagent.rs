@@ -10,7 +10,9 @@ use std::{
 use async_trait::async_trait;
 use futures::stream::{FuturesUnordered, StreamExt};
 use octos_kernel::{Budget, Output, Tools};
-use octos_llm::{Block, Message, ToolCall, ToolSpec, WorkGroupPolicy, WorkGroupSpec};
+use octos_llm::{
+    Block, Effort, LlmProvider, Message, ToolCall, ToolSpec, WorkGroupPolicy, WorkGroupSpec,
+};
 use serde_json::{Value, json};
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
@@ -28,6 +30,8 @@ const MAX_CHILD_CALL_CAP: usize = 96;
 const READ_ONLY_SUBAGENT_TOOLS: &[&str] = &[
     "read_file",
     "search",
+    "web_fetch",
+    "web_search",
     "run_code",
     "board_post",
     "board_read",
@@ -94,6 +98,14 @@ impl SubagentRole {
             Self::Reviewer => Some(REVIEWER_ROLE_PROMPT),
             Self::Worker => Some(WORKER_ROLE_PROMPT),
             Self::Custom(_) => None,
+        }
+    }
+
+    fn default_effort(&self) -> Option<Effort> {
+        match self {
+            Self::Explorer => Some(Effort::Low),
+            Self::Reviewer => Some(Effort::High),
+            Self::Worker | Self::Custom(_) => None,
         }
     }
 
@@ -197,9 +209,15 @@ impl<'a> BudgetShare<'a> {
                 Some(avail - take)
             })
             .ok()?;
+        // Inherit ALL remaining parent budget dimensions (deadline, output tokens,
+        // read-only exploration cap, and compaction cap); refund calls if exhausted.
+        let Some(child) = parent.derive_child(reserved) else {
+            parent.calls.fetch_add(reserved, Ordering::AcqRel);
+            return None;
+        };
         Some(Self {
             parent,
-            child: Budget::new(reserved),
+            child,
             reserved,
         })
     }
@@ -217,6 +235,8 @@ impl Drop for BudgetShare<'_> {
             self.parent.calls.fetch_add(unused, Ordering::AcqRel);
         }
         self.parent.add(self.child.usage());
+        self.parent.add_compactions(self.child.compactions_used());
+        self.parent.add_read_only_steps(self.child.read_only_used());
     }
 }
 
@@ -225,6 +245,8 @@ struct TaskRequest {
     role: SubagentRole,
     context_mode: ContextMode,
     anchor_id: Option<String>,
+    effort: Option<Effort>,
+    model: Option<String>,
     explicit_tools: Option<Vec<String>>,
     max_calls: usize,
 }
@@ -258,6 +280,26 @@ impl Subagent<'_> {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
+        let effort = match obj["effort"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            None => None,
+            Some(raw) => match super::parse_effort(Some(raw)) {
+                Some(parsed) => Some(parsed),
+                None => {
+                    return Err(format!(
+                        "invalid subagent effort `{raw}`; expected off, low, medium, high, or max"
+                    ));
+                }
+            },
+        };
+        let model = obj["model"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         let explicit_tools = obj.get("tools").and_then(Value::as_array).map(|arr| {
             arr.iter()
                 .filter_map(Value::as_str)
@@ -274,6 +316,8 @@ impl Subagent<'_> {
             role,
             context_mode,
             anchor_id,
+            effort,
+            model,
             explicit_tools,
             max_calls,
         })
@@ -310,6 +354,7 @@ impl Subagent<'_> {
         &self,
         req: &TaskRequest,
         group_id: Option<String>,
+        cross_provider: bool,
     ) -> Result<Session, String> {
         let mut combined_instructions = self.instructions.to_string();
         if let Some(role_prompt) = req.role.role_instructions() {
@@ -323,7 +368,11 @@ impl Subagent<'_> {
             .map_err(|e| e.to_string())?
             .with_read_roots(self.read_roots.clone())
             .with_instructions(combined_instructions)
-            .with_group_id(group_id.clone());
+            .with_group_id(if cross_provider {
+                None
+            } else {
+                group_id.clone()
+            });
 
         let snapshot = self
             .parent_snapshot
@@ -340,11 +389,12 @@ impl Subagent<'_> {
             if !snapshot.history.is_empty() {
                 session = session.with_history(snapshot.history.clone());
             }
-            if let Some(control) = self
-                .agent
-                .provider
-                .control()
-                .filter(|_| self.agent.config.contexts)
+            if !cross_provider
+                && let Some(control) = self
+                    .agent
+                    .provider
+                    .control()
+                    .filter(|_| self.agent.config.contexts)
                 && let Ok(Some(ctx_id)) = control
                     .fork_from_anchor(
                         anchor_id,
@@ -362,6 +412,10 @@ impl Subagent<'_> {
                     id: ctx_id,
                     over: false,
                 });
+                if !snapshot.system.is_empty() || !snapshot.declared.is_empty() {
+                    session.fork_kv_prefix =
+                        Some((snapshot.system.clone(), snapshot.declared.clone()));
+                }
             }
         } else if req.context_mode == ContextMode::Fork {
             if !snapshot.history.is_empty() {
@@ -370,7 +424,8 @@ impl Subagent<'_> {
             if let Ok(mut tracker) = session.file_tracker.lock() {
                 *tracker = snapshot.file_tracker.clone();
             }
-            if let Some(parent_ctx) = snapshot.context_id.as_deref()
+            if !cross_provider
+                && let Some(parent_ctx) = snapshot.context_id.as_deref()
                 && let Some(control) = self
                     .agent
                     .provider
@@ -386,6 +441,9 @@ impl Subagent<'_> {
                     id: ctx_id,
                     over: false,
                 });
+                if !snapshot.system.is_empty() || !snapshot.declared.is_empty() {
+                    session.fork_kv_prefix = Some((snapshot.system, snapshot.declared));
+                }
             }
         }
         Ok(session)
@@ -407,6 +465,27 @@ impl Subagent<'_> {
         if cancel.is_cancelled() {
             return Err("cancelled".into());
         }
+        let provider_override: Option<Arc<dyn LlmProvider>> =
+            if let Some(model_name) = req.model.as_deref() {
+                match self
+                    .agent
+                    .subagent_model_resolver
+                    .as_ref()
+                    .and_then(|resolver| resolver(model_name))
+                {
+                    Some(provider) => Some(provider),
+                    None => {
+                        return Err(format!(
+                            "requested subagent model `{model_name}` is not configured"
+                        ));
+                    }
+                }
+            } else {
+                None
+            };
+        let cross_provider = provider_override
+            .as_ref()
+            .is_some_and(|p| !Arc::ptr_eq(p, &self.agent.provider));
         let cap = call_cap_override
             .map(|c| c.min(req.max_calls))
             .unwrap_or(req.max_calls);
@@ -414,6 +493,12 @@ impl Subagent<'_> {
             return Err("model call budget exhausted".into());
         };
         let child_tools = self.effective_child_tools(req);
+        let effective_effort = req.effort.or_else(|| req.role.default_effort());
+        let child_model_override = effective_effort.map(|effort| {
+            let mut opts = self.agent.config.model.clone();
+            opts.effort = Some(effort);
+            opts
+        });
         let role_mcp = match &req.role {
             SubagentRole::Custom(role_name) => {
                 let identity = format!("session:subagent-{}-{role_name}", std::process::id());
@@ -434,23 +519,47 @@ impl Subagent<'_> {
             .board
             .as_ref()
             .map(|b| b.for_actor(format!("subagent:{}", req.role.label())));
-        let mut session = self.build_child_session(req, group_id).await?;
+        let mut session = self
+            .build_child_session(req, group_id, cross_provider)
+            .await?;
+        // When inheriting the parent's OASP KV prefix (system + tools), deliver role
+        // instructions and permitted-tool boundaries inside the child's delta user prompt
+        // so the KV prefix stays byte-identical while execution stays strictly confined.
+        let child_prompt = if session.fork_kv_prefix.is_some() {
+            let mut prefix = String::new();
+            if let Some(role_prompt) = req.role.role_instructions() {
+                prefix.push_str(role_prompt);
+                prefix.push('\n');
+            }
+            if let Some(allowed) = child_tools.as_deref() {
+                prefix.push_str(&format!(
+                    "<subagent_allowed_tools>{}</subagent_allowed_tools>\n",
+                    allowed.join(", ")
+                ));
+            }
+            if prefix.is_empty() {
+                req.task.clone()
+            } else {
+                format!("{prefix}\n{}", req.task)
+            }
+        } else {
+            req.task.clone()
+        };
         let host = ChildHook::new(self.host, !req.role.is_read_only());
         let result = self
             .agent
             .run_with_overrides(
                 &mut session,
-                vec![Block::Text {
-                    text: req.task.clone(),
-                }],
+                vec![Block::Text { text: child_prompt }],
                 &host,
                 cancel,
                 true,
                 &share.child,
                 role_mcp.as_ref(),
                 child_tools.as_deref(),
-                None,
+                child_model_override,
                 child_board.as_ref(),
+                provider_override,
             )
             .await;
         let _ = tokio::time::timeout(Duration::from_secs(5), session.close()).await;
@@ -525,6 +634,12 @@ impl Subagent<'_> {
             // `expected_members = 0` so the engine does not auto-seal the group
             // after turn 1, and explicitly close it with `seal_work_group` or
             // `cancel_work_group` when the batch finishes.
+            let deadline_ms = self
+                .budget
+                .snapshot()
+                .remaining_time
+                .and_then(|d| u64::try_from(d.as_millis()).ok())
+                .filter(|&ms| ms > 0);
             let spec = WorkGroupSpec {
                 policy,
                 expected_members: 0,
@@ -532,7 +647,7 @@ impl Subagent<'_> {
                 shared_ctx_id,
                 max_concurrency: Some(concurrency),
                 cancel_on_fail: false,
-                deadline_ms: None,
+                deadline_ms,
             };
             control
                 .create_work_group_with_spec(spec)
@@ -858,25 +973,75 @@ mod tests {
     async fn explorer_role_is_read_only_max_depth_1_and_supports_oasp_ctx_fork() {
         let dir = tempfile::tempdir().unwrap();
         let state = Arc::new(MockControlState::default());
+        let saw_write_blocked = Arc::new(Mutex::new(false));
+        let saw_write_blocked_c = saw_write_blocked.clone();
         let provider = Arc::new(MockSubagentProvider {
             state: state.clone(),
             req_count: AtomicUsize::new(0),
-            handler: Arc::new(|req, n| {
+            handler: Arc::new(move |req, n| {
+                let last_user_text = req
+                    .messages
+                    .last()
+                    .map(|m| {
+                        m.blocks
+                            .iter()
+                            .filter_map(|b| match b {
+                                Block::Text { text } => Some(text.as_str()),
+                                Block::ToolResult { content, .. } => {
+                                    content.iter().find_map(|c| match c {
+                                        Block::Text { text } => Some(text.as_str()),
+                                        _ => None,
+                                    })
+                                }
+                                _ => None,
+                            })
+                            .collect::<String>()
+                    })
+                    .unwrap_or_default();
                 if n == 0 {
-                    vec![Block::ToolCall(ToolCall {
-                        id: "tc1".into(),
-                        name: "subagent".into(),
-                        arguments: json!({
-                            "task": "Inspect workspace",
-                            "role": "explorer",
-                            "context": "fork"
+                    // Launch BOTH a forked explorer (preserving parent OASP KV tool prefix)
+                    // AND a fresh explorer (narrowing declared tools directly).
+                    vec![
+                        Block::ToolCall(ToolCall {
+                            id: "tc1".into(),
+                            name: "subagent".into(),
+                            arguments: json!({
+                                "task": "Inspect workspace via fork",
+                                "role": "explorer",
+                                "context": "fork"
+                            }),
+                            invalid_arguments: false,
+                            signature: None,
                         }),
+                        Block::ToolCall(ToolCall {
+                            id: "tc2".into(),
+                            name: "subagent".into(),
+                            arguments: json!({
+                                "task": "Inspect workspace fresh",
+                                "role": "explorer",
+                                "context": "fresh"
+                            }),
+                            invalid_arguments: false,
+                            signature: None,
+                        }),
+                    ]
+                } else if last_user_text.contains("Inspect workspace via fork") {
+                    // Attempt a disallowed write_file inside forked explorer; host must block it!
+                    vec![Block::ToolCall(ToolCall {
+                        id: "bad_w".into(),
+                        name: "write_file".into(),
+                        arguments: json!({ "path": "nope.txt", "content": "x" }),
                         invalid_arguments: false,
                         signature: None,
                     })]
+                } else if last_user_text.contains("tool is unavailable") {
+                    *saw_write_blocked_c.lock().unwrap() = true;
+                    vec![Block::Text {
+                        text: "verified forked explorer summary".into(),
+                    }]
                 } else if req.system.contains("subagent_role name=\"explorer\"") {
                     vec![Block::Text {
-                        text: "verified explorer summary".into(),
+                        text: "verified fresh explorer summary".into(),
                     }]
                 } else {
                     vec![Block::Text {
@@ -895,23 +1060,35 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res.text, "parent finished");
+        assert!(
+            *saw_write_blocked.lock().unwrap(),
+            "forked read-only explorer must still reject write_file at execution time"
+        );
+        assert!(!dir.path().join("nope.txt").exists());
 
         // Parent context (`ctx-1`) was forked via OASP `create_context(Some("ctx-1"))`.
         let forks = state.forked_parents.lock().unwrap().clone();
         assert_eq!(forks, vec!["ctx-1".to_string()]);
 
-        // Child tools (request #1) must exclude write/exec/subagent tools (`max_depth = 1`).
+        // Request #0 (parent) and Request #1 (forked explorer) share the EXACT same tool schema
+        // list so OASP `reuse` hits the forked KV prefix with zero re-prefill!
         let tools_seen = state.seen_tools_by_req.lock().unwrap().clone();
-        assert!(tools_seen.len() >= 2);
-        let child_tools = &tools_seen[1];
-        assert!(child_tools.contains(&"read_file".to_string()));
-        assert!(child_tools.contains(&"search".to_string()));
-        assert!(child_tools.contains(&"board_read".to_string()));
-        assert!(!child_tools.contains(&"write_file".to_string()));
-        assert!(!child_tools.contains(&"edit_file".to_string()));
-        assert!(!child_tools.contains(&"exec_command".to_string()));
-        assert!(!child_tools.contains(&"subagent".to_string()));
-        assert!(!child_tools.contains(&"subagent_batch".to_string()));
+        assert!(tools_seen.len() >= 4);
+        assert_eq!(
+            tools_seen[1], tools_seen[0],
+            "OASP forked child must preserve parent tool schema prefix for KV cache reuse"
+        );
+
+        // Fresh explorer (request #3) still narrows declared tools directly (`max_depth = 1`).
+        let fresh_tools = &tools_seen[3];
+        assert!(fresh_tools.contains(&"read_file".to_string()));
+        assert!(fresh_tools.contains(&"search".to_string()));
+        assert!(fresh_tools.contains(&"board_read".to_string()));
+        assert!(!fresh_tools.contains(&"write_file".to_string()));
+        assert!(!fresh_tools.contains(&"edit_file".to_string()));
+        assert!(!fresh_tools.contains(&"exec_command".to_string()));
+        assert!(!fresh_tools.contains(&"subagent".to_string()));
+        assert!(!fresh_tools.contains(&"subagent_batch".to_string()));
     }
 
     #[tokio::test]
@@ -948,7 +1125,11 @@ mod tests {
                             signature: None,
                         }),
                     ]
-                } else if req.system.contains("subagent_role name=\"explorer\"") {
+                } else if req.system.contains("subagent_role name=\"explorer\"")
+                    || serde_json::to_string(&req.messages)
+                        .unwrap_or_default()
+                        .contains("<subagent_role")
+                {
                     vec![Block::Text {
                         text: "ok from anchor".into(),
                     }]
@@ -1037,5 +1218,105 @@ mod tests {
             cancelled,
             vec![("grp-1".to_string(), Some("race_won".to_string()))]
         );
+    }
+
+    #[tokio::test]
+    async fn subagent_role_default_effort_and_model_routing_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(MockControlState::default());
+        let seen_efforts: Arc<Mutex<Vec<Option<Effort>>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_efforts_child = seen_efforts.clone();
+        let alt_called = Arc::new(AtomicUsize::new(0));
+        let alt_called_inner = alt_called.clone();
+
+        struct AltProvider(Arc<AtomicUsize>, Arc<Mutex<Vec<Option<Effort>>>>);
+        impl LlmProvider for AltProvider {
+            fn stream(&self, req: Request) -> BoxStream<'static, Result<Event, Error>> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                self.1.lock().unwrap().push(req.options.effort);
+                stream::iter(vec![Ok(Event::Done {
+                    reason: StopReason::EndTurn,
+                    blocks: vec![Block::Text {
+                        text: "alt-model-answer".into(),
+                    }],
+                })])
+                .boxed()
+            }
+        }
+
+        let alt_provider: Arc<dyn LlmProvider> =
+            Arc::new(AltProvider(alt_called_inner, seen_efforts_child));
+        let parent_efforts = seen_efforts.clone();
+        let provider = Arc::new(MockSubagentProvider {
+            state,
+            req_count: AtomicUsize::new(0),
+            handler: Arc::new(move |req, n| {
+                if n == 0 {
+                    vec![
+                        Block::ToolCall(ToolCall {
+                            id: "e1".into(),
+                            name: "subagent".into(),
+                            arguments: json!({
+                                "task": "explore",
+                                "role": "explorer"
+                            }),
+                            invalid_arguments: false,
+                            signature: None,
+                        }),
+                        Block::ToolCall(ToolCall {
+                            id: "r1".into(),
+                            name: "subagent".into(),
+                            arguments: json!({
+                                "task": "review on alt model",
+                                "role": "reviewer",
+                                "model": "fast-reviewer"
+                            }),
+                            invalid_arguments: false,
+                            signature: None,
+                        }),
+                        Block::ToolCall(ToolCall {
+                            id: "b1".into(),
+                            name: "subagent".into(),
+                            arguments: json!({
+                                "task": "unknown model",
+                                "role": "explorer",
+                                "model": "nonexistent-model"
+                            }),
+                            invalid_arguments: false,
+                            signature: None,
+                        }),
+                    ]
+                } else if req.system.contains("subagent_role name=\"explorer\"") {
+                    parent_efforts.lock().unwrap().push(req.options.effort);
+                    vec![Block::Text {
+                        text: "explorer-low-ok".into(),
+                    }]
+                } else {
+                    let msg_json = serde_json::to_string(&req.messages).unwrap();
+                    assert!(msg_json.contains("explorer-low-ok"));
+                    assert!(msg_json.contains("alt-model-answer"));
+                    assert!(msg_json.contains("not configured"));
+                    vec![Block::Text {
+                        text: "routed-done".into(),
+                    }]
+                }
+            }),
+        });
+
+        let resolver: super::super::SubagentModelResolver =
+            Arc::new(move |name| (name == "fast-reviewer").then(|| alt_provider.clone()));
+        let agent =
+            Agent::new(provider, AgentConfig::default()).with_subagent_model_resolver(resolver);
+        let mut session = Session::new(dir.path()).unwrap();
+        let cancel = CancellationToken::new();
+        let res = agent
+            .turn(&mut session, "route subagents", &(), &cancel)
+            .await
+            .unwrap();
+        assert_eq!(res.text, "routed-done");
+        assert_eq!(alt_called.load(Ordering::SeqCst), 1);
+        let recorded = seen_efforts.lock().unwrap().clone();
+        assert!(recorded.contains(&Some(Effort::Low)));
+        assert!(recorded.contains(&Some(Effort::High)));
     }
 }

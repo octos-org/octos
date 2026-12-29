@@ -170,18 +170,14 @@ async fn task_attach_captures_early_events_and_recovers_from_task_not_found() {
     assert_eq!(combined, "hello");
     assert!(events.iter().any(|e| matches!(e, Ok(Event::Done { .. }))));
 
-    // 2. Server returns -32011 (TaskNotFound / 404) on task.attach -> retries fresh task.submit.
+    // 2a. Pre-output `-32011` (TaskNotFound before any output streamed) retries fresh task.submit.
     let submits = Arc::new(AtomicU64::new(0));
     let submits_ref = submits.clone();
     let (provider2, calls2) = serve(move |_, call| match call["method"].as_str() {
         Some("task.submit") => {
             let n = submits_ref.fetch_add(1, Ordering::Relaxed) + 1;
             if n == 1 {
-                vec![
-                    result(call, json!({"task_id": "t-lost"})),
-                    text("t-lost", 1, "stale"),
-                    Do::Close,
-                ]
+                vec![result(call, json!({"task_id": "t-lost"})), Do::Close]
             } else {
                 vec![
                     result(call, json!({"task_id": "t-fresh"})),
@@ -208,6 +204,35 @@ async fn task_attach_captures_early_events_and_recovers_from_task_not_found() {
         Ok(Event::Done { blocks, .. }) if blocks.iter().any(|b| matches!(b, Block::Text { text } if text == "recovered"))
     )));
     assert_eq!(called(&calls2, "task.submit").len(), 2);
+
+    // 2b. Post-output `-32011` (output already streamed before disconnect) MUST NOT blindly
+    //     replay identical parameters on the transport; surfaces non-retryable StreamAborted
+    //     so Policy can account usage and degrade effort.
+    let (provider3, calls3) = serve(move |_, call| match call["method"].as_str() {
+        Some("task.submit") => vec![
+            result(call, json!({"task_id": "t-partial"})),
+            text("t-partial", 1, "partial-draft"),
+            Do::Close,
+        ],
+        Some("task.attach") => vec![Do::Send(json!({
+            "jsonrpc": "2.0",
+            "id": call["id"],
+            "error": {"code": -32011, "message": "task not found"}
+        }))],
+        _ => vec![result(call, json!({"ok": true}))],
+    })
+    .await;
+    let events3: Vec<_> = provider3
+        .stream(ask(None, &[(USER, "no-blind-replay")]))
+        .collect()
+        .await;
+    assert!(
+        events3
+            .iter()
+            .any(|e| matches!(e, Err(Error::StreamAborted(_)))),
+        "expected non-retryable StreamAborted after partial output, got {events3:?}"
+    );
+    assert_eq!(called(&calls3, "task.submit").len(), 1);
 }
 
 #[tokio::test]

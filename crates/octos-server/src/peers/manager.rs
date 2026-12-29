@@ -382,8 +382,8 @@ impl PeerManager {
             return Err(format!("peer `{}` already exists", prepared.peer.slug));
         }
 
-        // Copy source session messages into the forked peer's separate transcript.
-        if let Ok(messages) = self.store.list_messages_after(source_session_id, 0) {
+        // Copy strictly active-branch messages into the forked peer's separate transcript.
+        if let Ok(messages) = self.store.list_active_branch_messages(source_session_id) {
             for msg in &messages {
                 let _ = self.store.append_message_with_citations(NewMessage {
                     session_id: &prepared.peer.peer_session_id,
@@ -500,7 +500,7 @@ impl PeerManager {
         let labeled_input = label_prompt(&origin, prompt);
         let history = self
             .store
-            .list_messages_after(&peer.peer_session_id, 0)
+            .list_active_branch_messages(&peer.peer_session_id)
             .unwrap_or_default();
         let _ = self.store.append_message_with_citations(NewMessage {
             session_id: &peer.peer_session_id,

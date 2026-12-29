@@ -293,7 +293,7 @@ pub(crate) fn backfill_placeholder_titles(store: &Store) -> usize {
         if !is_placeholder_title(&sess.title) || sess.message_count == 0 {
             continue;
         }
-        let Ok(messages) = store.list_messages_after(&sess.session_id, 0) else {
+        let Ok(messages) = store.list_active_branch_messages(&sess.session_id) else {
             continue;
         };
         let first_assistant = messages

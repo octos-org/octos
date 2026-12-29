@@ -331,6 +331,11 @@ pub enum Error {
     /// to the caller so the transport does not silently replay that draft.
     #[error("the model stream timed out after partial output")]
     StreamIdle,
+    /// An accepted draft broke mid-stream after producing output. Leave
+    /// parameter-degrading recovery to the caller rather than silently
+    /// replaying identical parameters on the transport layer.
+    #[error("the model stream was interrupted after partial output: {0}")]
+    StreamAborted(String),
     #[error("provider protocol error: {0}")]
     Protocol(String),
 }
@@ -764,6 +769,9 @@ pub(crate) fn redact_error(endpoint: &url::Url, api_key: Option<&str>, error: Er
             Error::Interrupted(redact_secrets(endpoint, api_key, &message))
         }
         Error::StreamIdle => Error::StreamIdle,
+        Error::StreamAborted(message) => {
+            Error::StreamAborted(redact_secrets(endpoint, api_key, &message))
+        }
         Error::Protocol(message) => Error::Protocol(redact_secrets(endpoint, api_key, &message)),
     }
 }
@@ -776,6 +784,8 @@ mod tests {
     fn idle_drafts_are_not_replayed_by_the_transport() {
         assert!(!Error::StreamIdle.is_retryable());
         assert!(!Error::StreamIdle.should_failover());
+        assert!(!Error::StreamAborted("reset".into()).is_retryable());
+        assert!(!Error::StreamAborted("reset".into()).should_failover());
         assert!(Error::Interrupted("connection closed".into()).is_retryable());
     }
 

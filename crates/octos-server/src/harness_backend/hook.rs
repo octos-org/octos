@@ -10,7 +10,7 @@ use octos_harness::{
 };
 use octos_ui_protocol::{
     ApprovalDecision, McpConnectorConfig, McpTransport, MessageRecord, PendingApproval,
-    PendingUserQuestion, ToolCallRecord, TurnUsage, UserQuestionItem,
+    PendingUserQuestion, PlanStep, ToolCallRecord, TurnUsage, UserQuestionItem,
 };
 use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
@@ -160,19 +160,43 @@ pub(super) struct HarnessHook {
 #[async_trait]
 impl ApprovalSink for HarnessHook {
     async fn approve(&self, call: &HarnessToolCall, workspace: &Path) -> bool {
-        let already_allowed = self.allow_saved_approval_scopes
-            && self
+        let exec_cmd = (call.name == "exec_command")
+            .then(|| {
+                call.arguments["cmd"]
+                    .as_str()
+                    .or_else(|| call.arguments["command"].as_str())
+            })
+            .flatten();
+        let matched_scope = if self.allow_saved_approval_scopes {
+            let guard = self
                 .session_allowed_tools
                 .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(&self.session_id)
-                .is_some_and(|set| set.contains(&call.name));
+                .unwrap_or_else(|e| e.into_inner());
+            guard.get(&self.session_id).and_then(|set| {
+                if set.contains(&call.name) {
+                    return Some(call.name.clone());
+                }
+                if let Some(cmd) = exec_cmd {
+                    let rules = octos_harness::ExecPolicyRules::from_approval_scopes(
+                        set.iter().map(String::as_str),
+                    );
+                    if let octos_harness::ExecPolicyDecision::Allow(rule) = rules.evaluate(cmd) {
+                        return Some(format!(
+                            "{}{rule}",
+                            octos_harness::exec_policy::EXEC_SCOPE_PREFIX
+                        ));
+                    }
+                }
+                None
+            })
+        } else {
+            None
+        };
         let request_id = format!("apr_{}", Uuid::now_v7().simple());
-        if already_allowed {
-            let _ = self.events.send(TurnEvent::ApprovalAutoResolved {
-                request_id,
-                scope: call.name.clone(),
-            });
+        if let Some(scope) = matched_scope {
+            let _ = self
+                .events
+                .send(TurnEvent::ApprovalAutoResolved { request_id, scope });
             return true;
         }
 
@@ -210,6 +234,7 @@ impl ApprovalSink for HarnessHook {
             resolved: false,
         };
 
+        let suggested_scope = exec_cmd.and_then(octos_harness::suggest_exec_scope);
         let approval = PendingApproval {
             request_id: request_id.clone(),
             session_id: self.session_id.clone(),
@@ -217,11 +242,12 @@ impl ApprovalSink for HarnessHook {
             tool_name: call.name.clone(),
             summary: format!("Run `{}` in {}", call.name, workspace.display()),
             input: call.arguments.clone(),
+            suggested_scope,
             created_at: Utc::now(),
         };
         let _ = self.events.send(TurnEvent::ApprovalRequested(approval));
 
-        let decision = tokio::select! {
+        let (decision, chosen_scope) = tokio::select! {
             _ = self.cancel.cancelled() => return false,
             res = rx => match res {
                 Ok(d) => d,
@@ -232,12 +258,15 @@ impl ApprovalSink for HarnessHook {
         cleanup.resolved = true;
 
         if self.allow_saved_approval_scopes && matches!(decision, ApprovalDecision::AllowSession) {
+            let saved_scope = chosen_scope
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| call.name.clone());
             self.session_allowed_tools
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .entry(self.session_id.clone())
                 .or_default()
-                .insert(call.name.clone());
+                .insert(saved_scope);
         }
         let _ = self.events.send(TurnEvent::ApprovalDecided {
             request_id,
@@ -334,6 +363,16 @@ impl Hook for HarnessHook {
         });
     }
 
+    fn on_follow_up(&self, text: &str) {
+        self.reply
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .commit();
+        let _ = self.events.send(TurnEvent::FollowUpApplied {
+            text: text.to_owned(),
+        });
+    }
+
     fn approvals(&self) -> Option<&dyn ApprovalSink> {
         Some(self)
     }
@@ -423,6 +462,21 @@ impl Hook for HarnessHook {
                     filename,
                     mime_type,
                 });
+            }
+            HarnessEvent::PlanUpdated { plan, .. } => {
+                let steps = plan
+                    .into_iter()
+                    .enumerate()
+                    .map(|(idx, item)| PlanStep {
+                        id: format!("step_{}", idx + 1),
+                        title: item.step,
+                        status: item.status,
+                    })
+                    .collect();
+                let _ = self.events.send(TurnEvent::PlanUpdated { steps });
+            }
+            HarnessEvent::FollowUpApplied { .. } => {
+                // Emitted with committed partial-reply handling in `on_follow_up`.
             }
             HarnessEvent::ToolFinished {
                 id,

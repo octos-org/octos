@@ -20,6 +20,47 @@ pub(crate) async fn build_provider_for_route(
     Ok(Arc::new(http))
 }
 
+/// Build a synchronous subagent model lookup map from the session's active
+/// primary and fallback routes (reusing the active primary provider whenever
+/// the requested model matches it).
+pub(super) async fn build_subagent_model_resolver(
+    primary_provider: Arc<dyn LlmProvider>,
+    primary_model: Option<&str>,
+    primary_route: Option<&LlmRouteSecret>,
+    fallback_routes: &[LlmRouteSecret],
+    allow_private_urls: bool,
+) -> octos_harness::SubagentModelResolver {
+    let mut providers: std::collections::HashMap<String, Arc<dyn LlmProvider>> =
+        std::collections::HashMap::new();
+    if let Some(model) = primary_model.map(str::trim).filter(|s| !s.is_empty()) {
+        providers.insert(model.to_string(), primary_provider.clone());
+    }
+    if let Some(route) = primary_route
+        && let Some(first) = route.config.models.first()
+    {
+        providers
+            .entry(first.clone())
+            .or_insert_with(|| primary_provider.clone());
+    }
+    const MAX_RESOLVED_MODELS: usize = 8;
+    for route in primary_route.into_iter().chain(fallback_routes.iter()) {
+        for model in &route.config.models {
+            if providers.len() >= MAX_RESOLVED_MODELS {
+                break;
+            }
+            if providers.contains_key(model) {
+                continue;
+            }
+            if let Ok(resolved) =
+                build_provider_for_route(Some(route), Some(model), allow_private_urls).await
+            {
+                providers.insert(model.clone(), resolved);
+            }
+        }
+    }
+    Arc::new(move |requested| providers.get(requested).cloned())
+}
+
 pub(super) async fn build_single_http_provider(
     route: &Route,
     allow_private_urls: bool,
@@ -100,6 +141,103 @@ pub(super) async fn build_provider(
         }
     });
     Ok((Arc::new(fp), primary_oasp))
+}
+
+const BRANCH_SUMMARY_SYSTEM_PROMPT: &str = "\
+You summarize an abandoned conversation branch before the user switches to another branch in the same session. \
+Produce a dense, factual summary (3 to 6 concise bullets) capturing:\n\
+- What approach or investigation was attempted on this branch\n\
+- Verified findings, exact file paths, identifiers, or command results\n\
+- Dead ends, errors encountered, or open questions left unresolved\n\
+Match the user's language. Do not address the user and do not include preamble.";
+
+/// Generate a concise summary of an abandoned session branch using a fresh disposable
+/// one-shot provider call so the session's active OASP KV cache is untouched.
+pub(crate) async fn generate_branch_summary(
+    route: Option<&LlmRouteSecret>,
+    model_override: Option<&str>,
+    allow_private_urls: bool,
+    abandoned_messages: &[octos_ui_protocol::MessageRecord],
+) -> Option<String> {
+    use futures::StreamExt as _;
+    use octos_llm::{
+        Event as LlmEvent, Message as LlmMessage, Options as LlmOptions, Request as LlmRequest,
+        Role as LlmRole,
+    };
+
+    if abandoned_messages.is_empty() {
+        return None;
+    }
+    let resolved = resolve_route(route, model_override).ok()?;
+    let provider = build_single_http_provider(&resolved, allow_private_urls)
+        .await
+        .ok()?;
+
+    let mut transcript = String::new();
+    for msg in abandoned_messages {
+        let excerpt = truncate_chars(msg.content.trim(), 1_600);
+        transcript.push_str(&format!("[{} #{}]\n{}\n", msg.role, msg.seq, excerpt));
+        if !msg.tool_calls.is_empty() {
+            for tc in &msg.tool_calls {
+                let args_preview = truncate_chars(&tc.arguments.to_string(), 240);
+                let out_preview = tc
+                    .output
+                    .as_deref()
+                    .map(|o| truncate_chars(o.trim(), 240))
+                    .unwrap_or_default();
+                let status = if tc.is_error { "error" } else { "ok" };
+                transcript.push_str(&format!(
+                    "  tool {}({}) [{}]: {}\n",
+                    tc.name, args_preview, status, out_preview
+                ));
+            }
+        }
+        transcript.push('\n');
+        if transcript.len() > 20_000 {
+            transcript.push_str("[... earlier messages truncated ...]\n");
+            break;
+        }
+    }
+
+    let request = LlmRequest {
+        system: BRANCH_SUMMARY_SYSTEM_PROMPT.to_string(),
+        messages: vec![LlmMessage::text(LlmRole::User, transcript)],
+        tools: Vec::new(),
+        options: LlmOptions {
+            max_output_tokens: 768,
+            effort: Some(Effort::Off),
+            temperature: Some(0.2),
+            ..LlmOptions::default()
+        },
+        context_id: None,
+    };
+    let fut = async {
+        let mut stream = provider.stream(request);
+        let mut text = String::new();
+        while let Some(ev) = stream.next().await {
+            match ev {
+                Ok(LlmEvent::TextDelta(delta)) => text.push_str(&delta),
+                Ok(LlmEvent::Done { blocks, .. }) => {
+                    if text.trim().is_empty() {
+                        for b in blocks {
+                            if let octos_llm::Block::Text { text: t } = b {
+                                text.push_str(&t);
+                            }
+                        }
+                    }
+                    break;
+                }
+                Ok(_) => {}
+                Err(_) => return None,
+            }
+        }
+        let cleaned = text.trim();
+        (!cleaned.is_empty()).then(|| truncate_chars(cleaned, 2_000))
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(25), fut)
+        .await
+        .ok()
+        .flatten()
 }
 
 const FOLLOWUP_SYSTEM_PROMPT: &str = "\

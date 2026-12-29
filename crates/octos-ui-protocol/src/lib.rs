@@ -7,6 +7,7 @@ pub mod notebook;
 pub mod oasp;
 pub mod peers;
 pub mod rpc;
+pub mod tree;
 pub mod types;
 
 pub use board::*;
@@ -14,6 +15,7 @@ pub use notebook::*;
 pub use oasp::*;
 pub use peers::*;
 pub use rpc::*;
+pub use tree::*;
 pub use types::*;
 
 /// Protocol identifier negotiated for Octos 3.0 OUP v2 (slim wire surface).
@@ -46,6 +48,7 @@ pub mod features {
     pub const STATE_TURN_STATE_GET_V1: &str = "state.turn_state_get.v1";
     pub const TURN_EFFORT_DEFAULT_V1: &str = "turn.effort_default.v1";
     pub const TURN_STEER_ACTIVE_ONLY_V1: &str = "turn.steer_active_only.v1";
+    pub const TURN_FOLLOW_UP_V1: &str = "turn.follow_up.v1";
     pub const EVENT_TURN_STEER_DROPPED_V1: &str = "event.turn_steer_dropped.v1";
     pub const SESSION_FILES_READ_V1: &str = "session.files.read.v1";
     pub const EVENT_FILE_ATTACHED_V1: &str = "event.file_attached.v1";
@@ -61,6 +64,10 @@ pub mod features {
     pub const BOARD_V1: &str = "board.v1";
     pub const OASP_CONTROL_V1: &str = "oasp.control.v1";
     pub const CODEMODE_V1: &str = "codemode.v1";
+    pub const SESSION_TREE_V1: &str = "session.tree.v1";
+    pub const SESSION_CHECKPOINTS_V1: &str = "session.checkpoints.v1";
+    pub const EXTENSIONS_V1: &str = "extensions.v1";
+    pub const COMMANDS_V1: &str = "commands.v1";
     pub const TEAM_WORKSPACES_V1: &str = "team.workspaces.v1";
     pub const TEAM_CONDITIONAL_WRITES_V1: &str = "team.conditional-writes.v1";
 
@@ -84,6 +91,10 @@ pub mod features {
         BOARD_V1,
         OASP_CONTROL_V1,
         CODEMODE_V1,
+        SESSION_TREE_V1,
+        SESSION_CHECKPOINTS_V1,
+        EXTENSIONS_V1,
+        COMMANDS_V1,
     ];
 }
 
@@ -104,11 +115,16 @@ pub mod methods {
     pub const SESSION_DELETE: &str = "session/delete";
     pub const SESSION_FORK: &str = "session/fork";
     pub const SESSION_ROLLBACK: &str = "session/rollback";
+    pub const SESSION_TREE_GET: &str = "session/tree/get";
+    pub const SESSION_TREE_SWITCH: &str = "session/tree/switch";
+    pub const SESSION_CHECKPOINTS_LIST: &str = "session/checkpoints/list";
+    pub const SESSION_CHECKPOINT_RESTORE: &str = "session/checkpoint/restore";
     pub const SESSION_APPEND_MESSAGE: &str = "session/append_message";
     pub const SESSION_SEARCH: &str = "session/search";
     pub const USAGE_SUMMARY: &str = "usage/summary";
     pub const TURN_START: &str = "turn/start";
     pub const TURN_STEER: &str = "turn/steer";
+    pub const TURN_FOLLOW_UP: &str = "turn/follow_up";
     pub const TURN_INTERRUPT: &str = "turn/interrupt";
     pub const TURN_STATE_GET: &str = "turn/state/get";
 
@@ -149,6 +165,9 @@ pub mod methods {
     pub const SKILL_READ: &str = "skill/read";
     pub const SKILL_INSTALL: &str = "skill/install";
     pub const SKILL_REMOVE: &str = "skill/remove";
+    pub const EXTENSION_LIST: &str = "extension/list";
+    pub const COMMAND_LIST: &str = "command/list";
+    pub const COMMAND_EXPAND: &str = "command/expand";
 
     // Goals
     pub const GOAL_LIST: &str = "goal/list";
@@ -241,6 +260,10 @@ pub mod methods {
         SESSION_DELETE,
         SESSION_FORK,
         SESSION_ROLLBACK,
+        SESSION_TREE_GET,
+        SESSION_TREE_SWITCH,
+        SESSION_CHECKPOINTS_LIST,
+        SESSION_CHECKPOINT_RESTORE,
         SESSION_APPEND_MESSAGE,
         SESSION_SEARCH,
         USAGE_SUMMARY,
@@ -277,6 +300,9 @@ pub mod methods {
         SKILL_READ,
         SKILL_INSTALL,
         SKILL_REMOVE,
+        EXTENSION_LIST,
+        COMMAND_LIST,
+        COMMAND_EXPAND,
         GOAL_LIST,
         GOAL_CREATE,
         GOAL_GET,
@@ -353,6 +379,7 @@ pub mod events {
     pub const TURN_STARTED: &str = "turn/started";
     pub const TURN_STEER_APPLIED: &str = "turn/steer_applied";
     pub const TURN_STEER_DROPPED: &str = "turn/steer_dropped";
+    pub const TURN_FOLLOW_UP_APPLIED: &str = "turn/follow_up_applied";
     pub const TURN_COMPLETED: &str = "turn/completed";
     pub const TURN_FOLLOWUP_SUGGESTED: &str = "turn/followup_suggested";
     pub const TURN_ERROR: &str = "turn/error";

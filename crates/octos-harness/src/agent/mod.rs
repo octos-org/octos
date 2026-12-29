@@ -112,6 +112,12 @@ pub struct AgentConfig {
     /// Bounds automatic `MaxTokens` recovery growth so retries never overshoot a provider's API
     /// limit, while preserving explicit caller overrides above the catalog cap.
     pub max_output_tokens_cap: Option<u32>,
+    /// Optional domain allowlist enabling controlled outbound HTTP/HTTPS inside sandboxed
+    /// commands through a local loopback SSRF-checked proxy (`OCTOS_SANDBOX_NET_ALLOW`).
+    pub sandbox_network_allowlist: Vec<String>,
+    /// Optional command-prefix execution policy (`allow_prefixes` / `deny_prefixes`).
+    /// Also merged automatically with `<workspace>/.octos/exec_policy.json`.
+    pub exec_policy: crate::exec_policy::ExecPolicyRules,
     /// Maximum consecutive read-only exploration steps before graceful wrap-up.
     /// Resets automatically whenever a mutating tool succeeds or new user input arrives.
     pub max_read_only_calls: Option<usize>,
@@ -119,6 +125,14 @@ pub struct AgentConfig {
     pub max_turn_output_tokens: Option<u64>,
     /// Maximum compactions permitted within a single turn before graceful wrap-up.
     pub max_compactions_per_turn: Option<usize>,
+    /// Maximum uninterrupted reasoning bytes allowed per model call before emitting
+    /// visible text or a tool call (`OCTOS_MAX_REASONING_BYTES`, default 48 KiB).
+    /// Bounds non-periodic reasoning monologues alongside periodic repetition detection.
+    pub max_reasoning_bytes_per_call: Option<usize>,
+    /// Maximum uninterrupted wall-clock seconds spent in reasoning before emitting
+    /// visible text or a tool call (`OCTOS_MAX_REASONING_SECS`, default 180s).
+    /// Bounds runaway reasoning on lower-throughput clusters as well as fast ones.
+    pub max_reasoning_secs_per_call: Option<u64>,
 }
 
 /// What is done about a session that no longer fits the context window.
@@ -165,9 +179,19 @@ impl Default for AgentConfig {
                 .and_then(|s| s.trim().parse().ok())
                 .filter(|&n| n > 0),
             max_output_tokens_cap: None,
+            sandbox_network_allowlist: crate::exec::net_proxy::allowlist_from_env(),
+            exec_policy: crate::exec_policy::ExecPolicyRules::default(),
             max_read_only_calls: Some(40),
-            max_turn_output_tokens: Some(262_144),
+            max_turn_output_tokens: Some(524_288),
             max_compactions_per_turn: Some(12),
+            max_reasoning_bytes_per_call: match std::env::var("OCTOS_MAX_REASONING_BYTES") {
+                Ok(raw) => raw.trim().parse::<usize>().ok().filter(|&n| n > 0),
+                Err(_) => Some(48 * 1024),
+            },
+            max_reasoning_secs_per_call: match std::env::var("OCTOS_MAX_REASONING_SECS") {
+                Ok(raw) => raw.trim().parse::<u64>().ok().filter(|&n| n > 0),
+                Err(_) => Some(180),
+            },
         }
     }
 }
@@ -196,6 +220,10 @@ pub trait Hook: Send + Sync {
         None
     }
     fn on_input(&self, _text: &str) {}
+    fn on_follow_up(&self, _text: &str) {}
+    fn follow_up_mode(&self) -> octos_kernel::QueueDeliveryMode {
+        octos_kernel::QueueDeliveryMode::OneAtATime
+    }
     fn approvals(&self) -> Option<&dyn ApprovalSink> {
         None
     }
@@ -203,6 +231,9 @@ pub trait Hook: Send + Sync {
         None
     }
 }
+
+/// Optional resolver mapping a requested subagent model name to a configured provider.
+pub type SubagentModelResolver = Arc<dyn Fn(&str) -> Option<Arc<dyn LlmProvider>> + Send + Sync>;
 
 impl Hook for () {}
 
@@ -231,6 +262,12 @@ pub struct Session {
     pub(crate) file_tracker: Arc<Mutex<crate::context_aging::FileTracker>>,
     /// Session-scoped bounded key-value store for `run_code` (`store`/`load`).
     pub(crate) codemode_store: Arc<crate::codemode::CodeModeStore>,
+    /// Latest structured plan emitted via `update_plan` (preserved across compaction).
+    pub(crate) plan: Arc<Mutex<Vec<octos_kernel::PlanItem>>>,
+    /// Optional parent KV prefix `(system, declared_tools)` inherited by an OASP
+    /// forked child session so `OaspProvider::reuse` hits the forked KV cache even
+    /// while execution remains strictly confined to the child's allowed tools.
+    pub(crate) fork_kv_prefix: Option<(String, Vec<ToolSpec>)>,
 }
 
 /// A context a provider keeps for a session. The provider is told to drop
@@ -299,6 +336,8 @@ impl Session {
             file_cache: Arc::new(tools::file_cache::FileStateCache::default()),
             file_tracker: Arc::new(Mutex::new(crate::context_aging::FileTracker::default())),
             codemode_store: Arc::new(crate::codemode::CodeModeStore::default()),
+            plan: Arc::new(Mutex::new(Vec::new())),
+            fork_kv_prefix: None,
         })
     }
 
@@ -398,6 +437,10 @@ impl Session {
                     .clone(),
             )),
             codemode_store: Arc::new(crate::codemode::CodeModeStore::default()),
+            plan: Arc::new(Mutex::new(
+                self.plan.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+            )),
+            fork_kv_prefix: self.fork_kv_prefix.clone(),
         })
     }
 
@@ -437,6 +480,9 @@ impl Session {
     pub fn history(&self) -> &[Message] {
         &self.history
     }
+    pub fn plan(&self) -> Vec<octos_kernel::PlanItem> {
+        self.plan.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
     pub fn workspace(&self) -> &Path {
         self.workspace.root()
     }
@@ -457,8 +503,10 @@ pub struct Agent {
     pub(crate) config: AgentConfig,
     pub(crate) mcp: McpManager,
     pub(crate) extra_tools: Vec<Arc<dyn Tools>>,
+    pub(crate) extensions: Vec<Arc<dyn crate::extensions::AgentExtension>>,
     pub(crate) memory: Option<MemoryHandle>,
     pub(crate) board: Option<BoardHandle>,
+    pub(crate) subagent_model_resolver: Option<SubagentModelResolver>,
 }
 
 impl Agent {
@@ -468,9 +516,29 @@ impl Agent {
             config,
             mcp: McpManager::default(),
             extra_tools: Vec::new(),
+            extensions: Vec::new(),
             memory: None,
             board: None,
+            subagent_model_resolver: None,
         }
+    }
+
+    pub fn with_extension(mut self, ext: Arc<dyn crate::extensions::AgentExtension>) -> Self {
+        self.extensions.push(ext);
+        self
+    }
+
+    pub fn with_extensions(
+        mut self,
+        exts: Vec<Arc<dyn crate::extensions::AgentExtension>>,
+    ) -> Self {
+        self.extensions.extend(exts);
+        self
+    }
+
+    pub fn with_subagent_model_resolver(mut self, resolver: SubagentModelResolver) -> Self {
+        self.subagent_model_resolver = Some(resolver);
+        self
     }
 
     pub fn with_mcp(mut self, mcp: McpManager) -> Self {
@@ -562,7 +630,7 @@ impl Agent {
         budget: &Budget,
     ) -> Result<String, Failure> {
         self.run_with_overrides(
-            session, blocks, hook, cancel, child, budget, None, None, None, None,
+            session, blocks, hook, cancel, child, budget, None, None, None, None, None,
         )
         .await
     }
@@ -580,6 +648,7 @@ impl Agent {
         tools_override: Option<&[String]>,
         model_override: Option<Options>,
         board_override: Option<&BoardHandle>,
+        provider_override: Option<Arc<dyn LlmProvider>>,
     ) -> Result<String, Failure> {
         let Session {
             workspace,
@@ -594,25 +663,36 @@ impl Agent {
             file_cache,
             file_tracker,
             codemode_store,
+            plan,
+            fork_kv_prefix,
             ..
         } = session;
+        let active_provider = provider_override.unwrap_or_else(|| self.provider.clone());
         let vision = &*vision;
         let active_mcp = mcp_override.unwrap_or(&self.mcp);
         let active_board = board_override.or(self.board.as_ref());
         let intersected_tools =
             intersect_tool_allowlist(self.config.tools.as_deref(), tools_override);
         let active_tools = intersected_tools.as_deref();
-        let session_instructions = if self.config.include_session_instructions {
-            instructions.as_str()
+        let mut session_instructions = if self.config.include_session_instructions {
+            instructions.clone()
         } else {
-            ""
+            String::new()
         };
-        let system = compose_system_prompt(
+        for ext in &self.extensions {
+            if let Some(append) = ext.before_agent_start(workspace.root()) {
+                if !session_instructions.is_empty() {
+                    session_instructions.push_str("\n\n");
+                }
+                session_instructions.push_str(&append);
+            }
+        }
+        let mut system = compose_system_prompt(
             &self.config.system_prompt,
             workspace.root(),
             self.config.sandbox,
             self.config.unrestricted_host,
-            session_instructions,
+            session_instructions.as_str(),
         );
         let mut specs = tools::specs(active_tools, child);
         let mut subagent_specs = Vec::new();
@@ -675,6 +755,13 @@ impl Agent {
                 spec: tools::ask_user_spec(),
                 sink,
             });
+        let plan_tool = (!child
+            && active_tools.is_none_or(|allowed| allowed.iter().any(|name| name == "update_plan")))
+        .then(|| tools::plan::PlanTool {
+            spec: tools::plan::update_plan_spec(),
+            plan: plan.clone(),
+            host: hook,
+        });
         let builtin = Builtin {
             specs,
             workspace,
@@ -715,6 +802,10 @@ impl Agent {
             workspace,
             allowed: active_tools,
         };
+        let ext_tools = crate::extensions::ExtensionTools {
+            extensions: &self.extensions,
+            allowed: active_tools,
+        };
         let mut tools: Vec<&dyn Tools> = vec![&builtin];
         tools.extend(memory_tools.as_ref().map(|m| m as &dyn Tools));
         tools.extend(board_tools.as_ref().map(|b| b as &dyn Tools));
@@ -722,7 +813,11 @@ impl Agent {
         tools.extend(subagent.as_ref().map(|subagent| subagent as &dyn Tools));
         tools.extend(workflow_runner.as_ref().map(|runner| runner as &dyn Tools));
         tools.extend(ask_user.as_ref().map(|ask_user| ask_user as &dyn Tools));
+        tools.extend(plan_tool.as_ref().map(|plan_tool| plan_tool as &dyn Tools));
         tools.push(&mcp);
+        if !self.extensions.is_empty() {
+            tools.push(&ext_tools);
+        }
         for extra in &self.extra_tools {
             if active_tools.is_none_or(|allowed| {
                 extra
@@ -733,13 +828,21 @@ impl Agent {
                 tools.push(extra.as_ref());
             }
         }
-        let declared: Vec<ToolSpec> = tools.iter().flat_map(|tools| tools.specs()).collect();
+        let mut declared: Vec<ToolSpec> = tools.iter().flat_map(|tools| tools.specs()).collect();
+        let mut request_tools: Option<Vec<ToolSpec>> = None;
+        if let Some((parent_system, parent_declared)) = fork_kv_prefix.as_ref()
+            && context.is_some()
+        {
+            system = parent_system.clone();
+            declared = parent_declared.clone();
+            request_tools = Some(parent_declared.clone());
+        }
 
         // A context of this provider, for a provider that keeps contexts.
         let held = context.as_ref();
-        if !held.is_some_and(|held| Arc::ptr_eq(&held.provider, &self.provider)) {
+        if !held.is_some_and(|held| Arc::ptr_eq(&held.provider, &active_provider)) {
             *context = None;
-            let control = self.provider.control().filter(|_| self.config.contexts);
+            let control = active_provider.control().filter(|_| self.config.contexts);
             if let Some(control) = control {
                 let created = if child {
                     match control
@@ -757,7 +860,7 @@ impl Agent {
                         control.bind_context_group(&id, gid);
                     }
                     *context = Some(Context {
-                        provider: self.provider.clone(),
+                        provider: active_provider.clone(),
                         id,
                         over: false,
                     });
@@ -773,7 +876,7 @@ impl Agent {
             && !child
             && history.len() == snapshot.known_messages
             && let Some(ctx) = context.as_ref()
-            && let Some(control) = self.provider.control()
+            && let Some(control) = active_provider.control()
         {
             control.seed_context(
                 &ctx.id,
@@ -796,6 +899,9 @@ impl Agent {
         if let Some(limit) = small_window_output_limit(self.config.context_window, fixed) {
             active_model.max_output_tokens = active_model.max_output_tokens.min(limit);
         }
+        let mut effective_exec_policy =
+            crate::exec_policy::ExecPolicyRules::load(workspace.root(), None);
+        effective_exec_policy.merge(self.config.exec_policy.clone());
         let policy = Policy {
             config: &self.config,
             host: hook,
@@ -803,12 +909,15 @@ impl Agent {
             system: &system,
             vision,
             fixed,
-            provider: self.provider.clone(),
+            provider: active_provider.clone(),
             context: context.as_ref(),
             budget,
             cancel,
             file_cache: file_cache.clone(),
             file_tracker: file_tracker.clone(),
+            plan: plan.clone(),
+            extensions: &self.extensions,
+            exec_policy: effective_exec_policy,
             parent_snapshot,
             state: Mutex::new(State {
                 task: history.len(),
@@ -829,10 +938,11 @@ impl Agent {
             hooks.push(runner);
         }
         let kernel = octos_kernel::Agent {
-            provider: &*self.provider,
+            provider: &*active_provider,
             system: system.clone(),
             options: active_model,
             tools,
+            request_tools,
             hooks,
             context: context.as_ref().map(|context| context.id.clone()),
         };
@@ -892,6 +1002,7 @@ impl Tools for Builtin<'_> {
                 "subagent"
                     | "subagent_batch"
                     | "ask_user"
+                    | "update_plan"
                     | "workflow_run"
                     | "run_code"
                     | "memory_search"
@@ -919,6 +1030,23 @@ impl Tools for Builtin<'_> {
         tools::read_only(call)
     }
 
+    fn mutates_state(&self, call: &ToolCall) -> bool {
+        if tools::read_only(call) {
+            return false;
+        }
+        if call.name == "exec_command"
+            && let Some(cmd) = call
+                .arguments
+                .get("cmd")
+                .and_then(Value::as_str)
+                .or_else(|| call.arguments.get("command").and_then(Value::as_str))
+            && stall::is_read_only_shell_command(cmd)
+        {
+            return false;
+        }
+        true
+    }
+
     async fn run(&self, call: &ToolCall, _cancel: &CancellationToken) -> Output {
         let images = self
             .vision
@@ -926,12 +1054,13 @@ impl Tools for Builtin<'_> {
             .unwrap_or_else(|e| e.into_inner())
             .unwrap_or(self.config.max_images)
             > 0;
-        let run = tools::run_with_policy_and_cache(
+        let run = tools::run_with_policy_and_network(
             self.workspace,
             self.commands,
             call,
             self.config.sandbox,
             self.config.unrestricted_host,
+            &self.config.sandbox_network_allowlist,
             images,
             Some(self.file_cache.clone()),
         );

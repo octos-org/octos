@@ -43,6 +43,8 @@ use runtime::{
 const CODEMODE_CANDIDATE_TOOLS: &[&str] = &[
     "read_file",
     "search",
+    "web_fetch",
+    "web_search",
     "board_read",
     "board_task_list",
     "memory_search",
@@ -130,7 +132,7 @@ impl<'a> CodeModeTool<'a> {
             signature: None,
         };
         let out: Output = match req.tool_name.as_str() {
-            "read_file" | "search" => {
+            "read_file" | "search" | "web_fetch" | "web_search" => {
                 // Pass `None` for `file_cache`: nested CodeMode reads never enter the main
                 // model transcript, so they must always return real file text to JS and must
                 // not falsely mark the file as already present in model context.

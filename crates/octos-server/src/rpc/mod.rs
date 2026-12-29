@@ -214,9 +214,12 @@ pub async fn dispatch_with_connection(
                 .collect();
             if state.backend.supports_steering() {
                 supported_methods.push(methods::TURN_STEER.to_owned());
+                supported_methods.push(methods::TURN_FOLLOW_UP.to_owned());
                 supported_notifications.push(events::TURN_STEER_APPLIED.to_owned());
                 supported_notifications.push(events::TURN_STEER_DROPPED.to_owned());
+                supported_notifications.push(events::TURN_FOLLOW_UP_APPLIED.to_owned());
                 supported_features.push(features::TURN_STEER_ACTIVE_ONLY_V1.to_owned());
+                supported_features.push(features::TURN_FOLLOW_UP_V1.to_owned());
                 supported_features.push(features::EVENT_TURN_STEER_DROPPED_V1.to_owned());
             }
             if state.config.solo_mode {
@@ -375,10 +378,14 @@ pub async fn dispatch_with_connection(
                 identity,
                 load_session_for_read(state, identity, &p.session_id)?,
             )?;
-            let mut messages = state
+            let after_seq = p.after_seq.unwrap_or(0);
+            let mut messages: Vec<_> = state
                 .store
-                .list_messages_after(&p.session_id, p.after_seq.unwrap_or(0))
-                .map_err(map_store_err)?;
+                .list_active_branch_messages(&p.session_id)
+                .map_err(map_store_err)?
+                .into_iter()
+                .filter(|m| m.seq > after_seq)
+                .collect();
             redact_legacy_paths(&mut messages);
             let turn_state = state.hub.turn_state(&p.session_id).await;
             let approval_scopes = state
@@ -429,6 +436,7 @@ pub async fn dispatch_with_connection(
             let _ = load_session_for_write(state, identity, &p.session_id)?;
             state.hub.interrupt_turn(&p.session_id, None).await;
             state.backend.close_session(&p.session_id).await;
+            state.checkpoints.clear_session(&p.session_id);
             state
                 .store
                 .delete_session(&p.session_id)
@@ -455,12 +463,61 @@ pub async fn dispatch_with_connection(
         methods::SESSION_ROLLBACK => {
             let p: SessionRollbackParams = parse_params(params)?;
             let _ = load_session_for_write(state, identity, &p.session_id)?;
+            let first_rolled_turn = if p.restore_files {
+                state
+                    .store
+                    .list_active_branch_messages(&p.session_id)
+                    .ok()
+                    .and_then(|msgs| {
+                        msgs.into_iter()
+                            .filter(|m| m.seq > p.to_seq)
+                            .find_map(|m| m.turn_id)
+                    })
+            } else {
+                None
+            };
             let deleted = state
                 .store
                 .rollback_session(&p.session_id, p.to_seq)
                 .map_err(map_store_err)?;
+            let restored = if p.restore_files && deleted > 0 {
+                match first_rolled_turn.as_deref() {
+                    Some(tid) => state
+                        .checkpoints
+                        .restore_for_turn(&p.session_id, tid)
+                        .map_err(map_store_err)?,
+                    None => None,
+                }
+            } else {
+                None
+            };
             state.backend.close_session(&p.session_id).await;
-            Ok(json!({ "ok": true, "deleted_messages": deleted }))
+            Ok(json!({
+                "ok": true,
+                "deleted_messages": deleted,
+                "restored_checkpoint": restored
+            }))
+        }
+        methods::SESSION_TREE_GET => {
+            crate::tree_rpc::handle_session_tree_get(state, identity, params).await
+        }
+        methods::SESSION_TREE_SWITCH => {
+            crate::tree_rpc::handle_session_tree_switch(state, identity, params).await
+        }
+        methods::SESSION_CHECKPOINTS_LIST => {
+            crate::tree_rpc::handle_session_checkpoints_list(state, identity, params).await
+        }
+        methods::SESSION_CHECKPOINT_RESTORE => {
+            crate::tree_rpc::handle_session_checkpoint_restore(state, identity, params).await
+        }
+        methods::EXTENSION_LIST => {
+            crate::tree_rpc::handle_extension_list(state, identity, params).await
+        }
+        methods::COMMAND_LIST => {
+            crate::tree_rpc::handle_command_list(state, identity, params).await
+        }
+        methods::COMMAND_EXPAND => {
+            crate::tree_rpc::handle_command_expand(state, identity, params).await
         }
         methods::SESSION_APPEND_MESSAGE => {
             let p: SessionAppendMessageParams = parse_params(params)?;
@@ -517,6 +574,9 @@ pub async fn dispatch_with_connection(
         methods::TURN_STEER if state.backend.supports_steering() => Ok(json!(
             handle_turn_steer(state, identity, parse_params(params)?).await?
         )),
+        methods::TURN_FOLLOW_UP if state.backend.supports_steering() => Ok(json!(
+            handle_turn_follow_up(state, identity, parse_params(params)?).await?
+        )),
         methods::TURN_INTERRUPT => {
             let p: TurnInterruptParams = parse_params(params)?;
             let _ = load_session_for_write(state, identity, &p.session_id)?;
@@ -539,7 +599,12 @@ pub async fn dispatch_with_connection(
                 .await;
             state
                 .backend
-                .respond_approval(&p.session_id, &p.request_id, p.decision)
+                .respond_approval_with_scope(
+                    &p.session_id,
+                    &p.request_id,
+                    p.decision,
+                    p.scope.as_deref(),
+                )
                 .await
                 .map_err(|e| RpcError::permission_denied(e.to_string()))?;
             if p.decision == octos_ui_protocol::ApprovalDecision::AllowSession {
@@ -1390,7 +1455,7 @@ use llm_probe::{
 pub(crate) use llm_probe::{
     parse_openai_models, resolve_non_admin_workspace_root, resolve_scoped_profile_id,
 };
-use turn::{handle_turn_start, handle_turn_steer};
+use turn::{handle_turn_follow_up, handle_turn_start, handle_turn_steer};
 
 #[cfg(test)]
 mod tests;

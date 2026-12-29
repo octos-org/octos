@@ -219,6 +219,103 @@ impl Budget {
         self.compactions_used.fetch_add(1, Ordering::AcqRel);
     }
 
+    /// Add compaction counts rolled back from a child subagent/worker.
+    pub fn add_compactions(&self, count: usize) {
+        if count > 0 {
+            self.compactions_used.fetch_add(count, Ordering::AcqRel);
+        }
+    }
+
+    /// Number of compactions recorded so far on this budget.
+    pub fn compactions_used(&self) -> usize {
+        self.compactions_used.load(Ordering::Acquire)
+    }
+
+    /// Number of consecutive read-only steps currently recorded on this budget.
+    pub fn read_only_used(&self) -> usize {
+        self.read_only_used.load(Ordering::Acquire)
+    }
+
+    /// Add consecutive read-only steps performed by a read-only child without
+    /// resetting the parent's exploration counter.
+    pub fn add_read_only_steps(&self, steps: usize) {
+        if steps > 0 {
+            self.read_only_used.fetch_add(steps, Ordering::AcqRel);
+        }
+    }
+
+    /// Remaining output token allowance in this turn, if bounded.
+    pub fn remaining_output_tokens(&self) -> Option<u64> {
+        let max_out = self.max_output_tokens?;
+        Some(max_out.saturating_sub(self.usage().output_tokens))
+    }
+
+    /// Wall-clock deadline instant, if configured.
+    pub fn deadline_instant(&self) -> Option<Instant> {
+        self.deadline
+    }
+
+    /// Credit conservative estimated output tokens when an attempt was aborted,
+    /// reset, or stalled before the provider reported terminal `Usage`.
+    pub fn credit_partial_output(attempt: &mut Usage, streamed_bytes: usize) {
+        if attempt.output_tokens == 0 && streamed_bytes > 0 {
+            attempt.output_tokens = ((streamed_bytes as u64).div_ceil(4)).max(1);
+        }
+    }
+
+    /// Derive a child budget inheriting ALL remaining parent dimensions (wall-clock
+    /// deadline, remaining output tokens, remaining read-only steps, and remaining
+    /// compactions). Returns `None` if the parent is already exhausted on any dimension.
+    pub fn derive_child(&self, reserved_calls: usize) -> Option<Self> {
+        let snap = self.snapshot();
+        if snap.remaining_time.is_some_and(|r| r.is_zero()) {
+            return None;
+        }
+        let child_max_out = match snap.max_output_tokens {
+            Some(max_out) => {
+                let rem = max_out.saturating_sub(snap.output_tokens_used);
+                if rem == 0 {
+                    return None;
+                }
+                Some(rem)
+            }
+            None => None,
+        };
+        let child_read_only = match snap.read_only_limit {
+            Some(limit) => {
+                let rem = limit.saturating_sub(snap.read_only_used);
+                if rem == 0 {
+                    return None;
+                }
+                Some(rem)
+            }
+            None => None,
+        };
+        let child_compactions = match snap.max_compactions {
+            Some(limit) => {
+                let rem = limit.saturating_sub(snap.compactions_used);
+                if rem == 0 {
+                    return None;
+                }
+                Some(rem)
+            }
+            None => None,
+        };
+        Some(Self {
+            calls: AtomicUsize::new(reserved_calls),
+            initial_calls: reserved_calls,
+            read_only_used: AtomicUsize::new(0),
+            read_only_limit: child_read_only,
+            max_output_tokens: child_max_out,
+            started_at: self.started_at,
+            deadline: self.deadline,
+            total_deadline: self.total_deadline,
+            compactions_used: AtomicUsize::new(0),
+            max_compactions: child_compactions,
+            usage: Mutex::new(Usage::default()),
+        })
+    }
+
     pub fn add(&self, usage: Usage) {
         *self.usage.lock().unwrap_or_else(|e| e.into_inner()) += usage;
     }

@@ -20,9 +20,8 @@ const MAX_SUMMARY_FAILURES: u8 = 3;
 
 /// Background 70%-threshold async compaction task.
 pub(super) struct BgSummaryTask {
-    pub(super) cut: usize,
     pub(super) task_at_spawn: usize,
-    pub(super) handle: tokio::task::JoinHandle<(Option<String>, Usage)>,
+    pub(super) handle: tokio::task::JoinHandle<(Option<summary::SummarySlice>, Usage)>,
 }
 
 /// What this product does around the loop: keep the request within the
@@ -43,6 +42,9 @@ pub(super) struct Policy<'a> {
     pub(super) cancel: &'a CancellationToken,
     pub(super) file_cache: Arc<tools::file_cache::FileStateCache>,
     pub(super) file_tracker: Arc<Mutex<context_aging::FileTracker>>,
+    pub(super) plan: Arc<Mutex<Vec<octos_kernel::PlanItem>>>,
+    pub(super) extensions: &'a [Arc<dyn crate::extensions::AgentExtension>],
+    pub(super) exec_policy: crate::exec_policy::ExecPolicyRules,
     pub(super) parent_snapshot: Option<Arc<Mutex<super::subagent::ParentForkSnapshot>>>,
     pub(super) state: Mutex<State>,
 }
@@ -84,6 +86,11 @@ pub(super) struct State {
     pub(super) force_compact_next: bool,
     /// Only the uninterrupted reasoning suffix of the current request.
     pub(super) reasoning: Vec<u8>,
+    /// Total uninterrupted reasoning bytes emitted before any visible text/tool call
+    /// in the current request (bounds non-periodic reasoning monologues).
+    pub(super) reasoning_bytes: usize,
+    /// Instant when uninterrupted reasoning began in the current request.
+    pub(super) reasoning_started_at: Option<std::time::Instant>,
     /// A successful tool call must not switch a stalled model straight back
     /// into the same reasoning mode. A new instruction restores the baseline.
     pub(super) recovery_mode: RecoveryMode,
@@ -203,6 +210,18 @@ impl octos_kernel::Hook for Policy<'_> {
         self.host.on_input(text);
     }
 
+    fn on_follow_up(&self, text: &str) {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .new_instruction();
+        self.host.on_follow_up(text);
+    }
+
+    fn follow_up_mode(&self) -> octos_kernel::QueueDeliveryMode {
+        self.host.follow_up_mode()
+    }
+
     fn reply_instructions(&self) -> Option<&str> {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         (state.recovery_mode == RecoveryMode::Final).then_some(
@@ -216,6 +235,8 @@ impl octos_kernel::Hook for Policy<'_> {
         if matches!(&event, TurnEvent::Reset | TurnEvent::Text { .. }) {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             state.reasoning.clear();
+            state.reasoning_bytes = 0;
+            state.reasoning_started_at = None;
         }
         if let TurnEvent::Telemetry { data } = &event
             && data.get("phase").and_then(Value::as_str) == Some("route_truncation")
@@ -342,17 +363,28 @@ impl octos_kernel::Hook for Policy<'_> {
             }
         };
         if let Some(bg) = ready_bg
-            && let Ok((Some(written), usage)) = bg.handle.await
-            && bg.cut < history.len()
+            && let Ok((Some(slice), usage)) = bg.handle.await
+            && slice.end <= history.len()
         {
             let tokens_before = context::estimate(history);
             let state = &mut *self.state.lock().unwrap_or_else(|e| e.into_inner());
             if state.task == bg.task_at_spawn {
                 let first = || summary::first_text(&history[state.task]);
-                let text = (state.task < bg.cut)
+                let text = (slice.start <= state.task && state.task < slice.end)
                     .then(|| state.task_text.get_or_insert_with(first).clone());
-                if summary::apply_if_shrunk(history, bg.cut, text.as_deref(), &written) {
-                    state.task = state.task.saturating_sub(bg.cut - 1);
+                if summary::apply_range_if_shrunk(
+                    history,
+                    slice.start,
+                    slice.end,
+                    text.as_deref(),
+                    &slice.body,
+                ) {
+                    let removed = slice.end - slice.start - 1;
+                    if state.task >= slice.end {
+                        state.task = state.task.saturating_sub(removed);
+                    } else if state.task >= slice.start {
+                        state.task = slice.start;
+                    }
                     state.summary_failures = 0;
                     compacted_now = true;
                     self.file_cache.clear();
@@ -366,6 +398,8 @@ impl octos_kernel::Hook for Policy<'_> {
         let (budget, task, over, est_budget, calibrated_input, summary_allowed) = {
             let state = &mut *self.state.lock().unwrap_or_else(|e| e.into_inner());
             state.reasoning.clear();
+            state.reasoning_bytes = 0;
+            state.reasoning_started_at = None;
             state.truncated_route = None;
             state.deadline_nudged_this_request = false;
             // Compute compaction trigger without subtracting `max_output_tokens`
@@ -450,11 +484,26 @@ impl octos_kernel::Hook for Policy<'_> {
             .flatten()
             .filter(|&n| n > 0)
             .min();
-            let file_tags = self
+            let mut file_tags = self
                 .file_tracker
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .render_tags();
+            let plan_tag =
+                tools::plan::render_plan_tag(&self.plan.lock().unwrap_or_else(|e| e.into_inner()));
+            if !plan_tag.is_empty() {
+                if !file_tags.is_empty() {
+                    file_tags.push('\n');
+                }
+                file_tags.push_str(&plan_tag);
+            }
+            let ext_notes = render_extension_compact_notes(self.extensions, history.len());
+            if !ext_notes.is_empty() {
+                if !file_tags.is_empty() {
+                    file_tags.push('\n');
+                }
+                file_tags.push_str(&ext_notes);
+            }
             let written = summary::write_anti_amnesia(
                 &*self.provider,
                 &history[..cut],
@@ -470,16 +519,27 @@ impl octos_kernel::Hook for Policy<'_> {
                 self.cancel,
             );
             match written.await {
-                (Some(written), usage) => {
+                (Some(slice), usage) => {
                     let tokens_before = context::estimate(history);
                     let state = &mut *self.state.lock().unwrap_or_else(|e| e.into_inner());
-                    // The task stays word for word, above the summary. A task
-                    // that begins in the part that is kept needs no copy.
+                    // The task stays word for word, above the summary, ONLY when the
+                    // summarized slice actually contains `task`.
                     let first = || summary::first_text(&history[task]);
-                    let text =
-                        (task < cut).then(|| state.task_text.get_or_insert_with(first).clone());
-                    if summary::apply_if_shrunk(history, cut, text.as_deref(), &written) {
-                        state.task = task.saturating_sub(cut - 1);
+                    let text = (slice.start <= task && task < slice.end)
+                        .then(|| state.task_text.get_or_insert_with(first).clone());
+                    if summary::apply_range_if_shrunk(
+                        history,
+                        slice.start,
+                        slice.end,
+                        text.as_deref(),
+                        &slice.body,
+                    ) {
+                        let removed = slice.end - slice.start - 1;
+                        if state.task >= slice.end {
+                            state.task = state.task.saturating_sub(removed);
+                        } else if state.task >= slice.start {
+                            state.task = slice.start;
+                        }
                         state.summary_failures = 0;
                         compacted_now = true;
                         self.file_cache.clear();
@@ -552,11 +612,26 @@ impl octos_kernel::Hook for Policy<'_> {
             .flatten()
             .filter(|&n| n > 0)
             .min();
-            let file_tags = self
+            let mut file_tags = self
                 .file_tracker
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .render_tags();
+            let plan_tag =
+                tools::plan::render_plan_tag(&self.plan.lock().unwrap_or_else(|e| e.into_inner()));
+            if !plan_tag.is_empty() {
+                if !file_tags.is_empty() {
+                    file_tags.push('\n');
+                }
+                file_tags.push_str(&plan_tag);
+            }
+            let ext_notes = render_extension_compact_notes(self.extensions, history.len());
+            if !ext_notes.is_empty() {
+                if !file_tags.is_empty() {
+                    file_tags.push('\n');
+                }
+                file_tags.push_str(&ext_notes);
+            }
             let task_at_spawn = state.task;
             let cancel = self.cancel.clone();
             let handle = tokio::spawn(async move {
@@ -578,7 +653,6 @@ impl octos_kernel::Hook for Policy<'_> {
                 .await
             });
             state.bg_summary = Some(BgSummaryTask {
-                cut: bg_cut,
                 task_at_spawn,
                 handle,
             });
@@ -635,14 +709,19 @@ impl octos_kernel::Hook for Policy<'_> {
 
     fn on_error(&self, error: &Error, history: &mut Vec<Message>) -> Recover {
         let state = &mut *self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if matches!(error, Error::StreamIdle) {
+        if matches!(error, Error::StreamIdle | Error::StreamAborted(_)) {
             if state.model.effort == Some(Effort::Off) {
-                return Recover::Fail(("stream_idle", error.to_string()));
+                let code = if matches!(error, Error::StreamIdle) {
+                    "stream_idle"
+                } else {
+                    "stream_aborted"
+                };
+                return Recover::Fail((code, error.to_string()));
             }
             return state.retry_as(
                 self.host,
                 RecoveryMode::Direct,
-                "The model stream timed out after partial output. Retrying with reasoning disabled.",
+                "The model stream broke after partial output. Retrying with reasoning disabled.",
             );
         }
         // Bare HTTP 413 with images in history drops older images first, then all images,
@@ -710,7 +789,25 @@ impl octos_kernel::Hook for Policy<'_> {
 
     fn on_reasoning_delta(&self, text: &str) -> Recover {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if crate::reasoning::repeating(&mut state.reasoning, text) {
+        let started = *state
+            .reasoning_started_at
+            .get_or_insert_with(std::time::Instant::now);
+        state.reasoning_bytes = state.reasoning_bytes.saturating_add(text.len());
+        let cap_exceeded = self.config.max_reasoning_bytes_per_call.is_some_and(|cap| {
+            let effective_cap = if state.model.max_output_tokens >= 1024 {
+                let proportional = (state.model.max_output_tokens as usize).saturating_mul(3);
+                cap.min(proportional).max(16 * 1024)
+            } else {
+                cap
+            };
+            state.reasoning_bytes >= effective_cap
+        });
+        let time_exceeded = self
+            .config
+            .max_reasoning_secs_per_call
+            .is_some_and(|secs| started.elapsed() >= std::time::Duration::from_secs(secs));
+        if cap_exceeded || time_exceeded || crate::reasoning::repeating(&mut state.reasoning, text)
+        {
             return state.stalled_reasoning(self.host);
         }
         Recover::No
@@ -876,6 +973,25 @@ impl octos_kernel::Hook for Policy<'_> {
     }
 
     fn intercept(&self, call: &ToolCall) -> Option<Output> {
+        if call.name == "exec_command"
+            && let Some(cmd) = call.arguments["cmd"]
+                .as_str()
+                .or_else(|| call.arguments["command"].as_str())
+            && let crate::exec_policy::ExecPolicyDecision::Deny(rule) =
+                self.exec_policy.evaluate(cmd)
+        {
+            return Some(Output::error(format!(
+                "[exec_policy] command blocked by deny rule: `{rule}`"
+            )));
+        }
+        for ext in self.extensions {
+            if let crate::extensions::BeforeToolAction::Block(reason) = ext.before_tool_call(call) {
+                return Some(Output::error(format!(
+                    "[extension:{}] {reason}",
+                    ext.name()
+                )));
+            }
+        }
         let state = &mut *self.state.lock().unwrap_or_else(|e| e.into_inner());
         let State {
             repeats,
@@ -886,6 +1002,27 @@ impl octos_kernel::Hook for Policy<'_> {
         repeats.check(call, stop, loop_nudge_temp).map(Into::into)
     }
 
+    fn rewrite_call(&self, call: &ToolCall) -> Option<ToolCall> {
+        let mut current = call.clone();
+        let mut changed = false;
+        for ext in self.extensions {
+            if let crate::extensions::BeforeToolAction::Rewrite(new_args) =
+                ext.before_tool_call(&current)
+                && new_args.is_object()
+            {
+                current.arguments = new_args;
+                changed = true;
+            }
+        }
+        changed.then_some(current)
+    }
+
+    fn transform_result(&self, call: &ToolCall, output: &mut Output, executed: bool) {
+        for ext in self.extensions {
+            ext.after_tool_result(call, output, executed);
+        }
+    }
+
     async fn permit(&self, call: &ToolCall, read_only: bool) -> bool {
         if !self.config.require_approval
             || read_only
@@ -894,6 +1031,7 @@ impl octos_kernel::Hook for Policy<'_> {
                 "subagent"
                     | "subagent_batch"
                     | "ask_user"
+                    | "update_plan"
                     | "workflow_run"
                     | "run_code"
                     | "memory_note"
@@ -911,6 +1049,17 @@ impl octos_kernel::Hook for Policy<'_> {
             )
         {
             return true;
+        }
+        if call.name == "exec_command"
+            && let Some(cmd) = call.arguments["cmd"]
+                .as_str()
+                .or_else(|| call.arguments["command"].as_str())
+        {
+            match self.exec_policy.evaluate(cmd) {
+                crate::exec_policy::ExecPolicyDecision::Allow(_) => return true,
+                crate::exec_policy::ExecPolicyDecision::Deny(_) => return false,
+                crate::exec_policy::ExecPolicyDecision::Prompt => {}
+            }
         }
         match self.host.approvals() {
             Some(sink) => sink.approve(call, self.workspace).await,
@@ -941,6 +1090,23 @@ impl octos_kernel::Hook for Policy<'_> {
             .stop
             .then(|| ("tool_loop", message.into()))
     }
+}
+
+fn render_extension_compact_notes(
+    extensions: &[Arc<dyn crate::extensions::AgentExtension>],
+    history_len: usize,
+) -> String {
+    let notes: Vec<String> = extensions
+        .iter()
+        .filter_map(|ext| ext.before_compact(history_len))
+        .collect();
+    if notes.is_empty() {
+        return String::new();
+    }
+    format!(
+        "<extension-notes>\n{}\n</extension-notes>",
+        notes.join("\n")
+    )
 }
 
 fn compacted(

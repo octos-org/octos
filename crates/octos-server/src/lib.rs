@@ -27,6 +27,8 @@ pub mod rpc;
 mod session_title;
 pub mod skills;
 pub mod stdio;
+mod tree_rpc;
+pub mod workspace_checkpoints;
 pub mod ws;
 
 use std::net::SocketAddr;
@@ -92,6 +94,7 @@ pub struct AppState {
     pub memory: Arc<MemoryManager>,
     pub hub: Arc<SessionHub>,
     pub peers: Arc<PeerManager>,
+    pub checkpoints: Arc<workspace_checkpoints::CheckpointManager>,
     pub goals: Arc<GoalRunner>,
     pub shutdown_tx: Option<watch::Sender<bool>>,
 }
@@ -130,6 +133,9 @@ impl AppState {
         let hub = new_shared_hub();
         let peers = PeerManager::new(store.clone(), backend.clone(), hub.clone());
         backend.attach_peer_runtime(store.clone(), hub.clone(), Arc::downgrade(&peers));
+        let checkpoints = Arc::new(workspace_checkpoints::CheckpointManager::new(
+            store.data_dir().to_path_buf(),
+        ));
         Arc::new(Self {
             instance_id: format!("srv_{}", Uuid::now_v7().simple()),
             config,
@@ -139,6 +145,7 @@ impl AppState {
             memory,
             hub,
             peers,
+            checkpoints,
             goals: Arc::new(GoalRunner::new()),
             shutdown_tx,
         })

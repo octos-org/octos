@@ -53,7 +53,7 @@ fn row_to_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionSummary> {
     })
 }
 
-fn row_to_message(row: &rusqlite::Row<'_>) -> rusqlite::Result<MessageRecord> {
+pub(crate) fn row_to_message(row: &rusqlite::Row<'_>) -> rusqlite::Result<MessageRecord> {
     let tool_calls_json: String = row.get(7)?;
     let media_json: String = row.get(8)?;
     let usage_json: Option<String> = row.get(9)?;
@@ -383,9 +383,28 @@ impl Store {
             params![msg.session_id],
             |r| r.get(0),
         )?;
+        let active_leaf: Option<String> = tx
+            .query_row(
+                "SELECT active_leaf_id FROM sessions WHERE id = ?1",
+                params![msg.session_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        let parent_id: String = match active_leaf {
+            Some(leaf) => leaf,
+            None => tx
+                .query_row(
+                    "SELECT id FROM messages WHERE session_id = ?1 ORDER BY seq DESC LIMIT 1",
+                    params![msg.session_id],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+                .unwrap_or_else(|| crate::session_tree::EXPLICIT_ROOT_PARENT.to_string()),
+        };
         tx.execute(
-            "INSERT INTO messages (id, session_id, seq, turn_id, role, content, reasoning, tool_calls_json, media_json, usage_json, created_at_ms, citations_json)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            "INSERT INTO messages (id, session_id, seq, turn_id, role, content, reasoning, tool_calls_json, media_json, usage_json, created_at_ms, citations_json, parent_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             params![
                 id,
                 msg.session_id,
@@ -398,12 +417,13 @@ impl Store {
                 media_json,
                 usage_json,
                 now,
-                citations_json
+                citations_json,
+                parent_id
             ],
         )?;
         tx.execute(
-            "UPDATE sessions SET updated_at_ms = ?2 WHERE id = ?1",
-            params![msg.session_id, now],
+            "UPDATE sessions SET updated_at_ms = ?2, active_leaf_id = ?3 WHERE id = ?1",
+            params![msg.session_id, now, id],
         )?;
         tx.commit()?;
         drop(conn);
@@ -494,35 +514,24 @@ impl Store {
         limit: usize,
     ) -> Result<(Vec<MessageRecord>, bool, Option<i64>)> {
         let limit = limit.clamp(1, 200);
-        let fetch = (limit + 1) as i64;
-        let conn = self.read_conn();
-        let mut rows = if let Some(before) = before_seq {
-            let mut stmt = conn.prepare(
-                "SELECT id, session_id, seq, turn_id, role, content, reasoning, tool_calls_json, media_json, usage_json, created_at_ms, citations_json
-                 FROM messages WHERE session_id = ?1 AND seq < ?2 ORDER BY seq DESC LIMIT ?3",
-            )?;
-            stmt.query_map(params![session_id, before, fetch], row_to_message)?
-                .collect::<std::result::Result<Vec<_>, _>>()?
-        } else {
-            let mut stmt = conn.prepare(
-                "SELECT id, session_id, seq, turn_id, role, content, reasoning, tool_calls_json, media_json, usage_json, created_at_ms, citations_json
-                 FROM messages WHERE session_id = ?1 ORDER BY seq DESC LIMIT ?2",
-            )?;
-            stmt.query_map(params![session_id, fetch], row_to_message)?
-                .collect::<std::result::Result<Vec<_>, _>>()?
-        };
-
-        let has_more = rows.len() > limit;
+        // Paginate strictly along the active branch so hydrating a branched session
+        // never mixes in messages from abandoned sibling branches.
+        let mut branch: Vec<MessageRecord> = self
+            .list_active_branch_messages(session_id)?
+            .into_iter()
+            .filter(|m| before_seq.is_none_or(|before| m.seq < before))
+            .collect();
+        let has_more = branch.len() > limit;
         if has_more {
-            rows.truncate(limit);
+            let keep_from = branch.len() - limit;
+            branch.drain(..keep_from);
         }
-        rows.reverse();
         let next_before = if has_more {
-            rows.first().map(|m| m.seq)
+            branch.first().map(|m| m.seq)
         } else {
             None
         };
-        Ok((rows, has_more, next_before))
+        Ok((branch, has_more, next_before))
     }
 
     pub fn fork_session(
@@ -555,7 +564,9 @@ impl Store {
         let notebook_maps =
             self.clone_notebook_data_for_fork(source_session_id, &forked.session_id)?;
 
-        let msgs = self.list_messages_after(source_session_id, 0)?;
+        // Copy strictly from the active branch so sibling/abandoned branch messages
+        // never leak into the forked session.
+        let msgs = self.list_active_branch_messages(source_session_id)?;
         for msg in msgs {
             if let Some(max_seq) = up_to_seq
                 && msg.seq > max_seq
@@ -584,15 +595,33 @@ impl Store {
     }
 
     pub fn rollback_session(&self, session_id: &str, to_seq: i64) -> Result<usize> {
-        let conn = self.lock_conn();
-        let deleted = conn.execute(
-            "DELETE FROM messages WHERE session_id = ?1 AND seq > ?2",
-            params![session_id, to_seq],
+        let active_branch = self.list_active_branch_messages(session_id)?;
+        let delete_ids: Vec<String> = active_branch
+            .iter()
+            .filter(|m| m.seq > to_seq)
+            .map(|m| m.id.clone())
+            .collect();
+        let new_leaf = active_branch
+            .iter()
+            .rev()
+            .find(|m| m.seq <= to_seq)
+            .map(|m| m.id.clone())
+            .unwrap_or_else(|| crate::session_tree::EXPLICIT_ROOT_PARENT.to_string());
+
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut deleted = 0usize;
+        for id in &delete_ids {
+            deleted += tx.execute(
+                "DELETE FROM messages WHERE session_id = ?1 AND id = ?2",
+                params![session_id, id],
+            )?;
+        }
+        tx.execute(
+            "UPDATE sessions SET updated_at_ms = ?2, active_leaf_id = ?3 WHERE id = ?1",
+            params![session_id, now_ms(), new_leaf],
         )?;
-        conn.execute(
-            "UPDATE sessions SET updated_at_ms = ?2 WHERE id = ?1",
-            params![session_id, now_ms()],
-        )?;
+        tx.commit()?;
         drop(conn);
         let remaining = self.list_messages_after(session_id, 0)?;
         self.rewrite_jsonl(session_id, &remaining);

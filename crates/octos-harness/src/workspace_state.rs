@@ -65,6 +65,7 @@ impl Default for WorkspaceStateConfig {
         Self {
             excluded_dirs: vec![
                 ".git".into(),
+                ".octos".into(),
                 "target".into(),
                 "node_modules".into(),
                 "__pycache__".into(),
@@ -102,6 +103,36 @@ pub struct LocalWorkspaceState {
 impl LocalWorkspaceState {
     pub fn new(root: impl AsRef<Path>) -> Result<Self> {
         Self::with_config(root, WorkspaceStateConfig::default())
+    }
+
+    /// Restore workspace regular files back to the exact state captured in `id`,
+    /// removing files added after `id` and overwriting modified or deleted files.
+    /// Returns the diff that was reverted.
+    pub fn restore(&self, id: &FsStateId) -> Result<WorkspaceDiff> {
+        let snap_dir = self.snapshot_dir(id)?;
+        let diff = self.diff(id)?;
+        for rel in &diff.added {
+            let target = self.root.join(rel);
+            if fs::symlink_metadata(&target)
+                .map(|m| m.file_type().is_file())
+                .unwrap_or(false)
+            {
+                fs::remove_file(&target)?;
+                prune_empty_parents(&target, &self.root);
+            }
+        }
+        for rel in diff.modified.iter().chain(diff.removed.iter()) {
+            let src = snap_dir.path().join(rel);
+            let dst = self.root.join(rel);
+            if let Some(parent) = dst.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::copy(&src, &dst)?;
+            if let Ok(meta) = fs::metadata(&src) {
+                let _ = fs::set_permissions(&dst, meta.permissions());
+            }
+        }
+        Ok(diff)
     }
 
     pub fn with_config(root: impl AsRef<Path>, config: WorkspaceStateConfig) -> Result<Self> {
@@ -292,6 +323,19 @@ fn private_dir(root: &Path, prefix: &str, parent: &Path) -> Result<TempDir> {
     Ok(builder.tempdir_in(parent)?)
 }
 
+fn prune_empty_parents(path: &Path, root: &Path) {
+    let mut cur = path.parent();
+    while let Some(dir) = cur {
+        if dir == root || !dir.starts_with(root) {
+            break;
+        }
+        if fs::remove_dir(dir).is_err() {
+            break;
+        }
+        cur = dir.parent();
+    }
+}
+
 fn files_equal(a: &Path, b: &Path) -> Result<bool> {
     let mut a = fs::File::open(a)?;
     let mut b = fs::File::open(b)?;
@@ -315,6 +359,38 @@ fn files_equal(a: &Path, b: &Path) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restore_reverts_added_modified_and_deleted_files() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("src")).unwrap();
+        fs::write(dir.path().join("src/a.txt"), "v1").unwrap();
+        fs::write(dir.path().join("src/keep.txt"), "original").unwrap();
+
+        let state = LocalWorkspaceState::new(dir.path()).unwrap();
+        let snap = state.snapshot().unwrap();
+
+        fs::write(dir.path().join("src/a.txt"), "v2-mutated").unwrap();
+        fs::remove_file(dir.path().join("src/keep.txt")).unwrap();
+        fs::create_dir_all(dir.path().join("extra")).unwrap();
+        fs::write(dir.path().join("extra/new.txt"), "brand-new").unwrap();
+
+        let reverted = state.restore(&snap).unwrap();
+        assert_eq!(reverted.added, vec![PathBuf::from("extra/new.txt")]);
+        assert_eq!(reverted.modified, vec![PathBuf::from("src/a.txt")]);
+        assert_eq!(reverted.removed, vec![PathBuf::from("src/keep.txt")]);
+
+        assert_eq!(
+            fs::read_to_string(dir.path().join("src/a.txt")).unwrap(),
+            "v1"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("src/keep.txt")).unwrap(),
+            "original"
+        );
+        assert!(!dir.path().join("extra/new.txt").exists());
+        assert!(state.diff(&snap).unwrap().is_empty());
+    }
 
     #[test]
     fn snapshot_diff_and_fork_roundtrip() {

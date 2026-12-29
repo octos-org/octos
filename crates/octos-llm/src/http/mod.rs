@@ -551,6 +551,7 @@ impl HttpProvider {
         let mut first_progress_ms: Option<u64> = None;
         let mut last_progress_ms: Option<u64> = None;
         let mut chat_finished = false;
+        let mut forwarded = false;
         let mut done = false;
         while !done {
             enum StreamWait<T> {
@@ -590,6 +591,9 @@ impl HttpProvider {
                     break;
                 }
                 StreamWait::Timeout => {
+                    if forwarded {
+                        return Err(Error::StreamIdle.into());
+                    }
                     return Err(Error::Interrupted(format!(
                         "provider SSE stream timed out (no semantic progress; semantic_frames={semantic_frames}, idle_frames={idle_frames}, sse_bytes={sse_bytes})"
                     ))
@@ -605,9 +609,12 @@ impl HttpProvider {
                     break;
                 }
                 StreamWait::Chunk(Some(Err(err))) => {
-                    return Err(self
-                        .redact_error_with_token(http_error(err), vertex_token.as_deref())
-                        .into());
+                    let mapped =
+                        self.redact_error_with_token(http_error(err), vertex_token.as_deref());
+                    if forwarded && mapped.is_retryable() {
+                        return Err(Error::StreamAborted(mapped.to_string()).into());
+                    }
+                    return Err(mapped.into());
                 }
                 StreamWait::Chunk(None) => None,
             };
@@ -694,6 +701,12 @@ impl HttpProvider {
                     idle_frames += 1;
                 }
                 for event in events {
+                    if matches!(
+                        event,
+                        Event::TextDelta(_) | Event::ReasoningDelta(_) | Event::ToolCall(_)
+                    ) {
+                        forwarded = true;
+                    }
                     if tx.send(Ok(event)).await.is_err() {
                         return Ok(());
                     }
@@ -749,6 +762,9 @@ impl HttpProvider {
                 Error::Interrupted(self.redact_with_token(&message, token))
             }
             Error::StreamIdle => Error::StreamIdle,
+            Error::StreamAborted(message) => {
+                Error::StreamAborted(self.redact_with_token(&message, token))
+            }
             Error::Protocol(message) => Error::Protocol(self.redact_with_token(&message, token)),
         }
     }
@@ -1099,6 +1115,7 @@ fn error_kind(error: &Error) -> &'static str {
         Error::Http { .. } => "http",
         Error::Protocol(_) => "protocol",
         Error::StreamIdle => "timeout",
+        Error::StreamAborted(_) => "stream_aborted",
         Error::Interrupted(msg) => {
             if msg.starts_with("timeout:") || msg.contains("timed out") {
                 "timeout"

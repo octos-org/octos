@@ -9,6 +9,7 @@
 
 mod budget;
 
+use std::collections::VecDeque;
 use std::sync::{Mutex, atomic::Ordering};
 
 use async_trait::async_trait;
@@ -40,40 +41,95 @@ impl Output {
 /// How a run that did not produce an answer ended: a stable code and a message.
 pub type Failure = (&'static str, String);
 
-/// Text for one running turn. Closing and accepting input share the same lock,
-/// so a final answer cannot race a successful send and lose the new message.
+/// Delivery mode for queued `follow_up` prompts once the assistant settles.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum QueueDeliveryMode {
+    /// Deliver one queued follow-up per assistant settlement (FIFO).
+    #[default]
+    OneAtATime,
+    /// Drain and deliver all queued follow-ups together on the next settlement.
+    All,
+}
+
+/// One checklist item reported by the built-in `update_plan` tool.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PlanItem {
+    pub step: String,
+    pub status: String,
+}
+
+#[derive(Debug, Default)]
+struct InputQueues {
+    steer: Vec<String>,
+    follow_up: VecDeque<String>,
+}
+
+/// Text for one running turn: immediate `steer` inputs (preempt between tools)
+/// and queued `follow_up` inputs (delivered only once the assistant settles).
+/// Closing and accepting input share the same lock, so a final answer cannot
+/// race a successful send and lose the new message.
 #[derive(Debug)]
 pub struct PendingInput {
-    entries: Mutex<Option<Vec<String>>>,
+    queues: Mutex<Option<InputQueues>>,
     ready: tokio::sync::Notify,
 }
 
 impl Default for PendingInput {
     fn default() -> Self {
         Self {
-            entries: Mutex::new(Some(Vec::new())),
+            queues: Mutex::new(Some(InputQueues::default())),
             ready: tokio::sync::Notify::new(),
         }
     }
 }
 
 impl PendingInput {
+    /// Enqueue an immediate steering message that preempts in-flight streaming
+    /// and skips remaining tool calls in the current batch.
     pub fn push(&self, message: String) -> bool {
-        let mut entries = self.entries.lock().unwrap();
-        let Some(entries) = entries.as_mut() else {
+        let mut guard = self.queues.lock().unwrap();
+        let Some(queues) = guard.as_mut() else {
             return false;
         };
-        entries.push(message);
+        queues.steer.push(message);
         self.ready.notify_one();
         true
     }
 
-    fn has_pending(&self) -> bool {
-        self.entries
+    /// Enqueue a follow-up message that runs only after the assistant finishes
+    /// its current response and tool batches without interrupting them.
+    pub fn push_follow_up(&self, message: String) -> bool {
+        let mut guard = self.queues.lock().unwrap();
+        let Some(queues) = guard.as_mut() else {
+            return false;
+        };
+        queues.follow_up.push_back(message);
+        true
+    }
+
+    /// Number of queued follow-up messages waiting for turn settlement.
+    pub fn pending_follow_up_count(&self) -> usize {
+        self.queues
             .lock()
             .unwrap()
             .as_ref()
-            .is_some_and(|v| !v.is_empty())
+            .map_or(0, |q| q.follow_up.len())
+    }
+
+    fn has_pending(&self) -> bool {
+        self.queues
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|q| !q.steer.is_empty())
+    }
+
+    fn has_any_pending(&self) -> bool {
+        self.queues
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|q| !q.steer.is_empty() || !q.follow_up.is_empty())
     }
 
     async fn wait(&self) {
@@ -83,26 +139,44 @@ impl PendingInput {
     }
 
     fn drain(&self) -> Vec<String> {
-        self.entries
+        self.queues
             .lock()
             .unwrap()
             .as_mut()
-            .map(std::mem::take)
+            .map(|q| std::mem::take(&mut q.steer))
             .unwrap_or_default()
     }
 
+    fn drain_follow_up(&self, mode: QueueDeliveryMode) -> Vec<String> {
+        let mut guard = self.queues.lock().unwrap();
+        let Some(queues) = guard.as_mut() else {
+            return Vec::new();
+        };
+        match mode {
+            QueueDeliveryMode::OneAtATime => queues.follow_up.pop_front().into_iter().collect(),
+            QueueDeliveryMode::All => queues.follow_up.drain(..).collect(),
+        }
+    }
+
     fn finish_if_empty(&self) -> bool {
-        let mut entries = self.entries.lock().unwrap();
-        if entries.as_ref().is_some_and(|v| !v.is_empty()) {
+        let mut guard = self.queues.lock().unwrap();
+        if guard
+            .as_ref()
+            .is_some_and(|q| !q.steer.is_empty() || !q.follow_up.is_empty())
+        {
             return false;
         }
-        *entries = None;
+        *guard = None;
         true
     }
 
-    /// Return undelivered input on cancellation or failure.
+    /// Return undelivered input (both steer and follow-up) on cancellation or failure.
     pub fn close(&self) -> Vec<String> {
-        self.entries.lock().unwrap().take().unwrap_or_default()
+        let Some(mut queues) = self.queues.lock().unwrap().take() else {
+            return Vec::new();
+        };
+        queues.steer.extend(queues.follow_up);
+        queues.steer
     }
 }
 
@@ -121,6 +195,14 @@ pub trait Tools: Send + Sync {
     /// Neighbouring calls that only read run together; any other call runs alone.
     fn read_only(&self, _call: &ToolCall) -> bool {
         false
+    }
+
+    /// Whether executing this call can mutate workspace or external state
+    /// (resetting the consecutive read-only exploration budget when it succeeds).
+    /// Separate from [`Self::read_only`] so read-only shell commands still require
+    /// approval/serialization without resetting exploration budgets.
+    fn mutates_state(&self, call: &ToolCall) -> bool {
+        !self.read_only(call)
     }
 
     async fn run(&self, call: &ToolCall, cancel: &CancellationToken) -> Output;
@@ -146,6 +228,14 @@ pub trait Hook: Send + Sync {
     }
 
     fn on_input(&self, _text: &str) {}
+
+    /// Called when a queued `follow_up` message is applied after the assistant settles.
+    fn on_follow_up(&self, _text: &str) {}
+
+    /// Delivery policy for queued `follow_up` messages.
+    fn follow_up_mode(&self) -> QueueDeliveryMode {
+        QueueDeliveryMode::OneAtATime
+    }
 
     /// When set, finish with a tool-free response. These instructions apply only
     /// to this request and do not become part of the session transcript.
@@ -222,6 +312,14 @@ pub trait Hook: Send + Sync {
         None
     }
 
+    /// Optionally rewrite a tool call's arguments before execution.
+    fn rewrite_call(&self, _call: &ToolCall) -> Option<ToolCall> {
+        None
+    }
+
+    /// Optionally transform a tool's output before it is recorded into history.
+    fn transform_result(&self, _call: &ToolCall, _output: &mut Output, _executed: bool) {}
+
     /// Whether the call may run.
     async fn permit(&self, _call: &ToolCall, _read_only: bool) -> bool {
         true
@@ -271,6 +369,15 @@ pub enum TurnEvent {
     /// A tool produced a workspace deliverable file (e.g. a completed workflow report).
     Deliverable {
         path: String,
+    },
+    /// The model updated its structured execution plan via `update_plan`.
+    PlanUpdated {
+        explanation: Option<String>,
+        plan: Vec<PlanItem>,
+    },
+    /// A queued follow-up user prompt was applied after the assistant settled.
+    FollowUpApplied {
+        text: String,
     },
     ToolFinished {
         id: String,
@@ -348,6 +455,10 @@ pub struct Agent<'a> {
     pub system: String,
     pub options: Options,
     pub tools: Vec<&'a dyn Tools>,
+    /// Optional exact tool schema prefix sent in `Request::tools` (e.g. for
+    /// OASP `ctx.fork` subagents that inherit the parent's KV prefix while
+    /// confining execution strictly to `self.tools`).
+    pub request_tools: Option<Vec<ToolSpec>>,
     pub hooks: Vec<&'a dyn Hook>,
     /// A context the provider keeps for this session; every request names it.
     pub context: Option<String>,
@@ -384,7 +495,10 @@ impl Agent<'_> {
         for tools in &self.tools {
             table.extend(tools.specs().into_iter().map(|spec| (spec, *tools)));
         }
-        let specs: Vec<ToolSpec> = table.iter().map(|(spec, _)| spec.clone()).collect();
+        let specs: Vec<ToolSpec> = self
+            .request_tools
+            .clone()
+            .unwrap_or_else(|| table.iter().map(|(spec, _)| spec.clone()).collect());
         let default_owner = |call: &ToolCall| {
             let found = table.iter().find(|(spec, _)| spec.name == call.name);
             let named = found.map(|(_, tools)| *tools);
@@ -400,385 +514,566 @@ impl Agent<'_> {
         let mut iteration = 0;
         let mut pending_nudge: Option<String> = None;
         let input = self.hooks.iter().find_map(|hook| hook.pending_input());
-        let exhausted_reason: &'static str = 'turn: loop {
-            let snap = budget.snapshot();
-            if let Some(reason) = snap.exhausted_reason() {
-                break 'turn reason;
-            }
-            if cancel.is_cancelled() {
-                return Err(cancelled());
-            }
-            if let Some(input) = input {
-                for text in input.drain() {
-                    pending_nudge = None;
-                    budget.reset_read_only();
-                    for hook in &self.hooks {
-                        hook.on_input(&text);
-                    }
-                    history.push(Message::text(Role::User, text));
+        'session: loop {
+            let exhausted_reason: &'static str = 'turn: loop {
+                if cancel.is_cancelled() {
+                    return Err(cancelled());
                 }
-            }
-            for hook in &self.hooks {
-                hook.before_request(history, &mut options).await;
-            }
-            if cancel.is_cancelled() {
-                return Err(cancelled());
-            }
-            if !budget.take_call() {
-                break 'turn "call_budget";
-            }
-            let mut req_messages = history.clone();
-            let post_snap = budget.snapshot();
-            let nudge = pending_nudge
-                .take()
-                .or_else(|| self.hooks.iter().find_map(|h| h.request_nudge()))
-                .or_else(|| self.hooks.iter().find_map(|h| h.budget_notice(&post_snap)));
-            if let Some(nudge) = nudge {
-                let append_inline = req_messages.last().is_some_and(|m| {
-                    m.role == Role::User
-                        && !matches!(m.blocks.first(), Some(Block::ToolResult { .. }))
-                });
-                if append_inline {
-                    if let Some(last) = req_messages.last_mut() {
-                        // Separate with a blank line because OpenAI Chat concatenates
-                        // consecutive text blocks inside a single message directly.
-                        last.blocks.push(Block::Text {
-                            text: format!("\n\n{nudge}"),
-                        });
-                    }
-                } else {
-                    req_messages.push(Message::text(Role::User, nudge));
-                }
-            }
-            let reply_instructions = self.hooks.iter().find_map(|hook| hook.reply_instructions());
-            if let Some(instructions) = reply_instructions {
-                req_messages.push(Message::text(Role::User, instructions));
-            }
-            let reply_only = reply_instructions.is_some();
-            let owner = |call: &ToolCall| {
-                if reply_only {
-                    None
-                } else {
-                    default_owner(call)
-                }
-            };
-            let reads = |call: &ToolCall| owner(call).is_some_and(|tools| tools.read_only(call));
-            let request = Request {
-                system: self.system.clone(),
-                messages: req_messages,
-                tools: if reply_only {
-                    Vec::new()
-                } else {
-                    specs.clone()
-                },
-                options: options.clone(),
-                context_id: self.context.clone(),
-            };
-            iteration += 1;
-            for hook in &self.hooks {
-                hook.before_stream(iteration, &request.options);
-            }
-            let asked = std::time::Instant::now();
-            let mut pieces: Option<(u64, u64)> = None;
-            let piece = |pieces: &mut Option<(u64, u64)>| {
-                let now = asked.elapsed().as_millis() as u64;
-                *pieces = Some((pieces.map_or(now, |(first, _)| first), now));
-            };
-            let mut stream = self.provider.stream(request);
-            // Usage of the attempt in flight; a restarted attempt is still paid for.
-            let mut attempt = Usage::default();
-            let mut streamed = false;
-            let mut saw_reasoning = false;
-            let mut visible = String::new();
-            let pending = async {
-                match input {
-                    Some(input) => input.wait().await,
-                    None => std::future::pending().await,
-                }
-            };
-            tokio::pin!(pending);
-            let resolved = loop {
-                let next = tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => { budget.add(attempt); return Err(cancelled()); }
-                    _ = &mut pending => {
-                        budget.add(attempt);
-                        if !visible.trim().is_empty() {
-                            history.push(Message::text(Role::Assistant, visible));
+                if let Some(input) = input {
+                    for text in input.drain() {
+                        pending_nudge = None;
+                        budget.reset_read_only();
+                        for hook in &self.hooks {
+                            hook.on_input(&text);
                         }
-                        // Drop the unfinished request, including partial tool arguments.
+                        history.push(Message::text(Role::User, text));
+                    }
+                }
+                let snap = budget.snapshot();
+                if let Some(reason) = snap.exhausted_reason() {
+                    if reason == "read_only_budget"
+                        && let Some(input) = input
+                        && self.drain_follow_ups_into_history(
+                            input,
+                            history,
+                            budget,
+                            &mut pending_nudge,
+                        )
+                    {
                         continue 'turn;
                     }
-                    next = stream.next() => next,
-                };
-                match next {
-                    Some(Ok(Event::TextDelta(text))) => {
-                        if input.is_some() {
-                            visible.push_str(&text);
-                        }
-                        streamed = true;
-                        piece(&mut pieces);
-                        self.emit(TurnEvent::Text { text });
+                    break 'turn reason;
+                }
+                for hook in &self.hooks {
+                    hook.before_request(history, &mut options).await;
+                }
+                if cancel.is_cancelled() {
+                    return Err(cancelled());
+                }
+                if let Some(rem) = budget.remaining_output_tokens() {
+                    if rem == 0 {
+                        break 'turn "output_token_budget";
                     }
-                    Some(Ok(Event::ReasoningDelta(text))) => {
-                        match self.recover(|hook| hook.on_reasoning_delta(&text)) {
-                            Recover::No => {}
-                            action => {
-                                drop(stream);
-                                budget.add(attempt);
-                                self.reset(&mut streamed);
-                                if let Recover::Fail(failure) = action {
-                                    return Err(failure);
-                                }
-                                continue 'turn;
-                            }
-                        }
-                        streamed = true;
-                        saw_reasoning = true;
-                        piece(&mut pieces);
-                        self.emit(TurnEvent::Reasoning { text });
-                    }
-                    Some(Ok(Event::Usage(next))) => attempt = next,
-                    Some(Ok(Event::Reset)) => {
-                        visible.clear();
-                        budget.add(std::mem::take(&mut attempt));
-                        self.reset(&mut streamed);
-                        pieces = None;
-                        saw_reasoning = false;
-                    }
-                    Some(Ok(Event::Done { reason, blocks })) => break Ok((reason, blocks)),
-                    Some(Ok(Event::Telemetry(data))) => self.emit(TurnEvent::Telemetry { data }),
-                    Some(Ok(Event::ToolCall(_))) => {
-                        if pieces.is_some() {
-                            piece(&mut pieces);
-                        }
-                    }
-                    Some(Err(error)) => break Err(error),
-                    None => {
-                        break Err(Error::Interrupted(
-                            "stream ended without a terminal event".into(),
-                        ));
+                    if options.max_output_tokens > 0 {
+                        options.max_output_tokens = options
+                            .max_output_tokens
+                            .min(u32::try_from(rem).unwrap_or(u32::MAX));
                     }
                 }
-            };
-            budget.add(attempt);
-            let (reason, mut blocks) = match resolved {
-                Ok(reply) => reply,
-                Err(error) => match self.recover(|hook| hook.on_error(&error, history)) {
+                if budget
+                    .deadline_instant()
+                    .is_some_and(|d| d <= std::time::Instant::now())
+                {
+                    break 'turn "time_budget";
+                }
+                if !budget.take_call() {
+                    break 'turn "call_budget";
+                }
+                let mut req_messages = history.clone();
+                let post_snap = budget.snapshot();
+                let nudge = pending_nudge
+                    .take()
+                    .or_else(|| self.hooks.iter().find_map(|h| h.request_nudge()))
+                    .or_else(|| self.hooks.iter().find_map(|h| h.budget_notice(&post_snap)));
+                if let Some(nudge) = nudge {
+                    let append_inline = req_messages.last().is_some_and(|m| {
+                        m.role == Role::User
+                            && !matches!(m.blocks.first(), Some(Block::ToolResult { .. }))
+                    });
+                    if append_inline {
+                        if let Some(last) = req_messages.last_mut() {
+                            // Separate with a blank line because OpenAI Chat concatenates
+                            // consecutive text blocks inside a single message directly.
+                            last.blocks.push(Block::Text {
+                                text: format!("\n\n{nudge}"),
+                            });
+                        }
+                    } else {
+                        req_messages.push(Message::text(Role::User, nudge));
+                    }
+                }
+                let reply_instructions =
+                    self.hooks.iter().find_map(|hook| hook.reply_instructions());
+                if let Some(instructions) = reply_instructions {
+                    req_messages.push(Message::text(Role::User, instructions));
+                }
+                let reply_only = reply_instructions.is_some();
+                let owner = |call: &ToolCall| {
+                    if reply_only {
+                        None
+                    } else {
+                        default_owner(call)
+                    }
+                };
+                let reads =
+                    |call: &ToolCall| owner(call).is_some_and(|tools| tools.read_only(call));
+                let request = Request {
+                    system: self.system.clone(),
+                    messages: req_messages,
+                    // Preserve tool declarations when continuing a server-side KV context
+                    // (e.g. OASP) so reply-only wrap-up does not invalidate the KV prefix.
+                    tools: if reply_only && self.context.is_none() {
+                        Vec::new()
+                    } else {
+                        specs.clone()
+                    },
+                    options: options.clone(),
+                    context_id: self.context.clone(),
+                };
+                iteration += 1;
+                for hook in &self.hooks {
+                    hook.before_stream(iteration, &request.options);
+                }
+                let asked = std::time::Instant::now();
+                let mut pieces: Option<(u64, u64)> = None;
+                let piece = |pieces: &mut Option<(u64, u64)>| {
+                    let now = asked.elapsed().as_millis() as u64;
+                    *pieces = Some((pieces.map_or(now, |(first, _)| first), now));
+                };
+                let mut stream = self.provider.stream(request);
+                // Usage of the attempt in flight; a restarted or aborted attempt is still paid for.
+                let mut attempt = Usage::default();
+                let mut attempt_streamed_bytes: usize = 0;
+                let mut streamed = false;
+                let mut saw_reasoning = false;
+                let mut visible = String::new();
+                let pending = async {
+                    match input {
+                        Some(input) => input.wait().await,
+                        None => std::future::pending().await,
+                    }
+                };
+                let deadline_fut = async {
+                    match budget.deadline_instant() {
+                        Some(d) => {
+                            tokio::time::sleep_until(tokio::time::Instant::from_std(d)).await
+                        }
+                        None => std::future::pending().await,
+                    }
+                };
+                tokio::pin!(pending);
+                tokio::pin!(deadline_fut);
+                let mut stream_exhausted: Option<&'static str> = None;
+                let resolved = loop {
+                    let next = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => {
+                            Budget::credit_partial_output(&mut attempt, attempt_streamed_bytes);
+                            budget.add(attempt);
+                            return Err(cancelled());
+                        }
+                        _ = &mut pending => {
+                            Budget::credit_partial_output(&mut attempt, attempt_streamed_bytes);
+                            budget.add(attempt);
+                            if !visible.trim().is_empty() {
+                                history.push(Message::text(Role::Assistant, visible));
+                            }
+                            // Drop the unfinished request, including partial tool arguments.
+                            continue 'turn;
+                        }
+                        _ = &mut deadline_fut => {
+                            stream_exhausted = Some("time_budget");
+                            break Err(Error::Interrupted("turn deadline reached mid-stream".into()));
+                        }
+                        next = stream.next() => next,
+                    };
+                    match next {
+                        Some(Ok(Event::TextDelta(text))) => {
+                            attempt_streamed_bytes =
+                                attempt_streamed_bytes.saturating_add(text.len());
+                            if input.is_some() {
+                                visible.push_str(&text);
+                            }
+                            streamed = true;
+                            piece(&mut pieces);
+                            self.emit(TurnEvent::Text { text });
+                            if budget.remaining_output_tokens().is_some_and(|rem| {
+                                (attempt_streamed_bytes as u64).div_ceil(4) >= rem
+                            }) {
+                                stream_exhausted = Some("output_token_budget");
+                                break Err(Error::Interrupted(
+                                    "turn output token budget reached mid-stream".into(),
+                                ));
+                            }
+                        }
+                        Some(Ok(Event::ReasoningDelta(text))) => {
+                            attempt_streamed_bytes =
+                                attempt_streamed_bytes.saturating_add(text.len());
+                            match self.recover(|hook| hook.on_reasoning_delta(&text)) {
+                                Recover::No => {}
+                                action => {
+                                    drop(stream);
+                                    Budget::credit_partial_output(
+                                        &mut attempt,
+                                        attempt_streamed_bytes,
+                                    );
+                                    budget.add(attempt);
+                                    self.reset(&mut streamed);
+                                    if let Recover::Fail(failure) = action {
+                                        return Err(failure);
+                                    }
+                                    continue 'turn;
+                                }
+                            }
+                            streamed = true;
+                            saw_reasoning = true;
+                            piece(&mut pieces);
+                            self.emit(TurnEvent::Reasoning { text });
+                            if budget.remaining_output_tokens().is_some_and(|rem| {
+                                (attempt_streamed_bytes as u64).div_ceil(4) >= rem
+                            }) {
+                                stream_exhausted = Some("output_token_budget");
+                                break Err(Error::Interrupted(
+                                    "turn output token budget reached mid-stream".into(),
+                                ));
+                            }
+                        }
+                        Some(Ok(Event::Usage(next))) => attempt = next,
+                        Some(Ok(Event::Reset)) => {
+                            visible.clear();
+                            Budget::credit_partial_output(&mut attempt, attempt_streamed_bytes);
+                            attempt_streamed_bytes = 0;
+                            budget.add(std::mem::take(&mut attempt));
+                            self.reset(&mut streamed);
+                            pieces = None;
+                            saw_reasoning = false;
+                        }
+                        Some(Ok(Event::Done { reason, blocks })) => break Ok((reason, blocks)),
+                        Some(Ok(Event::Telemetry(data))) => {
+                            self.emit(TurnEvent::Telemetry { data })
+                        }
+                        Some(Ok(Event::ToolCall(_))) => {
+                            if pieces.is_some() {
+                                piece(&mut pieces);
+                            }
+                        }
+                        Some(Err(error)) => break Err(error),
+                        None => {
+                            break Err(Error::Interrupted(
+                                "stream ended without a terminal event".into(),
+                            ));
+                        }
+                    }
+                };
+                drop(stream);
+                Budget::credit_partial_output(&mut attempt, attempt_streamed_bytes);
+                budget.add(attempt);
+                if let Some(reason) = stream_exhausted {
+                    self.reset(&mut streamed);
+                    break 'turn reason;
+                }
+                let (reason, mut blocks) = match resolved {
+                    Ok(reply) => reply,
+                    Err(error) => match self.recover(|hook| hook.on_error(&error, history)) {
+                        Recover::Retry => {
+                            self.reset(&mut streamed);
+                            continue;
+                        }
+                        Recover::Fail(failure) => return Err(failure),
+                        Recover::No => return Err(("provider_error", error.to_string())),
+                    },
+                };
+                let text: String = blocks
+                    .iter()
+                    .filter_map(|block| match block {
+                        Block::Text { text } => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .collect();
+                let calls: Vec<ToolCall> = blocks
+                    .iter()
+                    .filter_map(|block| match block {
+                        Block::ToolCall(call) => Some(call.clone()),
+                        _ => None,
+                    })
+                    .collect();
+                let had_reasoning = saw_reasoning
+                    || blocks.iter().any(|block| {
+                        matches!(
+                            block,
+                            Block::Reasoning { .. }
+                                | Block::RedactedReasoning { .. }
+                                | Block::ResponsesReasoning { .. }
+                        )
+                    });
+                self.emit(TurnEvent::ModelResponse {
+                    iteration,
+                    reason,
+                    usage: attempt,
+                    tool_calls: calls.len(),
+                    tool_names: calls.iter().map(|call| call.name.clone()).collect(),
+                    first_output_ms: pieces.map(|(first, _)| first),
+                    last_output_ms: pieces.map(|(_, last)| last),
+                });
+                if reason == StopReason::Refused {
+                    let message = if text.trim().is_empty() {
+                        "the model refused the request".into()
+                    } else {
+                        text
+                    };
+                    return Err(("model_refused", message));
+                }
+                let empty = calls.is_empty() && text.trim().is_empty();
+                let recovery = self.recover(|hook| {
+                    if empty && had_reasoning {
+                        hook.on_reasoning_only(reason)
+                    } else {
+                        hook.on_reply(reason, &calls)
+                    }
+                });
+                match recovery {
                     Recover::Retry => {
                         self.reset(&mut streamed);
                         continue;
                     }
                     Recover::Fail(failure) => return Err(failure),
-                    Recover::No => return Err(("provider_error", error.to_string())),
-                },
-            };
-            let text: String = blocks
-                .iter()
-                .filter_map(|block| match block {
-                    Block::Text { text } => Some(text.as_str()),
-                    _ => None,
-                })
-                .collect();
-            let calls: Vec<ToolCall> = blocks
-                .iter()
-                .filter_map(|block| match block {
-                    Block::ToolCall(call) => Some(call.clone()),
-                    _ => None,
-                })
-                .collect();
-            let had_reasoning = saw_reasoning
-                || blocks.iter().any(|block| {
-                    matches!(
-                        block,
-                        Block::Reasoning { .. }
-                            | Block::RedactedReasoning { .. }
-                            | Block::ResponsesReasoning { .. }
-                    )
-                });
-            self.emit(TurnEvent::ModelResponse {
-                iteration,
-                reason,
-                usage: attempt,
-                tool_calls: calls.len(),
-                tool_names: calls.iter().map(|call| call.name.clone()).collect(),
-                first_output_ms: pieces.map(|(first, _)| first),
-                last_output_ms: pieces.map(|(_, last)| last),
-            });
-            if reason == StopReason::Refused {
-                let message = if text.trim().is_empty() {
-                    "the model refused the request".into()
-                } else {
-                    text
-                };
-                return Err(("model_refused", message));
-            }
-            let empty = calls.is_empty() && text.trim().is_empty();
-            let recovery = self.recover(|hook| {
-                if empty && had_reasoning {
-                    hook.on_reasoning_only(reason)
-                } else {
-                    hook.on_reply(reason, &calls)
+                    Recover::No => {}
                 }
-            });
-            match recovery {
-                Recover::Retry => {
-                    self.reset(&mut streamed);
-                    continue;
-                }
-                Recover::Fail(failure) => return Err(failure),
-                Recover::No => {}
-            }
-            if calls.is_empty() {
-                if empty {
-                    let remaining = budget.calls.load(Ordering::Acquire);
-                    if remaining > 0
-                        && let Some(nudge) = self
-                            .hooks
-                            .iter()
-                            .find_map(|h| h.on_empty_reply(reason, had_reasoning, remaining))
-                    {
-                        pending_nudge = Some(nudge);
-                        self.reset(&mut streamed);
-                        continue;
+                if calls.is_empty() {
+                    if reason == StopReason::MaxTokens {
+                        return Err((
+                            "output_truncated",
+                            "model output was truncated before completing".into(),
+                        ));
                     }
-                    return Err((
-                        "empty_response",
-                        "the model stopped without a response or tool call".into(),
-                    ));
-                }
-                history.push(Message {
-                    role: Role::Assistant,
-                    blocks,
-                });
-                let go_on =
-                    (!reply_only && !specs.is_empty() && budget.calls.load(Ordering::Relaxed) > 0)
+                    if empty {
+                        let remaining = budget.calls.load(Ordering::Acquire);
+                        if remaining > 0
+                            && let Some(nudge) = self
+                                .hooks
+                                .iter()
+                                .find_map(|h| h.on_empty_reply(reason, had_reasoning, remaining))
+                        {
+                            pending_nudge = Some(nudge);
+                            self.reset(&mut streamed);
+                            continue;
+                        }
+                        return Err((
+                            "empty_response",
+                            "the model stopped without a response or tool call".into(),
+                        ));
+                    }
+                    history.push(Message {
+                        role: Role::Assistant,
+                        blocks,
+                    });
+                    let go_on = (!reply_only
+                        && !specs.is_empty()
+                        && budget.calls.load(Ordering::Relaxed) > 0)
                         .then(|| {
                             self.hooks
                                 .iter()
                                 .find_map(|h| h.on_answer(&text, tools_run))
                         })
                         .flatten();
-                let Some(go_on) = go_on else {
-                    if input.is_some_and(|input| !input.finish_if_empty()) {
-                        continue;
+                    let Some(go_on) = go_on else {
+                        if let Some(input) = input {
+                            if input.has_pending() {
+                                continue;
+                            }
+                            if self.drain_follow_ups_into_history(
+                                input,
+                                history,
+                                budget,
+                                &mut pending_nudge,
+                            ) {
+                                self.reset(&mut streamed);
+                                continue;
+                            }
+                            if !input.finish_if_empty() {
+                                continue;
+                            }
+                        }
+                        return Ok(text);
+                    };
+                    history.push(Message::text(Role::User, go_on));
+                    self.reset(&mut streamed);
+                    continue;
+                }
+                // Malformed parameters are sent back as a tool error. Keep the paired call in history.
+                for block in &mut blocks {
+                    if let Block::ToolCall(call) = block
+                        && !call.arguments.is_object()
+                    {
+                        call.arguments = serde_json::json!({});
                     }
-                    return Ok(text);
-                };
-                history.push(Message::text(Role::User, go_on));
-                self.reset(&mut streamed);
-                continue;
-            }
-            // Malformed parameters are sent back as a tool error. Keep the paired call in history.
-            for block in &mut blocks {
-                if let Block::ToolCall(call) = block
-                    && !call.arguments.is_object()
+                }
+                history.push(Message {
+                    role: Role::Assistant,
+                    blocks,
+                });
+                for hook in &self.hooks {
+                    hook.before_batch(&calls);
+                }
+                let mut batch_had_mutation = false;
+                let mut batch_executed_any = false;
+                let mut results = Vec::with_capacity(calls.len());
+                let mut at = 0;
+                while at < calls.len() {
+                    let skipped = if cancel.is_cancelled() {
+                        Some("turn cancelled")
+                    } else if input.is_some_and(PendingInput::has_pending) {
+                        Some("not executed: new user input arrived before this call")
+                    } else {
+                        None
+                    };
+                    if let Some(reason) = skipped {
+                        for call in &calls[at..] {
+                            results.push(result(call, Output::error(reason)));
+                        }
+                        break;
+                    }
+                    // Neighbouring calls that only read run together.
+                    let is_read_slice = reads(&calls[at]);
+                    let end = if is_read_slice {
+                        (at + 1..calls.len())
+                            .find(|&i| !reads(&calls[i]))
+                            .unwrap_or(calls.len())
+                    } else {
+                        at + 1
+                    };
+                    let batch = calls[at..end].iter().map(|orig_call| {
+                        let mut effective = orig_call.clone();
+                        for hook in &self.hooks {
+                            if let Some(rewritten) = hook.rewrite_call(&effective) {
+                                effective = rewritten;
+                            }
+                        }
+                        let answered = self
+                            .hooks
+                            .iter()
+                            .find_map(|hook| hook.intercept(&effective));
+                        async move {
+                            let (mut output, executed) = match answered {
+                                Some(output) => (output, false),
+                                None => self.execute(&effective, owner(&effective), cancel).await,
+                            };
+                            for hook in &self.hooks {
+                                hook.transform_result(&effective, &mut output, executed);
+                            }
+                            (output, executed)
+                        }
+                    });
+                    let outputs = futures::future::join_all(batch).await;
+                    for (call, (output, executed)) in calls[at..end].iter().zip(outputs) {
+                        let mutates = owner(call).is_some_and(|t| t.mutates_state(call));
+                        if executed {
+                            tools_run += 1;
+                            batch_executed_any = true;
+                            if mutates && !output.is_error {
+                                batch_had_mutation = true;
+                            }
+                        }
+                        for hook in &self.hooks {
+                            hook.after_tool_result(call, &output, executed);
+                        }
+                        results.push(result(call, output));
+                    }
+                    at = end;
+                }
+                if batch_had_mutation {
+                    budget.reset_read_only();
+                } else if batch_executed_any {
+                    budget.record_read_only_step();
+                }
+                history.push(Message {
+                    role: Role::User,
+                    blocks: results,
+                });
+                if cancel.is_cancelled() {
+                    return Err(cancelled());
+                }
+                if let Some(failure) = self.hooks.iter().find_map(|hook| hook.after_batch()) {
+                    return Err(failure);
+                }
+            };
+            let reason = exhausted_reason;
+            if iteration > 0 && !cancel.is_cancelled() {
+                match self
+                    .final_grounded_wrap_up(
+                        history,
+                        &mut options,
+                        &specs,
+                        reason,
+                        iteration,
+                        input,
+                        cancel,
+                        budget,
+                    )
+                    .await
                 {
-                    call.arguments = serde_json::json!({});
+                    WrapUpOutcome::Completed(text) => return Ok(text),
+                    WrapUpOutcome::ContinueTurn => {
+                        budget.reset_read_only();
+                        continue 'session;
+                    }
+                    WrapUpOutcome::Failed(failure) => return Err(failure),
+                    WrapUpOutcome::Unavailable => {}
                 }
             }
-            history.push(Message {
-                role: Role::Assistant,
-                blocks,
+            return Err((
+                "budget_exhausted",
+                format!("turn budget exhausted ({reason})"),
+            ));
+        }
+    }
+
+    fn drain_follow_ups_into_history(
+        &self,
+        input: &PendingInput,
+        history: &mut Vec<Message>,
+        budget: &Budget,
+        pending_nudge: &mut Option<String>,
+    ) -> bool {
+        let mode = self
+            .hooks
+            .iter()
+            .find_map(|h| {
+                let m = h.follow_up_mode();
+                (m != QueueDeliveryMode::OneAtATime).then_some(m)
+            })
+            .unwrap_or(QueueDeliveryMode::OneAtATime);
+        let follow_ups = input.drain_follow_up(mode);
+        if follow_ups.is_empty() {
+            return false;
+        }
+        *pending_nudge = None;
+        budget.reset_read_only();
+        for follow_up in follow_ups {
+            self.emit(TurnEvent::FollowUpApplied {
+                text: follow_up.clone(),
             });
             for hook in &self.hooks {
-                hook.before_batch(&calls);
+                hook.on_follow_up(&follow_up);
             }
-            let mut batch_had_mutation = false;
-            let mut batch_executed_any = false;
-            let mut results = Vec::with_capacity(calls.len());
-            let mut at = 0;
-            while at < calls.len() {
-                let skipped = if cancel.is_cancelled() {
-                    Some("turn cancelled")
-                } else if input.is_some_and(PendingInput::has_pending) {
-                    Some("not executed: new user input arrived before this call")
-                } else {
-                    None
-                };
-                if let Some(reason) = skipped {
-                    for call in &calls[at..] {
-                        results.push(result(call, Output::error(reason)));
-                    }
-                    break;
-                }
-                // Neighbouring calls that only read run together.
-                let is_read_slice = reads(&calls[at]);
-                let end = if is_read_slice {
-                    (at + 1..calls.len())
-                        .find(|&i| !reads(&calls[i]))
-                        .unwrap_or(calls.len())
-                } else {
-                    at + 1
-                };
-                let batch = calls[at..end].iter().map(|call| {
-                    let answered = self.hooks.iter().find_map(|hook| hook.intercept(call));
-                    async {
-                        match answered {
-                            Some(output) => (output, false),
-                            None => self.execute(call, owner(call), cancel).await,
-                        }
-                    }
-                });
-                let outputs = futures::future::join_all(batch).await;
-                for (call, (output, executed)) in calls[at..end].iter().zip(outputs) {
-                    if executed {
-                        tools_run += 1;
-                        batch_executed_any = true;
-                        if !is_read_slice && !output.is_error {
-                            batch_had_mutation = true;
-                        }
-                    }
-                    for hook in &self.hooks {
-                        hook.after_tool_result(call, &output, executed);
-                    }
-                    results.push(result(call, output));
-                }
-                at = end;
-            }
-            if batch_had_mutation {
-                budget.reset_read_only();
-            } else if batch_executed_any {
-                budget.record_read_only_step();
-            }
-            history.push(Message {
-                role: Role::User,
-                blocks: results,
-            });
-            if cancel.is_cancelled() {
-                return Err(cancelled());
-            }
-            if let Some(failure) = self.hooks.iter().find_map(|hook| hook.after_batch()) {
-                return Err(failure);
-            }
-        };
-        let reason = exhausted_reason;
-        if iteration > 0
-            && !cancel.is_cancelled()
-            && let Some(text) = self
-                .final_grounded_wrap_up(history, &mut options, reason, iteration, cancel, budget)
-                .await
-        {
-            return Ok(text);
+            history.push(Message::text(Role::User, follow_up));
         }
-        Err((
-            "budget_exhausted",
-            format!("turn budget exhausted ({reason})"),
-        ))
+        true
     }
 
     /// Perform one final tool-free grounded wrap-up call when a budget dimension
     /// exhausts after real work has already taken place, so open-ended tasks
     /// converge with a structured answer instead of crashing with `budget_exhausted`.
+    #[allow(clippy::too_many_arguments)]
     async fn final_grounded_wrap_up(
         &self,
         history: &mut Vec<Message>,
         options: &mut Options,
+        specs: &[ToolSpec],
         reason: &'static str,
         iteration: usize,
+        input: Option<&PendingInput>,
         cancel: &CancellationToken,
         budget: &Budget,
-    ) -> Option<String> {
+    ) -> WrapUpOutcome {
+        if let Some(input) = input {
+            for text in input.drain() {
+                for hook in &self.hooks {
+                    hook.on_input(&text);
+                }
+                history.push(Message::text(Role::User, text));
+            }
+        }
         self.emit(TurnEvent::Warning {
             message: format!(
                 "Turn budget reached ({reason}). Generating a final grounded answer from the evidence gathered so far."
@@ -788,7 +1083,7 @@ impl Agent<'_> {
             hook.before_request(history, options).await;
         }
         if cancel.is_cancelled() {
-            return None;
+            return WrapUpOutcome::Failed(cancelled());
         }
         let wrap_up = self
             .hooks
@@ -810,7 +1105,12 @@ impl Agent<'_> {
         let request = Request {
             system: self.system.clone(),
             messages: req_messages,
-            tools: Vec::new(),
+            // Preserve tool schema prefix when continuing a server KV context (e.g. OASP).
+            tools: if self.context.is_some() {
+                specs.to_vec()
+            } else {
+                Vec::new()
+            },
             options: final_options,
             context_id: self.context.clone(),
         };
@@ -821,21 +1121,34 @@ impl Agent<'_> {
         let mut pieces: Option<(u64, u64)> = None;
         let mut stream = self.provider.stream(request);
         let mut attempt = Usage::default();
+        let mut attempt_streamed_bytes: usize = 0;
         let mut streamed = false;
+        let wrap_deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
+        let deadline_fut = tokio::time::sleep_until(tokio::time::Instant::from_std(wrap_deadline));
+        tokio::pin!(deadline_fut);
         let resolved = loop {
             let next = tokio::select! {
                 biased;
-                _ = cancel.cancelled() => { budget.add(attempt); return None; }
+                _ = cancel.cancelled() => {
+                    Budget::credit_partial_output(&mut attempt, attempt_streamed_bytes);
+                    budget.add(attempt);
+                    return WrapUpOutcome::Failed(cancelled());
+                }
+                _ = &mut deadline_fut => {
+                    break Err(Error::Interrupted("wrap-up timed out".into()));
+                }
                 next = stream.next() => next,
             };
             match next {
                 Some(Ok(Event::TextDelta(text))) => {
+                    attempt_streamed_bytes = attempt_streamed_bytes.saturating_add(text.len());
                     streamed = true;
                     let now = asked.elapsed().as_millis() as u64;
                     pieces = Some((pieces.map_or(now, |(first, _)| first), now));
                     self.emit(TurnEvent::Text { text });
                 }
                 Some(Ok(Event::ReasoningDelta(text))) => {
+                    attempt_streamed_bytes = attempt_streamed_bytes.saturating_add(text.len());
                     streamed = true;
                     let now = asked.elapsed().as_millis() as u64;
                     pieces = Some((pieces.map_or(now, |(first, _)| first), now));
@@ -843,6 +1156,8 @@ impl Agent<'_> {
                 }
                 Some(Ok(Event::Usage(next))) => attempt = next,
                 Some(Ok(Event::Reset)) => {
+                    Budget::credit_partial_output(&mut attempt, attempt_streamed_bytes);
+                    attempt_streamed_bytes = 0;
                     budget.add(std::mem::take(&mut attempt));
                     self.reset(&mut streamed);
                     pieces = None;
@@ -854,8 +1169,12 @@ impl Agent<'_> {
                 None => break Err(Error::Interrupted("wrap-up stream ended early".into())),
             }
         };
+        drop(stream);
+        Budget::credit_partial_output(&mut attempt, attempt_streamed_bytes);
         budget.add(attempt);
-        let (stop_reason, blocks) = resolved.ok()?;
+        let Ok((stop_reason, blocks)) = resolved else {
+            return WrapUpOutcome::Unavailable;
+        };
         let text: String = blocks
             .iter()
             .filter_map(|b| match b {
@@ -872,14 +1191,44 @@ impl Agent<'_> {
             first_output_ms: pieces.map(|(f, _)| f),
             last_output_ms: pieces.map(|(_, l)| l),
         });
+        if stop_reason == StopReason::Refused {
+            let msg = if text.trim().is_empty() {
+                "the model refused the wrap-up request".into()
+            } else {
+                text
+            };
+            return WrapUpOutcome::Failed(("model_refused", msg));
+        }
+        if stop_reason == StopReason::MaxTokens {
+            return WrapUpOutcome::Failed((
+                "output_truncated",
+                "final wrap-up response was truncated before completing".into(),
+            ));
+        }
         if text.trim().is_empty() {
-            return None;
+            return WrapUpOutcome::Unavailable;
         }
         history.push(Message {
             role: Role::Assistant,
             blocks,
         });
-        Some(text)
+        if let Some(input) = input {
+            if reason == "read_only_budget"
+                && budget.calls.load(Ordering::Acquire) > 0
+                && !cancel.is_cancelled()
+                && input.has_any_pending()
+            {
+                let mut ignored_nudge = None;
+                let _ =
+                    self.drain_follow_ups_into_history(input, history, budget, &mut ignored_nudge);
+                return WrapUpOutcome::ContinueTurn;
+            }
+            // Close the input queue atomically when empty; if new input arrived
+            // under a hard budget, leave it queued so the caller's `close()`
+            // returns it via `turn/steer_dropped` rather than silently losing it.
+            let _ = input.finish_if_empty();
+        }
+        WrapUpOutcome::Completed(text)
     }
 
     fn emit(&self, event: TurnEvent) {
@@ -980,230 +1329,12 @@ fn preview(blocks: &[Block], max: usize) -> String {
     format!("{}…", &joined[..joined.floor_char_boundary(max)])
 }
 
-#[cfg(test)]
-mod tests {
-    use std::sync::{Arc, atomic::AtomicUsize};
-
-    use super::*;
-
-    #[tokio::test]
-    async fn accepted_input_wakes_the_turn_and_prevents_finalization_until_drained() {
-        let input = PendingInput::default();
-        let wait = input.wait();
-        tokio::pin!(wait);
-        assert!(futures::poll!(&mut wait).is_pending());
-        assert!(input.push("first".into()));
-        assert!(input.push("second".into()));
-        assert!(futures::poll!(&mut wait).is_ready());
-        assert!(!input.finish_if_empty());
-        assert_eq!(input.drain(), ["first", "second"]);
-        assert!(input.finish_if_empty());
-        assert!(!input.push("late".into()));
-        assert!(input.close().is_empty());
-    }
-
-    #[test]
-    fn closing_returns_only_pending_input_once() {
-        let input = PendingInput::default();
-        assert!(input.push("read".into()));
-        assert_eq!(input.drain(), ["read"]);
-        assert!(input.push("pending".into()));
-        assert_eq!(input.close(), ["pending"]);
-        assert!(input.close().is_empty());
-        assert!(!input.push("closed".into()));
-    }
-
-    #[tokio::test]
-    async fn budget_take_call_is_atomic_and_never_underflows() {
-        let empty = Budget::new(0);
-        assert!(!empty.take_call());
-        assert_eq!(empty.calls.load(Ordering::SeqCst), 0);
-
-        let budget = Arc::new(Budget::new(5));
-        let mut handles = Vec::new();
-        for _ in 0..64 {
-            let b = budget.clone();
-            handles.push(tokio::spawn(async move { b.take_call() }));
-        }
-        let mut granted = 0;
-        for handle in handles {
-            if handle.await.unwrap() {
-                granted += 1;
-            }
-        }
-        assert_eq!(granted, 5);
-        assert_eq!(budget.calls.load(Ordering::SeqCst), 0);
-        assert!(!budget.take_call());
-        assert_eq!(budget.calls.load(Ordering::SeqCst), 0);
-    }
-
-    #[tokio::test]
-    async fn agent_run_does_not_underflow_when_before_request_exhausts_budget() {
-        struct CountingProvider(AtomicUsize);
-        impl LlmProvider for CountingProvider {
-            fn stream(
-                &self,
-                _request: Request,
-            ) -> futures::stream::BoxStream<'static, Result<Event, Error>> {
-                self.0.fetch_add(1, Ordering::SeqCst);
-                Box::pin(futures::stream::iter(vec![Ok(Event::Done {
-                    reason: StopReason::EndTurn,
-                    blocks: vec![Block::Text { text: "ok".into() }],
-                })]))
-            }
-        }
-
-        struct DrainHook<'a>(&'a Budget);
-        #[async_trait]
-        impl Hook for DrainHook<'_> {
-            async fn before_request(&self, _history: &mut Vec<Message>, _options: &mut Options) {
-                assert!(self.0.take_call());
-            }
-        }
-
-        let provider = CountingProvider(AtomicUsize::new(0));
-        let budget = Budget::new(1);
-        let hook = DrainHook(&budget);
-        let agent = Agent {
-            provider: &provider,
-            system: String::new(),
-            options: Options::default(),
-            tools: Vec::new(),
-            hooks: vec![&hook],
-            context: None,
-        };
-        let mut history = Vec::new();
-        let cancel = CancellationToken::new();
-        let err = agent
-            .run(&mut history, "hello".into(), &cancel, &budget)
-            .await
-            .unwrap_err();
-        assert_eq!(err.0, "budget_exhausted");
-        assert_eq!(budget.calls.load(Ordering::SeqCst), 0);
-        assert_eq!(provider.0.load(Ordering::SeqCst), 0);
-    }
-
-    #[tokio::test]
-    async fn read_only_budget_exhaustion_triggers_grounded_tool_free_wrap_up_and_resets_on_mutation()
-     {
-        struct ReadThenWrapProvider {
-            calls: AtomicUsize,
-            saw_tool_free_final: Mutex<bool>,
-        }
-        impl LlmProvider for ReadThenWrapProvider {
-            fn stream(
-                &self,
-                request: Request,
-            ) -> futures::stream::BoxStream<'static, Result<Event, Error>> {
-                let n = self.calls.fetch_add(1, Ordering::SeqCst);
-                if request.tools.is_empty() {
-                    *self.saw_tool_free_final.lock().unwrap() = true;
-                    return Box::pin(futures::stream::iter(vec![
-                        Ok(Event::TextDelta("Final grounded wrap-up.".into())),
-                        Ok(Event::Done {
-                            reason: StopReason::EndTurn,
-                            blocks: vec![Block::Text {
-                                text: "Final grounded wrap-up.".into(),
-                            }],
-                        }),
-                    ]));
-                }
-                let call = ToolCall {
-                    id: format!("c_{n}"),
-                    name: "read_only_probe".into(),
-                    arguments: serde_json::json!({"step": n}),
-                    signature: None,
-                    invalid_arguments: false,
-                };
-                Box::pin(futures::stream::iter(vec![Ok(Event::Done {
-                    reason: StopReason::ToolUse,
-                    blocks: vec![Block::ToolCall(call)],
-                })]))
-            }
-        }
-
-        struct ProbeTools;
-        #[async_trait]
-        impl Tools for ProbeTools {
-            fn specs(&self) -> Vec<ToolSpec> {
-                vec![ToolSpec {
-                    name: "read_only_probe".into(),
-                    description: "read".into(),
-                    parameters: serde_json::json!({"type": "object"}),
-                }]
-            }
-            fn read_only(&self, _call: &ToolCall) -> bool {
-                true
-            }
-            async fn run(&self, _call: &ToolCall, _cancel: &CancellationToken) -> Output {
-                Output {
-                    content: vec![Block::Text { text: "ok".into() }],
-                    is_error: false,
-                }
-            }
-        }
-
-        struct WarningCapture(Mutex<Vec<String>>);
-        #[async_trait]
-        impl Hook for WarningCapture {
-            fn event(&self, event: TurnEvent) {
-                if let TurnEvent::Warning { message } = event {
-                    self.0.lock().unwrap().push(message);
-                }
-            }
-        }
-
-        let provider = ReadThenWrapProvider {
-            calls: AtomicUsize::new(0),
-            saw_tool_free_final: Mutex::new(false),
-        };
-        let tools = ProbeTools;
-        let hook = WarningCapture(Mutex::new(Vec::new()));
-        let budget = Budget::new(20).with_read_only_limit(Some(2));
-        let agent = Agent {
-            provider: &provider,
-            system: String::new(),
-            options: Options::default(),
-            tools: vec![&tools],
-            hooks: vec![&hook],
-            context: None,
-        };
-        let mut history = Vec::new();
-        let cancel = CancellationToken::new();
-        let reply = agent
-            .run(&mut history, "explore".into(), &cancel, &budget)
-            .await
-            .expect("should converge with grounded wrap-up instead of erroring");
-        assert_eq!(reply, "Final grounded wrap-up.");
-        assert!(*provider.saw_tool_free_final.lock().unwrap());
-        assert_eq!(provider.calls.load(Ordering::SeqCst), 3);
-        assert!(
-            hook.0
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|w| w.contains("read_only_budget"))
-        );
-
-        // Verify reset_read_only resets counter cleanly and soft_warning triggers at <= 20%.
-        let b2 = Budget::new(10)
-            .with_read_only_limit(Some(5))
-            .with_max_output_tokens(Some(10_000))
-            .with_max_compactions(Some(5));
-        for _ in 0..4 {
-            b2.record_read_only_step();
-        }
-        assert!(b2.snapshot().soft_warning().is_some());
-        b2.reset_read_only();
-        assert!(b2.snapshot().soft_warning().is_none());
-        b2.add(Usage {
-            input_tokens: 0,
-            output_tokens: 10_000,
-            cache_read_tokens: 0,
-        });
-        assert_eq!(
-            b2.snapshot().exhausted_reason(),
-            Some("output_token_budget")
-        );
-    }
+enum WrapUpOutcome {
+    Completed(String),
+    ContinueTurn,
+    Failed(Failure),
+    Unavailable,
 }
+
+#[cfg(test)]
+mod tests;

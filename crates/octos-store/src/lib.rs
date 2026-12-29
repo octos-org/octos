@@ -17,6 +17,7 @@ pub mod notebook_notes;
 pub mod notebook_search;
 pub mod peers;
 pub mod session;
+pub mod session_tree;
 pub mod team;
 
 use std::path::{Path, PathBuf};
@@ -505,12 +506,16 @@ fn run_migrations(conn: &Connection) -> Result<()> {
         ",
     )?;
     ensure_column(conn, "sessions", "work_mode", "TEXT")?;
+    ensure_column(conn, "sessions", "active_leaf_id", "TEXT")?;
+    ensure_column(conn, "sessions", "pending_branch_summary", "TEXT")?;
     ensure_column(
         conn,
         "messages",
         "citations_json",
         "TEXT NOT NULL DEFAULT '[]'",
     )?;
+    ensure_column(conn, "messages", "parent_id", "TEXT")?;
+    ensure_column(conn, "messages", "branch_summary", "TEXT")?;
     Ok(())
 }
 

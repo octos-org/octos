@@ -25,7 +25,10 @@ pub(crate) const MAX_WAIT: Duration = Duration::from_secs(600);
 pub(crate) const DEFAULT_DEADLINE: Duration = Duration::from_secs(1800);
 pub(crate) const MAX_DEADLINE: Duration = Duration::from_secs(3600);
 
+pub(crate) mod net_proxy;
+pub(crate) mod pty;
 mod spill;
+use pty::PtyRegistry;
 use spill::{
     Buffer, FlushOutcome, SPILL_FAIL_FLUSH_FAILED, SPILL_FAIL_FLUSH_TIMEOUT, SpillRegistry,
     global_spill_writer, workspace_spill_dir,
@@ -34,6 +37,7 @@ pub(crate) struct Commands {
     next_id: AtomicU64,
     jobs: Mutex<HashMap<u64, Arc<Job>>>,
     spill_registry: Arc<SpillRegistry>,
+    pty: PtyRegistry,
 }
 
 impl Default for Commands {
@@ -45,6 +49,7 @@ impl Default for Commands {
             next_id: AtomicU64::new(0),
             jobs: Mutex::default(),
             spill_registry: Arc::new(SpillRegistry::default()),
+            pty: PtyRegistry::default(),
         }
     }
 }
@@ -69,6 +74,7 @@ struct Job {
 
 impl Commands {
     pub(crate) fn stop_all(&self) {
+        self.pty.stop_all();
         let jobs: Vec<_> = {
             let mut map = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
             map.drain().map(|(_, job)| job).collect()
@@ -82,6 +88,7 @@ impl Commands {
     }
 
     pub(crate) async fn stop_all_and_wait(&self) {
+        self.pty.stop_all();
         let jobs: Vec<_> = {
             let mut map = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
             map.drain().map(|(_, job)| job).collect()
@@ -90,6 +97,7 @@ impl Commands {
     }
 
     pub(crate) async fn stop_foreground_and_wait(&self) {
+        self.pty.stop_foreground();
         let jobs: Vec<_> = {
             let mut map = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
             let fg_ids: Vec<u64> = map
@@ -103,6 +111,47 @@ impl Commands {
                 .collect()
         };
         wait_jobs_stopped(jobs).await;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn spawn_pty(
+        &self,
+        script: &str,
+        root: &Path,
+        cwd: &Path,
+        sandbox: bool,
+        unrestricted_host: bool,
+        cols: u16,
+        rows: u16,
+        yield_wait: Duration,
+        background: bool,
+    ) -> Result<(String, bool)> {
+        self.pty
+            .spawn_pty(
+                script,
+                root,
+                cwd,
+                sandbox,
+                unrestricted_host,
+                cols,
+                rows,
+                yield_wait,
+                background,
+            )
+            .await
+    }
+
+    pub(crate) async fn write_stdin(
+        &self,
+        session_id: u64,
+        chars: Option<&str>,
+        yield_wait: Duration,
+        max_output_chars: Option<usize>,
+        close: bool,
+    ) -> Result<(String, bool)> {
+        self.pty
+            .write_stdin(session_id, chars, yield_wait, max_output_chars, close)
+            .await
     }
 
     fn reap_completed(
@@ -175,6 +224,33 @@ impl Commands {
         deadline: Duration,
         background: bool,
     ) -> Result<(String, bool)> {
+        self.exec_with_policy_and_network(
+            script,
+            root,
+            cwd,
+            sandbox,
+            unrestricted_host,
+            &[],
+            wait,
+            deadline,
+            background,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn exec_with_policy_and_network(
+        &self,
+        script: &str,
+        root: &Path,
+        cwd: &Path,
+        sandbox: bool,
+        unrestricted_host: bool,
+        sandbox_network_allowlist: &[String],
+        wait: Duration,
+        deadline: Duration,
+        background: bool,
+    ) -> Result<(String, bool)> {
         {
             let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
             Self::reap_completed(&mut jobs, Instant::now(), COMPLETED_JOB_TTL, MAX_JOBS, None);
@@ -199,6 +275,14 @@ impl Commands {
             sandbox,
             unrestricted_host,
         )?;
+        let net_proxy = if sandbox && !sandbox_network_allowlist.is_empty() {
+            let proxy =
+                net_proxy::SandboxNetProxy::start(sandbox_network_allowlist.to_vec()).await?;
+            net_proxy::attach_sandbox_net_proxy(&mut command, proxy.port());
+            Some(proxy)
+        } else {
+            None
+        };
         command
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -259,6 +343,7 @@ impl Commands {
             .insert(id, job);
         tokio::spawn(async move {
             let _scratch_guard = scratch_guard;
+            let _net_proxy = net_proxy;
             let mut out = tokio::spawn(capture(stdout, output.clone()));
             let mut err = tokio::spawn(capture(stderr, output.clone()));
             let (status, reaped_now) = tokio::select! {

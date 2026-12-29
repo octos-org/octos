@@ -118,6 +118,175 @@ pub(crate) fn is_read_only_shell_prefix(prefix: &str) -> bool {
     true
 }
 
+/// Fail-closed check whether a shell command is purely read-only inspection
+/// (for exploration-budget tracking: read-only shell commands must NOT reset
+/// consecutive read-only exploration budgets, even though `exec_command` still
+/// goes through normal approval/serialization).
+pub(crate) fn is_read_only_shell_command(cmd: &str) -> bool {
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let bytes = trimmed.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escape = false;
+    let mut segments: Vec<&str> = Vec::new();
+    let mut seg_start = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if matches!(b, b'\n' | b'\r') {
+            return false;
+        }
+        if escape {
+            escape = false;
+            i += 1;
+            continue;
+        }
+        if !in_single && b == b'\\' {
+            escape = true;
+            i += 1;
+            continue;
+        }
+        if !in_double && b == b'\'' {
+            in_single = !in_single;
+            i += 1;
+            continue;
+        }
+        if !in_single && b == b'"' {
+            in_double = !in_double;
+            i += 1;
+            continue;
+        }
+        if !in_single && (b == b'`' || (b == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'(')) {
+            return false;
+        }
+        if !in_single && !in_double {
+            if matches!(b, b'>' | b'<' | b'(' | b')') {
+                return false;
+            }
+            if b == b';' {
+                segments.push(&trimmed[seg_start..i]);
+                seg_start = i + 1;
+            } else if b == b'&' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'&' {
+                    segments.push(&trimmed[seg_start..i]);
+                    seg_start = i + 2;
+                    i += 2;
+                    continue;
+                }
+                return false;
+            } else if b == b'|' {
+                segments.push(&trimmed[seg_start..i]);
+                if i + 1 < bytes.len() && bytes[i + 1] == b'|' {
+                    seg_start = i + 2;
+                    i += 2;
+                    continue;
+                }
+                seg_start = i + 1;
+            }
+        }
+        i += 1;
+    }
+    if in_single || in_double || escape {
+        return false;
+    }
+    segments.push(&trimmed[seg_start..]);
+    if segments.is_empty() {
+        return false;
+    }
+    segments.into_iter().all(is_read_only_shell_segment)
+}
+
+fn is_read_only_shell_segment(seg: &str) -> bool {
+    let mut tokens = seg.split_ascii_whitespace();
+    let Some(mut word) = tokens.next() else {
+        return false;
+    };
+    // Skip leading `VAR=val` env assignments (rejecting PATH/LD_*/DYLD_*).
+    while let Some((k, _)) = word.split_once('=') {
+        if k.is_empty()
+            || matches!(k, "PATH" | "IFS")
+            || k.starts_with("LD_")
+            || k.starts_with("DYLD_")
+        {
+            return false;
+        }
+        let Some(next) = tokens.next() else {
+            return false;
+        };
+        word = next;
+    }
+    let rest: Vec<&str> = tokens.collect();
+    match word {
+        "cd" | "pwd" | "ls" | "cat" | "head" | "tail" | "grep" | "egrep" | "fgrep" | "rg"
+        | "ag" | "fd" | "wc" | "cut" | "tr" | "stat" | "which" | "nl" | "dirname" | "basename"
+        | "realpath" | "readlink" | "echo" | "printf" | "test" | "[" | "file" | "tree" | "du"
+        | "df" | "uname" | "id" | "whoami" | "date" | "diff" | "cmp" | "comm" | "uniq" | "jq"
+        | "bat" | "less" | "more" => true,
+        "sort" => !rest
+            .iter()
+            .any(|t| *t == "-o" || t.starts_with("-o") || t.starts_with("--output")),
+        "sed" => !rest
+            .iter()
+            .any(|t| *t == "-i" || t.starts_with("-i") || t.starts_with("--in-place")),
+        "awk" => !seg.contains("system(") && !seg.contains("getline"),
+        "find" => !rest.iter().any(|t| {
+            matches!(
+                *t,
+                "-exec"
+                    | "-execdir"
+                    | "-ok"
+                    | "-okdir"
+                    | "-delete"
+                    | "-fprint"
+                    | "-fprint0"
+                    | "-fprintf"
+                    | "-fls"
+            )
+        }),
+        "git" => is_read_only_git(&rest),
+        _ => false,
+    }
+}
+
+fn is_read_only_git(args: &[&str]) -> bool {
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i];
+        if a == "-C" || a == "--git-dir" || a == "--work-tree" {
+            i += 2;
+            continue;
+        }
+        if a == "-c" || a.starts_with("--config") {
+            return false;
+        }
+        if a.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        return match a {
+            "status" | "log" | "diff" | "show" | "rev-parse" | "ls-files" | "ls-tree" | "grep"
+            | "blame" | "describe" | "shortlog" | "cat-file" | "rev-list" | "merge-base" => true,
+            "branch" => !args[i + 1..].iter().any(|f| {
+                matches!(
+                    *f,
+                    "-d" | "-D" | "-m" | "-M" | "-c" | "-C" | "--delete" | "--move" | "--copy"
+                )
+            }),
+            "tag" => {
+                args[i + 1..].is_empty()
+                    || args[i + 1..]
+                        .iter()
+                        .all(|f| matches!(*f, "-l" | "--list" | "-n" | "--sort"))
+            }
+            _ => false,
+        };
+    }
+    false
+}
+
 /// Strip a trailing bare static-literal marker `echo` clause (e.g. `; echo END97`,
 /// `&& echo "DONE 1"`) from a conservatively read-only shell command.
 /// Rejects mutating prefixes, flags (`-n`, `'-n'`), globs/expansions, and multi-token args.
@@ -627,5 +796,46 @@ pub(super) fn canonical(value: &Value) -> Value {
         }
         Value::Array(values) => Value::Array(values.iter().map(canonical).collect()),
         value => value.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_read_only_shell_command;
+
+    #[test]
+    fn read_only_shell_classifier_accepts_inspection_and_rejects_mutations() {
+        for ro in [
+            "ls -la",
+            "cat src/lib.rs | head -n 40",
+            "rg 'foo' crates/ && wc -l Cargo.toml",
+            "find . -name '*.rs' | sort | uniq",
+            "git status",
+            "git log -n 5 --oneline",
+            "git diff HEAD~1",
+            "sed -n '1,20p' README.md",
+            "jq '.version' package.json",
+        ] {
+            assert!(is_read_only_shell_command(ro), "expected read-only: {ro}");
+        }
+        for mutating in [
+            "echo hi > out.txt",
+            "touch foo.txt",
+            "rm -rf tmp",
+            "sed -i 's/a/b/g' file.txt",
+            "sort -o out.txt in.txt",
+            "find . -name '*.tmp' -delete",
+            "find . -exec rm {} +",
+            "git checkout -b new-branch",
+            "git branch -D old",
+            "git commit -m 'msg'",
+            "cargo test",
+            "cat $(touch pwn)",
+        ] {
+            assert!(
+                !is_read_only_shell_command(mutating),
+                "expected mutating/non-read-only: {mutating}"
+            );
+        }
     }
 }

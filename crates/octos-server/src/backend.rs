@@ -81,6 +81,9 @@ pub enum TurnEvent {
     SteerApplied {
         text: String,
     },
+    FollowUpApplied {
+        text: String,
+    },
     MessageDelta {
         delta: String,
     },
@@ -236,6 +239,18 @@ pub trait TurnBackend: Send + Sync + 'static {
         request_id: &str,
         decision: ApprovalDecision,
     ) -> Result<()>;
+
+    /// Deliver an approval decision with an optional granular scope (e.g. `exec_command:cargo test`).
+    async fn respond_approval_with_scope(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        decision: ApprovalDecision,
+        _scope: Option<&str>,
+    ) -> Result<()> {
+        self.respond_approval(session_id, request_id, decision)
+            .await
+    }
 
     /// Deliver structured user answers to a pending `user_question/requested` prompt.
     async fn respond_user_question(

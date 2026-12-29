@@ -287,11 +287,16 @@ impl McpManager {
     }
 
     pub fn specs(&self) -> Vec<ToolSpec> {
-        self.tools
+        let mut specs: Vec<ToolSpec> = self
+            .tools
             .values()
             .filter(|tool| tool.remote_name != "workflow_driver")
             .map(|tool| tool.spec.clone())
-            .collect()
+            .collect();
+        // Deterministic ordering keeps OASP KV prompt prefixes byte-identical
+        // across turns, forks, and reconnects.
+        specs.sort_by(|a, b| a.name.cmp(&b.name));
+        specs
     }
 
     /// Invoke a connected MCP tool directly and parse its first text payload as JSON.

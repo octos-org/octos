@@ -2,8 +2,9 @@ use std::path::Path;
 use std::sync::Arc;
 
 use octos_ui_protocol::{
-    McpTransport, PermissionProfile, RpcError, SessionSummary, TurnStartParams, TurnStartResult,
-    TurnSteerInput, TurnSteerParams, TurnSteerResult, events,
+    McpTransport, PermissionProfile, RpcError, SessionSummary, TurnFollowUpParams,
+    TurnFollowUpResult, TurnStartParams, TurnStartResult, TurnSteerInput, TurnSteerParams,
+    TurnSteerResult, events,
 };
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -115,6 +116,69 @@ pub(super) async fn handle_turn_steer(
     })
 }
 
+pub(super) async fn handle_turn_follow_up(
+    state: &Arc<AppState>,
+    identity: &AuthIdentity,
+    p: TurnFollowUpParams,
+) -> Result<TurnFollowUpResult, RpcError> {
+    load_session_for_write(state, identity, &p.session_id)?;
+    if p.require_active && p.expected_turn_id.is_none() {
+        return Err(RpcError::invalid_params(
+            "require_active needs expected_turn_id",
+        ));
+    }
+    let input = p
+        .input
+        .into_iter()
+        .map(|TurnSteerInput::Text { text }| text)
+        .collect::<Vec<_>>()
+        .join("\n");
+    if input.trim().is_empty() {
+        return Err(RpcError::invalid_params(
+            "turn/follow_up requires nonempty text",
+        ));
+    }
+    if let Some(turn_id) = state
+        .hub
+        .follow_up_turn(
+            &p.session_id,
+            &identity.user.id,
+            p.expected_turn_id.as_deref(),
+            &input,
+        )
+        .await?
+    {
+        return Ok(TurnFollowUpResult {
+            turn_id,
+            queued: true,
+        });
+    }
+    if p.require_active {
+        return Err(RpcError::invalid_request(
+            "the expected turn is no longer active",
+        ));
+    }
+    let started = handle_turn_start(
+        state,
+        identity,
+        TurnStartParams {
+            session_id: p.session_id,
+            input,
+            media: Vec::new(),
+            permission_profile: None,
+            model: None,
+            effort: None,
+            grounding_mode: None,
+            source_ids: None,
+        },
+    )
+    .await?;
+    Ok(TurnFollowUpResult {
+        turn_id: started.turn_id,
+        queued: false,
+    })
+}
+
 pub(super) async fn handle_turn_start(
     state: &Arc<AppState>,
     identity: &AuthIdentity,
@@ -194,7 +258,7 @@ pub(super) async fn handle_turn_start(
             .map_err(map_store_err)?;
     }
 
-    let history = match state.store.list_messages_after(&sess.session_id, 0) {
+    let history = match state.store.list_active_branch_messages(&sess.session_id) {
         Ok(h) => h,
         Err(err) => {
             state.hub.finish_turn(&sess.session_id, &turn_id).await;
@@ -202,6 +266,16 @@ pub(super) async fn handle_turn_start(
             return Err(map_store_err(err));
         }
     };
+
+    // Best-effort pre-turn workspace filesystem checkpoint for rollback/branch recovery.
+    if perm != PermissionProfile::ReadOnly {
+        let _ = state.checkpoints.capture_before_turn(
+            &sess.session_id,
+            Path::new(&sess.workspace_root),
+            &turn_id,
+            &p.input,
+        );
+    }
 
     // Persist user message after holding the exclusive turn slot.
     if let Err(err) = state.store.append_message(
@@ -445,6 +519,34 @@ pub(super) async fn handle_turn_start(
                         json!({ "text": text }),
                     );
                 }
+                TurnEvent::FollowUpApplied { text } => {
+                    let partial = std::mem::take(&mut streamed_text);
+                    for (role, content) in [("assistant", &partial), ("user", &text)] {
+                        if !content.trim().is_empty()
+                            && let Err(err) = st.store.append_message(
+                                &sid,
+                                Some(&tid),
+                                role,
+                                content,
+                                None,
+                                &[],
+                                &[],
+                                None,
+                            )
+                        {
+                            st.hub.emit_session_event(
+                                &sid, Some(&tid), events::WARNING,
+                                json!({ "message": format!("Could not save {role} message: {err}") }),
+                            );
+                        }
+                    }
+                    st.hub.emit_session_event(
+                        &sid,
+                        Some(&tid),
+                        events::TURN_FOLLOW_UP_APPLIED,
+                        json!({ "text": text }),
+                    );
+                }
                 TurnEvent::DraftReset {
                     text_bytes,
                     reasoning_bytes,
@@ -672,6 +774,7 @@ pub(super) async fn handle_turn_start(
                 } => {
                     completed = true;
                     close_input();
+                    st.checkpoints.finalize_turn(&sid, &tid);
                     let final_text = if content.is_empty() {
                         streamed_text.clone()
                     } else {
@@ -823,6 +926,7 @@ pub(super) async fn handle_turn_start(
                 } => {
                     completed = true;
                     close_input();
+                    st.checkpoints.finalize_turn(&sid, &tid);
                     let has_partial = !tool_calls.is_empty()
                         || !streamed_text.trim().is_empty()
                         || !streamed_reasoning.trim().is_empty();
@@ -858,6 +962,7 @@ pub(super) async fn handle_turn_start(
 
         if !completed {
             close_input();
+            st.checkpoints.finalize_turn(&sid, &tid);
             st.hub.emit_session_event(
                 &sid,
                 Some(&tid),

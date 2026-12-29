@@ -79,6 +79,7 @@ rand = "0.8"
 
 # Search / OS / Time / IDs
 boa_engine = "0.22"
+portable-pty = "0.9"
 globset = "0.4"
 ignore = "0.4"
 regex = "1"

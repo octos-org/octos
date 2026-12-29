@@ -328,6 +328,8 @@ pub struct PendingApproval {
     pub summary: String,
     #[serde(default)]
     pub input: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggested_scope: Option<String>,
     pub created_at: DateTime<Utc>,
 }
 
@@ -412,6 +414,8 @@ pub struct SessionForkParams {
 pub struct SessionRollbackParams {
     pub session_id: String,
     pub to_seq: i64,
+    #[serde(default)]
+    pub restore_files: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -473,6 +477,23 @@ pub struct TurnSteerParams {
 pub struct TurnSteerResult {
     pub turn_id: String,
     pub steered: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TurnFollowUpParams {
+    pub session_id: String,
+    #[serde(default)]
+    pub expected_turn_id: Option<String>,
+    #[serde(default)]
+    pub require_active: bool,
+    pub input: Vec<TurnSteerInput>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TurnFollowUpResult {
+    pub turn_id: String,
+    pub queued: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
