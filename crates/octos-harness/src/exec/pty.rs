@@ -486,6 +486,26 @@ mod tests {
         let root = dir.path().canonicalize().unwrap();
         for sandbox in [false, true] {
             let registry = PtyRegistry::default();
+            if sandbox
+                && crate::sandbox::active_mode(true) == crate::sandbox::SandboxMode::Unavailable
+            {
+                let err = registry
+                    .spawn_pty(
+                        "sh",
+                        &root,
+                        &root,
+                        true,
+                        false,
+                        80,
+                        24,
+                        Duration::from_millis(400),
+                        false,
+                    )
+                    .await
+                    .expect_err("strict sandbox must fail closed when no backend is available");
+                assert!(err.to_string().contains("OCTOS_SANDBOX_STRICT=0"), "{err}");
+                continue;
+            }
             let (out, is_err) = registry
                 .spawn_pty(
                     "sh",
