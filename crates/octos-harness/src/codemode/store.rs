@@ -6,8 +6,8 @@ use std::sync::Mutex;
 use serde_json::Value;
 
 pub const MAX_KEY_BYTES: usize = 128;
-pub const MAX_VALUE_BYTES: usize = 256 * 1024;
-pub const MAX_TOTAL_BYTES: usize = 1024 * 1024;
+pub const MAX_VALUE_BYTES: usize = 1024 * 1024;
+pub const MAX_TOTAL_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Default)]
 struct StoreInner {

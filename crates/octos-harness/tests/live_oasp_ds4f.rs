@@ -286,6 +286,65 @@ async fn b1_live_codemode_run_code_batching() {
 
 #[tokio::test]
 #[ignore = "requires live B1 16x910B1 DS4F OASP endpoint"]
+async fn b1_live_codemode_helpers_and_list_dir() {
+    let url = b1_oasp_url();
+    let provider: Arc<dyn LlmProvider> = Arc::new(
+        HttpProvider::new(Protocol::Oasp, &url, None, MODEL).expect("build OASP provider"),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("data")).unwrap();
+    std::fs::write(
+        dir.path().join("data/metrics.csv"),
+        "region,rev\nUS,100\nEU,200\nAPAC,300\nLATAM,400\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("data/summary.md"),
+        "| Quarter | Target |\n| --- | --- |\n| Q4 | 1000 |\n",
+    )
+    .unwrap();
+
+    let mut cfg = AgentConfig {
+        require_approval: false,
+        max_model_calls: 12,
+        ..AgentConfig::default()
+    };
+    cfg.model.effort = Some(Effort::Low);
+    cfg.model.max_output_tokens = 4096;
+
+    let agent = Agent::new(provider, cfg);
+    let mut session = Session::new(dir.path()).unwrap();
+    let hook = TelemetryHook::new();
+    let cancel = CancellationToken::new();
+
+    let prompt = "Use `run_code` once to: (1) call `tools.list_dir({ path: \"data\" })` to list files, \
+                  (2) read `data/metrics.csv` and `data/summary.md`, \
+                  (3) parse the CSV with `helpers.parseCsv`, compute `helpers.stats` on `rev` (using `helpers.jsonPath`), \
+                  and parse the table with `helpers.markdownTables`. \
+                  Report the exact `sum`, `mean`, and `Q4` target.";
+    let res = agent
+        .turn(&mut session, prompt, &hook, &cancel)
+        .await
+        .expect("live helpers turn should converge");
+    eprintln!(
+        "[B1 CodeMode Helpers] tools={:?} answer={}",
+        hook.tools.lock().unwrap(),
+        res.text
+    );
+    assert!(
+        hook.tools.lock().unwrap().iter().any(|t| t == "run_code"),
+        "[B1] expected model to invoke run_code"
+    );
+    assert!(
+        res.text.contains("1000") && res.text.contains("250"),
+        "[B1] expected sum=1000 and mean=250 in answer, got: {}",
+        res.text
+    );
+    let _ = session.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires live B1 16x910B1 DS4F OASP endpoint"]
 async fn b1_live_plan_subagent_routing_and_follow_up() {
     use octos_harness::{PendingInput, PlanItem, SubagentModelResolver};
 

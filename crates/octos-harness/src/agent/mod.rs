@@ -797,6 +797,7 @@ impl Agent {
             active_tools,
             active_board.is_some(),
             self.memory.is_some(),
+            Some(active_mcp),
         );
         let codemode_tool = (!codemode_allowed.is_empty()
             && active_tools.is_none_or(|allowed| allowed.iter().any(|name| name == "run_code")))
@@ -809,6 +810,7 @@ impl Agent {
             store: codemode_store.clone(),
             board: active_board,
             memory: self.memory.as_ref(),
+            mcp: Some(active_mcp),
             allowed_tools: codemode_allowed,
         });
         let mcp = McpTools {
@@ -1098,6 +1100,10 @@ impl Tools for McpTools<'_> {
             specs.retain(|spec| allowed.contains(&spec.name));
         }
         specs
+    }
+
+    fn read_only(&self, call: &ToolCall) -> bool {
+        self.mcp.is_read_only(&call.name)
     }
 
     async fn run(&self, call: &ToolCall, cancel: &CancellationToken) -> Output {

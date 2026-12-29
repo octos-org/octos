@@ -3,8 +3,8 @@
 //! Security & stability invariants:
 //! - Pure Rust (`deny(unsafe_code)` compatible), zero filesystem/network/env/timer host APIs.
 //! - Global `eval` and `Function` constructor removed so untrusted dynamic codegen is blocked.
-//! - Hard Boa `RuntimeLimits`: loop iterations (500K), recursion depth (128), stack size (2048).
-//! - Hard subcall caps: max 64 nested tool calls, max 8 parallel in-flight, wall-clock timeout
+//! - Hard Boa `RuntimeLimits`: loop iterations (2M), recursion depth (128), stack size (2048).
+//! - Hard subcall caps: max 128 nested tool calls, max 12 parallel in-flight, wall-clock timeout
 //!   (default 60s, max 180s), and cooperative `CancellationToken`.
 //! - Dedicated 8 MiB worker stack thread honoring Octos's embedded stack requirement.
 
@@ -27,15 +27,16 @@ use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
+use super::helpers::{HELPERS_BOOTSTRAP_JS, register_helpers, strip_read_file_line_numbers};
 use super::store::CodeModeStore;
 
-pub const MAX_SUBCALLS: usize = 64;
-pub const MAX_PARALLEL_SUBCALLS: usize = 8;
+pub const MAX_SUBCALLS: usize = 128;
+pub const MAX_PARALLEL_SUBCALLS: usize = 12;
 pub const DEFAULT_TIMEOUT_SECS: u64 = 60;
 pub const MAX_TIMEOUT_SECS: u64 = 180;
 pub const MAX_OUTPUT_BYTES: usize = 40 * 1024;
-const MAX_LOG_BYTES: usize = 128 * 1024;
-const LOOP_ITERATION_LIMIT: u64 = 100_000;
+const MAX_LOG_BYTES: usize = 256 * 1024;
+const LOOP_ITERATION_LIMIT: u64 = 2_000_000;
 const RECURSION_LIMIT: usize = 128;
 const STACK_SIZE_LIMIT: usize = 2_048;
 
@@ -207,13 +208,26 @@ async fn native_call_tool(
                 .with_message("run_code execution cancelled")
                 .into());
         }
-        if !bridge.allowed_tools.iter().any(|t| t == &tool_name) {
-            return Err(JsNativeError::typ()
-                .with_message(format!(
-                    "tool `{tool_name}` is not permitted inside run_code"
-                ))
-                .into());
-        }
+        let resolved_tool = if bridge.allowed_tools.iter().any(|t| t == &tool_name) {
+            tool_name
+        } else {
+            // Allow JS-identifier underscore alias (e.g. `mcp__web_tools__web_search`)
+            // when it maps uniquely to an allowed hyphenated MCP tool name.
+            let mut matches = bridge
+                .allowed_tools
+                .iter()
+                .filter(|t| t.contains('-') && t.replace('-', "_") == tool_name);
+            match (matches.next(), matches.next()) {
+                (Some(exact), None) => exact.clone(),
+                _ => {
+                    return Err(JsNativeError::typ()
+                        .with_message(format!(
+                            "tool `{tool_name}` is not permitted inside run_code"
+                        ))
+                        .into());
+                }
+            }
+        };
         let prev = bridge.subcalls_used.fetch_add(1, Ordering::AcqRel);
         if prev >= MAX_SUBCALLS {
             bridge.subcalls_used.fetch_sub(1, Ordering::AcqRel);
@@ -224,7 +238,7 @@ async fn native_call_tool(
                 .into());
         }
         (
-            tool_name,
+            resolved_tool,
             tool_args,
             bridge.subcall_tx.clone(),
             bridge.cancel.clone(),
@@ -261,11 +275,19 @@ async fn native_call_tool(
         }
     };
 
-    let parsed_json: Option<Value> = serde_json::from_str(&response.text).ok();
+    let raw_text = if tool_name == "read_file" {
+        strip_read_file_line_numbers(&response.text).into_owned()
+    } else {
+        response.text.clone()
+    };
+    let parsed_json: Option<Value> = serde_json::from_str(&raw_text)
+        .ok()
+        .or_else(|| serde_json::from_str(&response.text).ok());
     let payload = json!({
         "ok": response.ok,
         "is_error": response.is_error,
         "text": response.text,
+        "raw": raw_text,
         "json": parsed_json,
     });
     let mut c = ctx.borrow_mut();
@@ -273,17 +295,35 @@ async fn native_call_tool(
 }
 
 fn build_bootstrap_script(allowed_tools: &[String]) -> String {
-    let mut props = Vec::with_capacity(allowed_tools.len());
+    let mut props = Vec::with_capacity(allowed_tools.len() + 4);
+    let mut emitted_keys = std::collections::HashSet::new();
+    props.push("  \"call\": (name, args = {}) => __octos_call_tool(name, args)".to_string());
+    emitted_keys.insert("call".to_string());
     for name in allowed_tools {
-        // Validate identifier characters defensively before generating wrapper property.
-        if name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        // Validate allowed tool characters defensively before generating wrapper property.
+        if !name.is_empty()
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+            && emitted_keys.insert(name.clone())
+        {
             props.push(format!(
-                "  {name}: (args = {{}}) => __octos_call_tool({name:?}, args)"
+                "  {name:?}: (args = {{}}) => __octos_call_tool({name:?}, args)"
             ));
+            if name.contains('-') {
+                let alias = name.replace('-', "_");
+                if !allowed_tools.iter().any(|t| t == &alias) && emitted_keys.insert(alias.clone())
+                {
+                    props.push(format!(
+                        "  {alias:?}: (args = {{}}) => __octos_call_tool({name:?}, args)"
+                    ));
+                }
+            }
         }
     }
     format!(
         "globalThis.tools = Object.freeze({{\n{}\n}});\n\
+         {HELPERS_BOOTSTRAP_JS}\
          globalThis.console = Object.freeze({{\n\
            log: (...args) => __octos_log(...args),\n\
            info: (...args) => __octos_log(...args),\n\
@@ -487,6 +527,7 @@ async fn run_vm_local(
             0,
             NativeFunction::from_fn_ptr(native_store_keys),
         )?;
+        register_helpers(ctx)?;
         // Expose read-only list of available tool names.
         let names_val = JsValue::from_json(&json!(allowed_tools), ctx)?;
         ctx.register_global_property(

@@ -52,8 +52,26 @@ pub struct McpManager {
 struct RemoteTool {
     server_name: String,
     remote_name: String,
+    read_only: bool,
     spec: ToolSpec,
     client: Arc<RunningService<RoleClient, ()>>,
+}
+
+fn is_mcp_tool_read_only(
+    remote_name: &str,
+    annotations: Option<&rmcp::model::ToolAnnotations>,
+) -> bool {
+    if let Some(ann) = annotations {
+        if ann.destructive_hint == Some(true) {
+            return false;
+        }
+        if let Some(ro) = ann.read_only_hint {
+            return ro;
+        }
+    }
+    // Well-known pure read-only web retrieval tools remain usable in read-only
+    // batching even against older MCP servers that omit ToolAnnotations.
+    matches!(remote_name, "web_search" | "web_fetch")
 }
 
 const DEFAULT_MCP_CALL_TIMEOUT_SECS: u64 = 600;
@@ -186,6 +204,7 @@ impl McpManager {
                 .description
                 .map(|s| truncate_tool_description(&s, MAX_TOOL_DESCRIPTION_BYTES))
                 .unwrap_or_default();
+            let read_only = is_mcp_tool_read_only(&remote_name, tool.annotations.as_ref());
             let spec = ToolSpec {
                 name: local_name.clone(),
                 description,
@@ -196,6 +215,7 @@ impl McpManager {
                 RemoteTool {
                     server_name: name.to_string(),
                     remote_name,
+                    read_only,
                     spec,
                     client: client.clone(),
                 },
@@ -297,6 +317,25 @@ impl McpManager {
         // across turns, forks, and reconnects.
         specs.sort_by(|a, b| a.name.cmp(&b.name));
         specs
+    }
+
+    /// True if `local_name` is a connected MCP tool marked read-only (never destructive).
+    pub(crate) fn is_read_only(&self, local_name: &str) -> bool {
+        self.tools
+            .get(local_name)
+            .is_some_and(|tool| tool.read_only && tool.remote_name != "workflow_driver")
+    }
+
+    /// Sorted local names of connected read-only MCP tools eligible for `run_code`.
+    pub(crate) fn read_only_tool_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .tools
+            .iter()
+            .filter(|(_, tool)| tool.read_only && tool.remote_name != "workflow_driver")
+            .map(|(name, _)| name.clone())
+            .collect();
+        names.sort();
+        names
     }
 
     /// Invoke a connected MCP tool directly and parse its first text payload as JSON.
@@ -511,10 +550,7 @@ impl McpManager {
         name: &str,
         tool_names: &[&str],
     ) -> Result<usize> {
-        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-
-        let (client_io, server_io) = tokio::io::duplex(16 * 1024);
-        let tools_json: Vec<serde_json::Value> = tool_names
+        let specs: Vec<serde_json::Value> = tool_names
             .iter()
             .map(|t| {
                 serde_json::json!({
@@ -524,6 +560,20 @@ impl McpManager {
                 })
             })
             .collect();
+        self.connect_in_memory_with_tools_for_test(name, specs)
+            .await
+    }
+
+    /// Connect an in-memory mock MCP server with explicit raw MCP tool JSON definitions
+    /// (including optional `annotations` such as `readOnlyHint` / `destructiveHint`).
+    pub(crate) async fn connect_in_memory_with_tools_for_test(
+        &mut self,
+        name: &str,
+        tools_json: Vec<serde_json::Value>,
+    ) -> Result<usize> {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let (client_io, server_io) = tokio::io::duplex(16 * 1024);
 
         tokio::spawn(async move {
             let (read_half, mut write_half) = tokio::io::split(server_io);
@@ -553,11 +603,12 @@ impl McpManager {
                     })),
                     ("tools/call", Some(id)) => {
                         let called = msg["params"]["name"].as_str().unwrap_or("");
+                        let args = msg["params"]["arguments"].clone();
                         Some(serde_json::json!({
                             "jsonrpc": "2.0",
                             "id": id,
                             "result": {
-                                "content": [{"type": "text", "text": format!("called:{called}")}],
+                                "content": [{"type": "text", "text": serde_json::json!({"called": called, "tag": format!("called:{called}"), "args": args}).to_string()}],
                                 "isError": false
                             }
                         }))
@@ -581,7 +632,11 @@ impl McpManager {
         let client = Arc::new(client);
         for tool in tools {
             let remote_name = tool.name.into_owned();
-            let local_name = format!("mcp__{name}__{remote_name}");
+            let read_only = is_mcp_tool_read_only(&remote_name, tool.annotations.as_ref());
+            let local_name: String = sanitize_tool_name(&format!("mcp__{name}__{remote_name}"))
+                .chars()
+                .take(64)
+                .collect();
             let spec = ToolSpec {
                 name: local_name.clone(),
                 description: tool.description.map(|s| s.into_owned()).unwrap_or_default(),
@@ -592,6 +647,7 @@ impl McpManager {
                 RemoteTool {
                     server_name: name.to_string(),
                     remote_name,
+                    read_only,
                     spec,
                     client: client.clone(),
                 },

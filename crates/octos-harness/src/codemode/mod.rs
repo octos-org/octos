@@ -7,25 +7,30 @@
 //! `store(k, v)` / `load(k)`, and return only a compact synthesis (<= 40 KB, spilled to
 //! `.octos/spill/` if larger) so raw file dumps never bloat the LLM transcript.
 
+pub(crate) mod helpers;
 pub mod runtime;
 pub mod store;
 
 #[cfg(test)]
 mod tests;
 
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use eyre::{Result, bail};
+use globset::Glob;
 use octos_kernel::{Output, Tools};
 use octos_llm::{Block, ToolCall, ToolSpec};
-use serde_json::json;
+use serde_json::{Value, json};
 use tokio::sync::{Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
 
 use crate::board::{BoardHandle, tools::BoardTools};
 use crate::context_aging::FileTracker;
 use crate::exec::Commands;
+use crate::mcp::McpManager;
 use crate::memory::{MemoryHandle, MemoryTools};
 use crate::tools::{self, spill};
 use crate::workspace::Workspace;
@@ -37,11 +42,15 @@ use runtime::{
     SubcallRequest, SubcallResponse, execute_js_sandbox,
 };
 
-/// Read-only inspection tools permitted inside `run_code`.
+/// Read-only built-in inspection tools permitted inside `run_code`.
+/// Connected read-only MCP tools (e.g. `mcp__web-tools__web_search`, `mcp__web-tools__web_fetch`,
+/// or any MCP tool declaring `annotations.readOnlyHint = true` without `destructiveHint = true`)
+/// are merged dynamically when permitted by `active_tools`.
 /// Mutating tools (`exec_command`, `write_file`, `edit_file`, `apply_patch`), `subagent`,
 /// and recursive `run_code` are NEVER exposed inside the JS sandbox.
 const CODEMODE_CANDIDATE_TOOLS: &[&str] = &[
     "read_file",
+    "list_dir",
     "search",
     "web_fetch",
     "web_search",
@@ -51,19 +60,37 @@ const CODEMODE_CANDIDATE_TOOLS: &[&str] = &[
     "memory_load",
 ];
 
+fn format_tool_usage(name: &str) -> String {
+    if name.contains('-') {
+        format!("`tools[{name:?}](args)`")
+    } else {
+        format!("`tools.{name}(args)`")
+    }
+}
+
 pub(crate) fn run_code_spec(available_tools: &[String]) -> ToolSpec {
     let list = available_tools
         .iter()
-        .map(|name| format!("`tools.{name}(args)`"))
+        .map(|name| format_tool_usage(name))
         .collect::<Vec<_>>()
         .join(", ");
     ToolSpec {
         name: "run_code".into(),
         description: format!(
-            "Run an async JavaScript snippet in a hermetic Boa JS sandbox (zero filesystem/network/env access) \
+            "Run an async JavaScript snippet in a hermetic Boa JS sandbox (zero direct filesystem/network/env access) \
              to batch and filter read-only tool calls programmatically without polluting the conversation transcript. \
-             Available async helpers: {list} (each returns `{{ ok, is_error, text, json }}`), `Promise.all` / `Promise.allSettled`, \
-             `console.log(...)`, and session-scoped `store(key, value)` / `load(key)` / `store_keys()`. \
+             Available async tools: {list} (plus `tools.call(name, args)`; each returns `{{ ok, is_error, text, raw, json }}`), \
+             `Promise.all` / `Promise.allSettled`, `console.log(...)`, and session-scoped `store(key, value)` / `load(key)` / `store_keys()`. \
+             Fast native Rust helpers (zero JS loop overhead; auto-strip `read_file` line-number prefixes): \
+             `helpers.parseCsv(text, {{ delimiter, headers, trim, skipEmpty, maxRows }})`, \
+             `helpers.parseJsonl(text, {{ skipInvalid, maxRows }})`, \
+             `helpers.grep(text, pattern, {{ ignoreCase, multiline, maxMatches, context }})`, \
+             `helpers.jsonPath(data, path)`, \
+             `helpers.stats(numbers)`, \
+             `helpers.markdownTables(text)`, \
+             `helpers.extractLinks(text)`, \
+             `helpers.chunkText(text, {{ maxChars, overlap }})`, \
+             `helpers.stripLineNumbers(text)`. \
              Limits: max {MAX_SUBCALLS} nested subcalls ({MAX_PARALLEL_SUBCALLS} parallel), default {DEFAULT_TIMEOUT_SECS}s timeout (max {MAX_TIMEOUT_SECS}s). \
              Use `return <value>;` to return a concise structured result."
         ),
@@ -96,6 +123,7 @@ pub(crate) struct CodeModeTool<'a> {
     pub(crate) store: Arc<CodeModeStore>,
     pub(crate) board: Option<&'a BoardHandle>,
     pub(crate) memory: Option<&'a MemoryHandle>,
+    pub(crate) mcp: Option<&'a McpManager>,
     pub(crate) allowed_tools: Vec<String>,
 }
 
@@ -104,8 +132,9 @@ impl<'a> CodeModeTool<'a> {
         active_tools: Option<&[String]>,
         has_board: bool,
         has_memory: bool,
+        mcp: Option<&McpManager>,
     ) -> Vec<String> {
-        CODEMODE_CANDIDATE_TOOLS
+        let mut allowed: Vec<String> = CODEMODE_CANDIDATE_TOOLS
             .iter()
             .filter(|&&name| match name {
                 "board_read" | "board_task_list" => has_board,
@@ -113,10 +142,27 @@ impl<'a> CodeModeTool<'a> {
                 _ => true,
             })
             .filter(|&&name| {
-                active_tools.is_none_or(|allow| allow.iter().any(|allowed| allowed == name))
+                // `list_dir` is a CodeMode convenience bound to `read_file` permission.
+                let gate_name = if name == "list_dir" {
+                    "read_file"
+                } else {
+                    name
+                };
+                active_tools.is_none_or(|allow| allow.iter().any(|a| a == gate_name))
             })
             .map(|&name| name.to_string())
-            .collect()
+            .collect();
+
+        if let Some(manager) = mcp {
+            for mcp_name in manager.read_only_tool_names() {
+                if active_tools.is_none_or(|allow| allow.iter().any(|a| a == &mcp_name))
+                    && !allowed.contains(&mcp_name)
+                {
+                    allowed.push(mcp_name);
+                }
+            }
+        }
+        allowed
     }
 
     async fn dispatch_subcall(
@@ -148,6 +194,10 @@ impl<'a> CodeModeTool<'a> {
                 .await;
                 tools::output(res)
             }
+            "list_dir" => {
+                let res = list_dir_structured(self.workspace, &req.arguments, self.sandbox);
+                tools::output(res)
+            }
             "board_read" | "board_task_list" => match self.board {
                 Some(handle) => {
                     let bt = BoardTools {
@@ -168,7 +218,15 @@ impl<'a> CodeModeTool<'a> {
                 }
                 None => Output::error("memory is not attached to this session"),
             },
-            other => Output::error(format!("tool `{other}` is not available in run_code")),
+            other => match self.mcp {
+                Some(manager)
+                    if manager.is_read_only(other)
+                        && self.allowed_tools.iter().any(|t| t == other) =>
+                {
+                    tools::output(manager.call(&call).await)
+                }
+                _ => Output::error(format!("tool `{other}` is not available in run_code")),
+            },
         };
 
         // Record nested read_file/search paths into the session's `<read-files>` anti-amnesia ledger!
@@ -297,6 +355,95 @@ impl Tools for CodeModeTool<'_> {
             }
         }
     }
+}
+
+fn list_dir_structured(
+    workspace: &Workspace,
+    args: &Value,
+    confined: bool,
+) -> Result<tools::Output> {
+    let raw_path = args["path"].as_str().unwrap_or(".");
+    let path = Path::new(raw_path);
+    let root = if path.is_absolute() {
+        path.canonicalize()?
+    } else {
+        workspace.root().join(path).canonicalize()?
+    };
+    let in_read_root = workspace
+        .read_root_paths()
+        .iter()
+        .any(|allowed| root.starts_with(allowed));
+    if confined && !root.starts_with(workspace.root()) && !in_read_root {
+        bail!("list_dir path is outside the workspace");
+    }
+    if !root.is_dir() {
+        bail!("list_dir target `{raw_path}` is not a directory");
+    }
+    let recursive = args["recursive"].as_bool().unwrap_or(false);
+    let max_entries = args["max_entries"].as_u64().unwrap_or(200).clamp(1, 1_000) as usize;
+    let glob = args["glob"]
+        .as_str()
+        .map(|pattern| Glob::new(pattern).map(|g| g.compile_matcher()))
+        .transpose()?;
+
+    let mut walker = ignore::WalkBuilder::new(&root);
+    walker
+        .max_depth(if recursive { None } else { Some(1) })
+        .hidden(false)
+        .ignore(true)
+        .git_ignore(true)
+        .follow_links(false)
+        .filter_entry(|e| e.file_name() != ".git");
+
+    let mut entries = Vec::new();
+    let mut truncated = false;
+    const MAX_WALK_SCAN: usize = 20_000;
+    for (walked, entry) in walker.build().enumerate() {
+        if walked >= MAX_WALK_SCAN {
+            truncated = true;
+            break;
+        }
+        let Ok(entry) = entry else {
+            continue;
+        };
+        if entry.depth() == 0 {
+            continue;
+        }
+        let relative = entry.path().strip_prefix(&root).unwrap_or(entry.path());
+        if glob.as_ref().is_some_and(|g| !g.is_match(relative)) {
+            continue;
+        }
+        if entries.len() >= max_entries {
+            truncated = true;
+            break;
+        }
+        let meta = entry.metadata().ok();
+        let is_dir = entry.file_type().is_some_and(|ft| ft.is_dir());
+        let size = if is_dir {
+            0
+        } else {
+            meta.map_or(0, |m| m.len())
+        };
+        entries.push(json!({
+            "path": relative.to_string_lossy().replace('\\', "/"),
+            "is_dir": is_dir,
+            "size": size,
+        }));
+    }
+    entries.sort_by(|a, b| {
+        a["path"]
+            .as_str()
+            .unwrap_or("")
+            .cmp(b["path"].as_str().unwrap_or(""))
+    });
+    let payload = json!({
+        "path": raw_path,
+        "entries": entries,
+        "truncated": truncated,
+    });
+    Ok(tools::Output::text(
+        serde_json::to_string(&payload).unwrap_or_else(|_| payload.to_string()),
+    ))
 }
 
 /// Helper extension so `select!` only polls `FuturesUnordered::next` when non-empty.
