@@ -1,7 +1,10 @@
 use std::{
     collections::HashSet,
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use async_trait::async_trait;
@@ -39,6 +42,7 @@ pub(super) struct Policy<'a> {
     pub(super) provider: Arc<dyn LlmProvider>,
     pub(super) context: Option<&'a Context>,
     pub(super) budget: &'a Budget,
+    pub(super) reasoning_off: &'a AtomicBool,
     pub(super) cancel: &'a CancellationToken,
     pub(super) file_cache: Arc<tools::file_cache::FileStateCache>,
     pub(super) file_tracker: Arc<Mutex<context_aging::FileTracker>>,
@@ -117,13 +121,11 @@ pub(super) struct State {
     pub(super) bg_summary: Option<BgSummaryTask>,
     /// Budget dimensions that have already emitted a 20%-remaining soft notice.
     pub(super) warned_budget_dims: HashSet<&'static str>,
-    /// Lightweight soft nudge queued when a multi-call read-only batch stalls.
+    /// A nudge applies to the next request only.
     pub(super) pending_stall_nudge: Option<String>,
     /// Count of consecutive stalled multi-call batches before forcing Final wrap-up.
     pub(super) batch_stall_count: u8,
-    /// True once a mutating/write tool approval was denied in this instruction,
-    /// stopping Deep Research / exploration from looping further searches.
-    pub(super) write_denied: bool,
+    pub(super) delivery_nudged: bool,
     pub(super) stop: bool,
 }
 
@@ -158,7 +160,7 @@ impl State {
         self.warned_budget_dims.clear();
         self.pending_stall_nudge = None;
         self.batch_stall_count = 0;
-        self.write_denied = false;
+        self.delivery_nudged = false;
         self.restore_model();
     }
 
@@ -249,8 +251,10 @@ impl octos_kernel::Hook for Policy<'_> {
         if matches!(&event, TurnEvent::Reset | TurnEvent::Text { .. }) {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             state.reasoning.clear();
-            state.reasoning_bytes = 0;
-            state.reasoning_started_at = None;
+            if matches!(&event, TurnEvent::Reset) {
+                state.reasoning_bytes = 0;
+                state.reasoning_started_at = None;
+            }
         }
         if let TurnEvent::Telemetry { data } = &event
             && data.get("phase").and_then(Value::as_str) == Some("route_truncation")
@@ -321,6 +325,8 @@ impl octos_kernel::Hook for Policy<'_> {
     }
 
     fn before_stream(&self, iteration: usize, options: &Options) {
+        self.reasoning_off
+            .store(options.effort == Some(Effort::Off), Ordering::Relaxed);
         let (
             base_max_output_tokens,
             wrap_up_active,
@@ -357,8 +363,16 @@ impl octos_kernel::Hook for Policy<'_> {
         // Step 1: Prefix-cache-stable 20-round stepped tool-output aging (> 64K tokens).
         {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.repeats.instruction.is_none()
+                && let Some(message) = history.last()
+                && message.role == octos_llm::Role::User
+            {
+                state.repeats.instruction = Some(summary::first_text(message));
+            }
             let aged = context_aging::age_tool_outputs(history, &mut state.last_aged_round);
             if aged > 0 {
+                // A range can only be abbreviated while its body remains visible.
+                self.file_cache.clear();
                 state.last_actual_prompt = None;
             }
         }
@@ -377,36 +391,32 @@ impl octos_kernel::Hook for Policy<'_> {
             }
         };
         if let Some(bg) = ready_bg
-            && let Ok((slice_opt, usage)) = bg.handle.await
+            && let Ok((Some(slice), usage)) = bg.handle.await
+            && slice.end <= history.len()
         {
-            self.budget.add(usage);
-            if let Some(slice) = slice_opt
-                && slice.end <= history.len()
-            {
-                let tokens_before = context::estimate(history);
-                let state = &mut *self.state.lock().unwrap_or_else(|e| e.into_inner());
-                if state.task == bg.task_at_spawn {
-                    let first = || summary::first_text(&history[state.task]);
-                    let text = (slice.start <= state.task && state.task < slice.end)
-                        .then(|| state.task_text.get_or_insert_with(first).clone());
-                    if let Some(removed) = summary::apply_range_if_shrunk(
-                        history,
-                        slice.start,
-                        slice.end,
-                        text.as_deref(),
-                        &slice.body,
-                    ) {
-                        if state.task >= slice.end {
-                            state.task = state.task.saturating_sub(removed);
-                        } else if state.task >= slice.start {
-                            state.task = slice.start;
-                        }
-                        state.summary_failures = 0;
-                        compacted_now = true;
-                        self.file_cache.clear();
-                        self.host
-                            .event(compacted("summary", tokens_before, history, usage));
+            let tokens_before = context::estimate(history);
+            let state = &mut *self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.task == bg.task_at_spawn && self.budget.record_compaction() {
+                let first = || summary::first_text(&history[state.task]);
+                let text = (slice.start <= state.task && state.task < slice.end)
+                    .then(|| state.task_text.get_or_insert_with(first).clone());
+                if let Some(removed) = summary::apply_range_if_shrunk(
+                    history,
+                    slice.start,
+                    slice.end,
+                    text.as_deref(),
+                    &slice.body,
+                ) {
+                    if state.task >= slice.end {
+                        state.task = state.task.saturating_sub(removed);
+                    } else if state.task >= slice.start {
+                        state.task = slice.start;
                     }
+                    state.summary_failures = 0;
+                    compacted_now = true;
+                    self.file_cache.clear();
+                    self.host
+                        .event(compacted("summary", tokens_before, history, usage));
                 }
             }
         }
@@ -479,6 +489,7 @@ impl octos_kernel::Hook for Policy<'_> {
                 summary_allowed,
             )
         };
+        let over = over && (compacted_now || self.budget.record_compaction());
         let cut = match (self.config.compaction, over && summary_allowed) {
             (Compaction::Summary, true) => summary::cut(history, est_budget),
             _ => None,
@@ -606,7 +617,6 @@ impl octos_kernel::Hook for Policy<'_> {
         }
         context::limit_images(history, state.image_limit);
         if compacted_now {
-            self.budget.record_compaction();
             state.last_actual_prompt = None;
             state.history_rewritten(history);
         } else if self.config.compaction == Compaction::Summary
@@ -616,6 +626,23 @@ impl octos_kernel::Hook for Policy<'_> {
             && est_history >= 32_000
             && est_history >= budget.saturating_mul(7) / 10
             && let Some(bg_cut) = summary::cut(history, budget)
+            && let Some(bg_budget) = octos_kernel::BudgetShare::reserve_with_output(
+                self.budget,
+                4,
+                u64::from(
+                    [
+                        self.config.max_output_tokens_cap,
+                        Some(state.base_model.max_output_tokens),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .filter(|&n| n > 0)
+                    .min()
+                    .unwrap_or(16_384),
+                )
+                .saturating_mul(4),
+                1,
+            )
         {
             // Step 4: Spawn non-blocking 70% background summary compaction so
             // long exploratory turns compact seamlessly without foreground stall.
@@ -654,7 +681,6 @@ impl octos_kernel::Hook for Policy<'_> {
             let task_at_spawn = state.task;
             let cancel = self.cancel.clone();
             let handle = tokio::spawn(async move {
-                let bg_budget = Budget::new(4);
                 summary::write_anti_amnesia(
                     &*provider,
                     &older_snapshot,
@@ -666,7 +692,7 @@ impl octos_kernel::Hook for Policy<'_> {
                         effort: base_model.effort,
                         output_cap,
                     },
-                    &bg_budget,
+                    &bg_budget.child,
                     &cancel,
                 )
                 .await
@@ -763,7 +789,8 @@ impl octos_kernel::Hook for Policy<'_> {
             state.recovered_images = true;
             return Recover::Retry;
         }
-        if state.context_retries < 2 && error.context_overflow() {
+        if state.context_retries < 2 && error.context_overflow() && self.budget.record_compaction()
+        {
             state.context_retries += 1;
             let tokens_before = context::estimate(history);
             let target = state.budget.min(tokens_before).div_ceil(2).max(512);
@@ -819,7 +846,7 @@ impl octos_kernel::Hook for Policy<'_> {
         let cap_exceeded = self.config.max_reasoning_bytes_per_call.is_some_and(|cap| {
             let effective_cap = if state.model.max_output_tokens >= 1024 {
                 let proportional = (state.model.max_output_tokens as usize).saturating_mul(3);
-                cap.min(proportional).max(16 * 1024)
+                cap.min(proportional.max(16 * 1024))
             } else {
                 cap
             };
@@ -829,8 +856,23 @@ impl octos_kernel::Hook for Policy<'_> {
             .config
             .max_reasoning_secs_per_call
             .is_some_and(|secs| started.elapsed() >= std::time::Duration::from_secs(secs));
-        if cap_exceeded || time_exceeded || crate::reasoning::repeating(&mut state.reasoning, text)
-        {
+        let repeated = crate::reasoning::repeating(&mut state.reasoning, text);
+        if cap_exceeded || time_exceeded || repeated {
+            let reason = if repeated {
+                "repeating"
+            } else if cap_exceeded {
+                "max_reasoning_bytes"
+            } else {
+                "max_reasoning_secs"
+            };
+            self.host.event(TurnEvent::Telemetry {
+                data: serde_json::json!({
+                    "phase": "reasoning_stall",
+                    "reason": reason,
+                    "reasoning_bytes": state.reasoning_bytes,
+                    "elapsed_secs": started.elapsed().as_secs(),
+                }),
+            });
             return state.stalled_reasoning(self.host);
         }
         Recover::No
@@ -840,6 +882,14 @@ impl octos_kernel::Hook for Policy<'_> {
         // A non-periodic monologue can also exhaust the entire allowance.
         if reason == StopReason::MaxTokens {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            self.host.event(TurnEvent::Telemetry {
+                data: serde_json::json!({
+                    "phase": "reasoning_stall",
+                    "reason": "max_tokens_reasoning_only",
+                    "reasoning_bytes": state.reasoning_bytes,
+                    "elapsed_secs": state.reasoning_started_at.map(|s| s.elapsed().as_secs()),
+                }),
+            });
             return state.stalled_reasoning(self.host);
         }
         self.on_reply(reason, &[])
@@ -848,12 +898,6 @@ impl octos_kernel::Hook for Policy<'_> {
     /// Other truncated replies get one more try with more room and no reasoning.
     fn on_reply(&self, reason: StopReason, calls: &[ToolCall]) -> Recover {
         let state = &mut *self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if state.recovery_mode == RecoveryMode::Final && !calls.is_empty() {
-            return Recover::Fail((
-                "tool_loop",
-                "The model requested more tools instead of returning a final answer.".into(),
-            ));
-        }
         if let [call] = calls
             && state.repeats.stalled_query(call)
         {
@@ -863,6 +907,27 @@ impl octos_kernel::Hook for Policy<'_> {
                 "Repeated queries returned the same result. Requesting a final answer using the results so far.",
             );
         }
+        if let [call] = calls {
+            let copies = state.repeats.repeated_delivery(call, self.workspace);
+            if copies >= usize::from(super::stall::REPEAT_THRESHOLD) {
+                return state.retry_as(
+                    self.host,
+                    RecoveryMode::Final,
+                    "Several outputs had identical content on inspection. Summarizing the files already saved.",
+                );
+            }
+            if copies > 0 && !state.delivery_nudged {
+                // Let an intentional copy proceed on reconsideration. A changed
+                // payload, failed write or failed inspection never gets here.
+                state.delivery_nudged = true;
+                state.pending_stall_nudge = Some(
+                    "An output was already saved and read back. The proposed call changes only its destination. Reuse the existing output and finish any outstanding work. Make an identical copy only if the user requested it.".into(),
+                );
+                state.loop_nudge_temp = true;
+                return Recover::Retry;
+            }
+        }
+        state.delivery_nudged = false;
         if state.repeats.stalled_batch(calls) {
             state.batch_stall_count = state.batch_stall_count.saturating_add(1);
             if state.batch_stall_count >= 2 {
@@ -903,6 +968,13 @@ impl octos_kernel::Hook for Policy<'_> {
                 reasoning_off: model.effort == Some(Effort::Off),
             });
         };
+        // If no model calls remain in this turn/worker budget, retrying would
+        // immediately fail with `call_budget` and mask the actual truncation.
+        if self.budget.calls.load(Ordering::Acquire) == 0 {
+            said("stop", &state.model, sent);
+            let message = "model output ran out of tokens before completing";
+            return Recover::Fail(("output_truncated", message.into()));
+        }
         // Split MaxTokens Case A: if `fit_output_cap` shrank `max_output_tokens`
         // because history filled most of the context window, compact first and
         // retry once with full output headroom instead of disabling effort early.
@@ -1007,14 +1079,6 @@ impl octos_kernel::Hook for Policy<'_> {
                 "[exec_policy] command blocked by deny rule: `{rule}`"
             )));
         }
-        for ext in self.extensions {
-            if let crate::extensions::BeforeToolAction::Block(reason) = ext.before_tool_call(call) {
-                return Some(Output::error(format!(
-                    "[extension:{}] {reason}",
-                    ext.name()
-                )));
-            }
-        }
         let state = &mut *self.state.lock().unwrap_or_else(|e| e.into_inner());
         let State {
             repeats,
@@ -1025,19 +1089,27 @@ impl octos_kernel::Hook for Policy<'_> {
         repeats.check(call, stop, loop_nudge_temp).map(Into::into)
     }
 
-    fn rewrite_call(&self, call: &ToolCall) -> Option<ToolCall> {
-        let mut current = call.clone();
-        let mut changed = false;
+    fn prepare_call(&self, call: &mut ToolCall) -> Option<Output> {
+        use crate::extensions::BeforeToolAction;
         for ext in self.extensions {
-            if let crate::extensions::BeforeToolAction::Rewrite(new_args) =
-                ext.before_tool_call(&current)
-                && new_args.is_object()
-            {
-                current.arguments = new_args;
-                changed = true;
+            match ext.before_tool_call(call) {
+                BeforeToolAction::Allow => {}
+                BeforeToolAction::Block(reason) => {
+                    return Some(Output::error(format!(
+                        "[extension:{}] {reason}",
+                        ext.name()
+                    )));
+                }
+                BeforeToolAction::Rewrite(args) if args.is_object() => call.arguments = args,
+                BeforeToolAction::Rewrite(_) => {
+                    return Some(Output::error(format!(
+                        "[extension:{}] expected an argument object",
+                        ext.name()
+                    )));
+                }
             }
         }
-        changed.then_some(current)
+        None
     }
 
     fn transform_result(&self, call: &ToolCall, output: &mut Output, executed: bool) {
@@ -1090,27 +1162,25 @@ impl octos_kernel::Hook for Policy<'_> {
         }
     }
 
+    fn on_approval_denied(&self, call: &ToolCall, read_only: bool) {
+        if read_only {
+            return;
+        }
+        {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.recovery_mode = RecoveryMode::Final;
+            state.restore_model();
+        }
+        self.host.event(TurnEvent::Warning {
+            message: format!(
+                "Approval denied for `{}`. Returning a final answer from the information already gathered.",
+                call.name
+            ),
+        });
+    }
+
     fn after_tool_result(&self, call: &ToolCall, output: &Output, executed: bool) {
         if !executed {
-            let denied = output.is_error
-                && output.content.iter().any(|b| {
-                    matches!(
-                        b,
-                        octos_llm::Block::Text { text } if text.contains("tool approval denied")
-                    )
-                });
-            if denied && !tools::read_only(call) {
-                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                state.write_denied = true;
-                state.recovery_mode = RecoveryMode::Final;
-                state.restore_model();
-                self.host.event(TurnEvent::Warning {
-                    message: format!(
-                        "Write/execution approval denied for `{}`. Stopping further searches and returning a final answer from gathered findings.",
-                        call.name
-                    ),
-                });
-            }
             return;
         }
         self.file_tracker

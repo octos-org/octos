@@ -489,8 +489,6 @@ pub(super) fn resolve_cli_primary_route_with(
         settings
     } else if let Some(at) = api_type {
         at.settings()
-    } else if primary_provider_name.eq_ignore_ascii_case("oasp") {
-        ApiType::Oasp.settings()
     } else if primary_provider_name.is_empty() {
         ApiType::Openai.settings()
     } else {
@@ -511,6 +509,7 @@ pub(super) fn resolve_cli_primary_route_with(
     let api_key = resolve_cli_primary_api_key_with(
         primary_provider_name,
         base_url,
+        protocol,
         env_keys,
         cli_api_key,
         stored_primary_key,
@@ -522,6 +521,7 @@ pub(super) fn resolve_cli_primary_route_with(
 pub(super) fn resolve_cli_primary_api_key_with(
     provider: &str,
     base_url: &str,
+    protocol: Protocol,
     env_keys: &[&str],
     cli_api_key: Option<&str>,
     stored_api_key: Option<&str>,
@@ -541,6 +541,17 @@ pub(super) fn resolve_cli_primary_api_key_with(
         return stored_api_key
             .filter(|v| !v.trim().is_empty())
             .map(ToOwned::to_owned);
+    }
+    if protocol == Protocol::Oasp {
+        // Chat and memory use the gateway's bound key, then its own env keys.
+        return stored_api_key
+            .filter(|key| !key.trim().is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                env_keys
+                    .iter()
+                    .find_map(|k| env(k).filter(|v| !v.trim().is_empty()))
+            });
     }
     env("OCTOS_API_KEY")
         .filter(|v| !v.is_empty())

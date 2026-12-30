@@ -21,7 +21,7 @@ use octos_llm::{
 use serde::Serialize;
 pub use tokio_util::sync::CancellationToken;
 
-pub use budget::{Budget, BudgetSnapshot};
+pub use budget::{Budget, BudgetShare, BudgetSnapshot};
 
 /// What a tool hands back to the model.
 pub struct Output {
@@ -317,6 +317,15 @@ pub trait Hook: Send + Sync {
         None
     }
 
+    /// Apply a single pre-call decision. A response stops the call before any
+    /// permission request. All interceptors see the final rewritten arguments.
+    fn prepare_call(&self, call: &mut ToolCall) -> Option<Output> {
+        if let Some(rewritten) = self.rewrite_call(call) {
+            *call = rewritten;
+        }
+        None
+    }
+
     /// Optionally transform a tool's output before it is recorded into history.
     fn transform_result(&self, _call: &ToolCall, _output: &mut Output, _executed: bool) {}
 
@@ -324,6 +333,9 @@ pub trait Hook: Send + Sync {
     async fn permit(&self, _call: &ToolCall, _read_only: bool) -> bool {
         true
     }
+
+    /// An explicit approval decision prevented execution.
+    fn on_approval_denied(&self, _call: &ToolCall, _read_only: bool) {}
 
     /// The tools of a reply are about to run.
     fn before_batch(&self, _calls: &[ToolCall]) {}
@@ -550,15 +562,8 @@ impl Agent<'_> {
                 if cancel.is_cancelled() {
                     return Err(cancelled());
                 }
-                if let Some(rem) = budget.remaining_output_tokens() {
-                    if rem == 0 {
-                        break 'turn "output_token_budget";
-                    }
-                    if options.max_output_tokens > 0 {
-                        options.max_output_tokens = options
-                            .max_output_tokens
-                            .min(u32::try_from(rem).unwrap_or(u32::MAX));
-                    }
+                if !limit_output(budget, &mut options) {
+                    break 'turn "output_token_budget";
                 }
                 if budget
                     .deadline_instant()
@@ -770,23 +775,18 @@ impl Agent<'_> {
                             continue;
                         }
                         Recover::Fail(failure) => return Err(failure),
-                        Recover::No => return Err(("provider_error", error.to_string())),
+                        Recover::No => return Err(provider_failure(error)),
                     },
                 };
-                let text: String = blocks
-                    .iter()
-                    .filter_map(|block| match block {
-                        Block::Text { text } => Some(text.as_str()),
-                        _ => None,
-                    })
-                    .collect();
-                let calls: Vec<ToolCall> = blocks
-                    .iter()
-                    .filter_map(|block| match block {
-                        Block::ToolCall(call) => Some(call.clone()),
-                        _ => None,
-                    })
-                    .collect();
+                let (text, calls) = match self
+                    .model_response(iteration, reason, attempt, pieces, &blocks, reply_only)
+                {
+                    Ok(reply) => reply,
+                    Err(failure) => {
+                        self.reset(&mut streamed);
+                        return Err(failure);
+                    }
+                };
                 let had_reasoning = saw_reasoning
                     || blocks.iter().any(|block| {
                         matches!(
@@ -796,23 +796,6 @@ impl Agent<'_> {
                                 | Block::ResponsesReasoning { .. }
                         )
                     });
-                self.emit(TurnEvent::ModelResponse {
-                    iteration,
-                    reason,
-                    usage: attempt,
-                    tool_calls: calls.len(),
-                    tool_names: calls.iter().map(|call| call.name.clone()).collect(),
-                    first_output_ms: pieces.map(|(first, _)| first),
-                    last_output_ms: pieces.map(|(_, last)| last),
-                });
-                if reason == StopReason::Refused {
-                    let message = if text.trim().is_empty() {
-                        "the model refused the request".into()
-                    } else {
-                        text
-                    };
-                    return Err(("model_refused", message));
-                }
                 let empty = calls.is_empty() && text.trim().is_empty();
                 let recovery = self.recover(|hook| {
                     if empty && had_reasoning {
@@ -909,9 +892,16 @@ impl Agent<'_> {
                 let mut batch_executed_any = false;
                 let mut results = Vec::with_capacity(calls.len());
                 let mut at = 0;
+                let mut deferred_write = None;
                 while at < calls.len() {
                     let skipped = if cancel.is_cancelled() {
                         Some("turn cancelled")
+                    } else if self
+                        .hooks
+                        .iter()
+                        .any(|hook| hook.reply_instructions().is_some())
+                    {
+                        Some("not executed: only a final answer is allowed")
                     } else if input.is_some_and(PendingInput::has_pending) {
                         Some("not executed: new user input arrived before this call")
                     } else {
@@ -919,30 +909,52 @@ impl Agent<'_> {
                     };
                     if let Some(reason) = skipped {
                         for call in &calls[at..] {
-                            results.push(result(call, Output::error(reason)));
+                            let mut output = Output::error(reason);
+                            if let Some(prepared) = deferred_write.take() {
+                                for hook in &self.hooks {
+                                    hook.transform_result(&prepared, &mut output, false);
+                                }
+                                for hook in &self.hooks {
+                                    hook.after_tool_result(&prepared, &output, false);
+                                }
+                            }
+                            results.push(result(call, output));
                         }
                         break;
                     }
-                    // Neighbouring calls that only read run together.
-                    let is_read_slice = reads(&calls[at]);
-                    let end = if is_read_slice {
-                        (at + 1..calls.len())
-                            .find(|&i| !reads(&calls[i]))
-                            .unwrap_or(calls.len())
-                    } else {
-                        at + 1
-                    };
-                    let batch = calls[at..end].iter().map(|orig_call| {
-                        let mut effective = orig_call.clone();
-                        for hook in &self.hooks {
-                            if let Some(rewritten) = hook.rewrite_call(&effective) {
-                                effective = rewritten;
-                            }
+                    // An extension can change a read-only command into a write.
+                    // Keep that decision for the next slice without invoking it twice.
+                    let mut prepared = Vec::new();
+                    for original in &calls[at..] {
+                        if !prepared.is_empty() && !reads(original) {
+                            break;
                         }
-                        let answered = self
+                        if let Some(write) = deferred_write.take() {
+                            prepared.push((write, None));
+                            break;
+                        }
+                        let mut effective = original.clone();
+                        let blocked = self
                             .hooks
                             .iter()
-                            .find_map(|hook| hook.intercept(&effective));
+                            .find_map(|h| h.prepare_call(&mut effective));
+                        let read_only = reads(&effective);
+                        if !read_only && blocked.is_none() && !prepared.is_empty() {
+                            deferred_write = Some(effective);
+                            break;
+                        }
+                        prepared.push((effective, blocked));
+                        if !read_only {
+                            break;
+                        }
+                    }
+                    let end = at + prepared.len();
+                    let batch = prepared.into_iter().map(|(effective, blocked)| {
+                        let answered = blocked.or_else(|| {
+                            self.hooks
+                                .iter()
+                                .find_map(|hook| hook.intercept(&effective))
+                        });
                         async move {
                             let (mut output, executed) = match answered {
                                 Some(output) => (output, false),
@@ -951,12 +963,12 @@ impl Agent<'_> {
                             for hook in &self.hooks {
                                 hook.transform_result(&effective, &mut output, executed);
                             }
-                            (output, executed)
+                            (effective, output, executed)
                         }
                     });
                     let outputs = futures::future::join_all(batch).await;
-                    for (call, (output, executed)) in calls[at..end].iter().zip(outputs) {
-                        let mutates = owner(call).is_some_and(|t| t.mutates_state(call));
+                    for (original, (call, output, executed)) in calls[at..end].iter().zip(outputs) {
+                        let mutates = owner(&call).is_some_and(|t| t.mutates_state(&call));
                         if executed {
                             tools_run += 1;
                             batch_executed_any = true;
@@ -965,9 +977,9 @@ impl Agent<'_> {
                             }
                         }
                         for hook in &self.hooks {
-                            hook.after_tool_result(call, &output, executed);
+                            hook.after_tool_result(&call, &output, executed);
                         }
-                        results.push(result(call, output));
+                        results.push(result(original, output));
                     }
                     at = end;
                 }
@@ -988,7 +1000,7 @@ impl Agent<'_> {
                 }
             };
             let reason = exhausted_reason;
-            if iteration > 0 && !cancel.is_cancelled() {
+            if iteration > 0 && !cancel.is_cancelled() && budget.take_wrap_up() {
                 match self
                     .final_grounded_wrap_up(
                         history,
@@ -1099,6 +1111,9 @@ impl Agent<'_> {
         let mut req_messages = history.clone();
         req_messages.push(Message::text(Role::User, wrap_up));
         let mut final_options = options.clone();
+        if !limit_output(budget, &mut final_options) {
+            return WrapUpOutcome::Unavailable;
+        }
         if final_options.effort.is_some() {
             final_options.effort = Some(octos_llm::Effort::Off);
         }
@@ -1172,33 +1187,21 @@ impl Agent<'_> {
         drop(stream);
         Budget::credit_partial_output(&mut attempt, attempt_streamed_bytes);
         budget.add(attempt);
-        let Ok((stop_reason, blocks)) = resolved else {
-            return WrapUpOutcome::Unavailable;
+        let (stop_reason, blocks) = match resolved {
+            Ok(reply) => reply,
+            Err(error) => {
+                self.reset(&mut streamed);
+                return WrapUpOutcome::Failed(provider_failure(error));
+            }
         };
-        let text: String = blocks
-            .iter()
-            .filter_map(|b| match b {
-                Block::Text { text } => Some(text.as_str()),
-                _ => None,
-            })
-            .collect();
-        self.emit(TurnEvent::ModelResponse {
-            iteration: iteration + 1,
-            reason: stop_reason,
-            usage: attempt,
-            tool_calls: 0,
-            tool_names: Vec::new(),
-            first_output_ms: pieces.map(|(f, _)| f),
-            last_output_ms: pieces.map(|(_, l)| l),
-        });
-        if stop_reason == StopReason::Refused {
-            let msg = if text.trim().is_empty() {
-                "the model refused the wrap-up request".into()
-            } else {
-                text
+        let text =
+            match self.model_response(iteration + 1, stop_reason, attempt, pieces, &blocks, true) {
+                Ok((text, _)) => text,
+                Err(failure) => {
+                    self.reset(&mut streamed);
+                    return WrapUpOutcome::Failed(failure);
+                }
             };
-            return WrapUpOutcome::Failed(("model_refused", msg));
-        }
         if stop_reason == StopReason::MaxTokens {
             return WrapUpOutcome::Failed((
                 "output_truncated",
@@ -1229,6 +1232,55 @@ impl Agent<'_> {
             let _ = input.finish_if_empty();
         }
         WrapUpOutcome::Completed(text)
+    }
+
+    /// A retained OASP prefix may still advertise tools during a final answer.
+    /// Report what the model returned before rejecting any unpaired calls.
+    fn model_response(
+        &self,
+        iteration: usize,
+        reason: StopReason,
+        usage: Usage,
+        pieces: Option<(u64, u64)>,
+        blocks: &[Block],
+        reply_only: bool,
+    ) -> Result<(String, Vec<ToolCall>), Failure> {
+        let mut text = String::new();
+        let mut calls = Vec::new();
+        for block in blocks {
+            match block {
+                Block::Text { text: part } => text.push_str(part),
+                Block::ToolCall(call) => calls.push(call.clone()),
+                _ => {}
+            }
+        }
+        self.emit(TurnEvent::ModelResponse {
+            iteration,
+            reason,
+            usage,
+            tool_calls: calls.len(),
+            tool_names: calls.iter().map(|call| call.name.clone()).collect(),
+            first_output_ms: pieces.map(|(first, _)| first),
+            last_output_ms: pieces.map(|(_, last)| last),
+        });
+        if reason == StopReason::Refused {
+            let message = if text.trim().is_empty() {
+                "the model refused the request".into()
+            } else {
+                text
+            };
+            return Err(("model_refused", message));
+        }
+        if reply_only && (reason == StopReason::ToolUse || !calls.is_empty()) {
+            if reason == StopReason::MaxTokens {
+                return Err(("output_truncated", "final tool call was truncated".into()));
+            }
+            return Err((
+                "tool_loop",
+                "The model requested more tools instead of returning a final answer.".into(),
+            ));
+        }
+        Ok((text, calls))
     }
 
     fn emit(&self, event: TurnEvent) {
@@ -1269,8 +1321,12 @@ impl Agent<'_> {
             )
         } else if let Some(tools) = tools {
             let run = async {
+                let read_only = tools.read_only(call);
                 for hook in &self.hooks {
-                    if !hook.permit(call, tools.read_only(call)).await {
+                    if !hook.permit(call, read_only).await {
+                        for listener in &self.hooks {
+                            listener.on_approval_denied(call, read_only);
+                        }
                         return (Output::error("tool approval denied"), false);
                     }
                 }
@@ -1300,6 +1356,28 @@ fn result(call: &ToolCall, output: Output) -> Block {
         content: output.content,
         is_error: output.is_error,
     }
+}
+
+fn limit_output(budget: &Budget, options: &mut Options) -> bool {
+    if let Some(remaining) = budget.remaining_output_tokens() {
+        let limit = u32::try_from(remaining).unwrap_or(u32::MAX);
+        if limit == 0 {
+            return false;
+        }
+        if options.max_output_tokens == 0 || options.max_output_tokens > limit {
+            options.max_output_tokens = limit;
+        }
+    }
+    true
+}
+
+fn provider_failure(error: Error) -> Failure {
+    let code = match error {
+        Error::StreamIdle => "stream_idle",
+        Error::StreamAborted(_) => "stream_aborted",
+        _ => "provider_error",
+    };
+    (code, error.to_string())
 }
 
 fn cancelled() -> Failure {

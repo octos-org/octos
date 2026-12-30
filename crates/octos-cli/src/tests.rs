@@ -1,4 +1,49 @@
 #[test]
+fn oasp_prefers_the_bound_key_and_never_uses_openai_or_global_keys() {
+    let mut route = octos_store::LlmRouteSecret {
+        config: octos_ui_protocol::LlmRouteConfig {
+            id: "route".into(),
+            profile_id: "local".into(),
+            provider: "oasp".into(),
+            label: "OASP".into(),
+            base_url: "wss://gateway.example/v1/oasp/ws".into(),
+            api_key_masked: None,
+            has_api_key: true,
+            models: vec![],
+            is_default: true,
+        },
+        api_key: Some("bound".into()),
+    };
+    let all_keys = |key: &str| Some(key.to_string());
+    let (_, _, key) =
+        resolve_cli_primary_route_with(None, None, None, None, Some(&route), all_keys).unwrap();
+    assert_eq!(key.as_deref(), Some("bound"));
+    let (_, _, key) =
+        resolve_cli_primary_route_with(None, None, None, Some("override"), Some(&route), all_keys)
+            .unwrap();
+    assert_eq!(key.as_deref(), Some("override"));
+
+    route.api_key = None;
+    route.config.has_api_key = false;
+    for (api, provider) in [
+        (None, None),
+        (Some(ApiType::Oasp), None),
+        (None, Some("oasp")),
+    ] {
+        let (_, _, key) =
+            resolve_cli_primary_route_with(api, provider, None, None, Some(&route), all_keys)
+                .unwrap();
+        assert_eq!(key.as_deref(), Some("OASP_API_KEY"));
+        let (_, _, key) =
+            resolve_cli_primary_route_with(api, provider, None, None, Some(&route), |k| {
+                matches!(k, "OPENAI_API_KEY" | "OCTOS_API_KEY").then(|| k.into())
+            })
+            .unwrap();
+        assert_eq!(key, None);
+    }
+}
+
+#[test]
 fn cli_primary_route_rejects_conflicting_api_type_and_blocks_cross_target_stored_key() {
     let env = |k: &str| -> Option<String> {
         match k {
@@ -86,6 +131,7 @@ fn cli_primary_and_fallback_dedicated_providers_enforce_default_url_and_keys() {
         resolve_cli_primary_api_key_with(
             "gaac-oasp",
             "wss://infer.gaac.cloud/v1/oasp/ws",
+            Protocol::Oasp,
             &["GAAC_API_KEY"],
             None,
             None,
@@ -99,6 +145,7 @@ fn cli_primary_and_fallback_dedicated_providers_enforce_default_url_and_keys() {
         resolve_cli_primary_api_key_with(
             "gaac",
             "https://evil.example.com/v1",
+            Protocol::OpenAi,
             &["GAAC_API_KEY"],
             None,
             None,
@@ -111,6 +158,7 @@ fn cli_primary_and_fallback_dedicated_providers_enforce_default_url_and_keys() {
         resolve_cli_primary_api_key_with(
             "gaac",
             "https://custom.example.com/v1",
+            Protocol::OpenAi,
             &["GAAC_API_KEY"],
             Some("cli-explicit-key"),
             None,

@@ -514,12 +514,9 @@ impl SessionControl for OaspProvider {
         Box::pin(async move {
             let server_ctx = match id {
                 Some(req_id) => {
-                    // Accept either a logical context id (`ctx-1`) or an already-known
-                    // server context id (`ctx_481`); never widen a scoped query to `None`.
-                    let resolved = self.server(req_id).or_else(|| {
-                        let (allowed, recorded) = self.session_anchors_for_server(req_id);
-                        (!recorded.is_empty() || allowed.len() > 1).then(|| req_id.to_string())
-                    });
+                    let resolved = self
+                        .server(req_id)
+                        .or_else(|| self.logical_context_id(req_id).map(|_| req_id.to_owned()));
                     match resolved {
                         Some(cid) => Some(cid),
                         None => return Ok(Vec::new()),

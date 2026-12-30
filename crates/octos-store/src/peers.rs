@@ -406,7 +406,7 @@ impl Store {
                 Some(v) => v.map(str::to_owned),
                 None => cur.last_error,
             };
-            conn.execute(
+            let changed = conn.execute(
                 "UPDATE peers
                  SET status = ?1, last_summary = ?2, last_error = ?3, updated_at_ms = ?4
                  WHERE slug = ?5 AND status = ?6",
@@ -419,6 +419,9 @@ impl Store {
                     expected.as_str()
                 ],
             )?;
+            if changed == 0 {
+                return Ok(None);
+            }
         }
         self.get_peer(slug)
     }

@@ -1,6 +1,6 @@
 use std::{
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, atomic::AtomicBool},
     time::Duration,
 };
 
@@ -115,6 +115,9 @@ pub struct AgentConfig {
     /// Optional domain allowlist enabling controlled outbound HTTP/HTTPS inside sandboxed
     /// commands through a local loopback SSRF-checked proxy (`OCTOS_SANDBOX_NET_ALLOW`).
     pub sandbox_network_allowlist: Vec<String>,
+    /// Optional OCI container sandbox configuration (`OCTOS_SANDBOX_BACKEND=container`),
+    /// isolating `exec_command` inside per-tenant Kiri/Docker/Kata/gVisor containers.
+    pub container_sandbox: Option<crate::container::ContainerSandboxConfig>,
     /// Optional command-prefix execution policy (`allow_prefixes` / `deny_prefixes`).
     /// Also merged automatically with `<workspace>/.octos/exec_policy.json`.
     pub exec_policy: crate::exec_policy::ExecPolicyRules,
@@ -125,13 +128,13 @@ pub struct AgentConfig {
     pub max_turn_output_tokens: Option<u64>,
     /// Maximum compactions permitted within a single turn before graceful wrap-up.
     pub max_compactions_per_turn: Option<usize>,
-    /// Maximum uninterrupted reasoning bytes allowed per model call before emitting
-    /// visible text or a tool call (`OCTOS_MAX_REASONING_BYTES`, default 48 KiB).
-    /// Bounds non-periodic reasoning monologues alongside periodic repetition detection.
+    /// Optional cap on uninterrupted reasoning bytes per model call before emitting
+    /// visible text or a tool call (`OCTOS_MAX_REASONING_BYTES`, unset by default).
+    /// By default, model reasoning is governed by `max_output_tokens`, `effort`,
+    /// periodic repetition detection, and turn-level budgets rather than a fixed byte cap.
     pub max_reasoning_bytes_per_call: Option<usize>,
-    /// Maximum uninterrupted wall-clock seconds spent in reasoning before emitting
-    /// visible text or a tool call (`OCTOS_MAX_REASONING_SECS`, default 180s).
-    /// Bounds runaway reasoning on lower-throughput clusters as well as fast ones.
+    /// Optional cap on uninterrupted wall-clock seconds spent in reasoning before emitting
+    /// visible text or a tool call (`OCTOS_MAX_REASONING_SECS`, unset by default).
     pub max_reasoning_secs_per_call: Option<u64>,
 }
 
@@ -143,6 +146,20 @@ pub enum Compaction {
     /// The model writes an anti-amnesia summary of the older part; see `summary`.
     #[default]
     Summary,
+}
+
+impl AgentConfig {
+    /// A role may choose its effort unless the parent has disabled reasoning,
+    /// including after recovery from an interrupted or truncated request.
+    pub(crate) fn worker_model(&self, effort: Option<Effort>, reasoning_off: bool) -> Options {
+        let mut model = self.model.clone();
+        model.effort = if reasoning_off {
+            Some(Effort::Off)
+        } else {
+            effort.or(model.effort)
+        };
+        model
+    }
 }
 
 impl Default for AgentConfig {
@@ -180,18 +197,19 @@ impl Default for AgentConfig {
                 .filter(|&n| n > 0),
             max_output_tokens_cap: None,
             sandbox_network_allowlist: crate::exec::net_proxy::allowlist_from_env(),
+            container_sandbox: crate::container::ContainerSandboxConfig::from_env(),
             exec_policy: crate::exec_policy::ExecPolicyRules::default(),
             max_read_only_calls: Some(40),
             max_turn_output_tokens: Some(524_288),
             max_compactions_per_turn: Some(12),
-            max_reasoning_bytes_per_call: match std::env::var("OCTOS_MAX_REASONING_BYTES") {
-                Ok(raw) => raw.trim().parse::<usize>().ok().filter(|&n| n > 0),
-                Err(_) => Some(48 * 1024),
-            },
-            max_reasoning_secs_per_call: match std::env::var("OCTOS_MAX_REASONING_SECS") {
-                Ok(raw) => raw.trim().parse::<u64>().ok().filter(|&n| n > 0),
-                Err(_) => Some(180),
-            },
+            max_reasoning_bytes_per_call: std::env::var("OCTOS_MAX_REASONING_BYTES")
+                .ok()
+                .and_then(|raw| raw.trim().parse::<usize>().ok())
+                .filter(|&n| n > 0),
+            max_reasoning_secs_per_call: std::env::var("OCTOS_MAX_REASONING_SECS")
+                .ok()
+                .and_then(|raw| raw.trim().parse::<u64>().ok())
+                .filter(|&n| n > 0),
         }
     }
 }
@@ -463,8 +481,7 @@ impl Session {
     /// Replace model-visible messages and retire any provider context built
     /// from the old messages. Workspace and running commands stay attached.
     pub fn replace_history(&mut self, history: Vec<Message>) {
-        self.context = None;
-        self.pending_snapshot = None;
+        self.invalidate_context();
         self.file_cache.clear();
         let mut tracker = self.file_tracker.lock().unwrap_or_else(|e| e.into_inner());
         *tracker = crate::context_aging::FileTracker::default();
@@ -486,9 +503,14 @@ impl Session {
             return false;
         }
         self.instructions = next;
+        self.invalidate_context();
+        true
+    }
+
+    /// Retire the provider prefix without interrupting commands or losing history.
+    pub fn invalidate_context(&mut self) {
         self.context = None;
         self.pending_snapshot = None;
-        true
     }
 
     pub fn history(&self) -> &[Message] {
@@ -535,6 +557,47 @@ impl Agent {
             board: None,
             subagent_model_resolver: None,
         }
+    }
+
+    /// Run group creation and termination in the same task. The kernel can
+    /// drop a tool during an RPC, approval, or worker turn. Dropping its sender
+    /// must still cancel the group, even if the create reply arrives later.
+    pub(crate) async fn start_work_group(
+        &self,
+        spec: octos_llm::WorkGroupSpec,
+    ) -> (
+        Option<String>,
+        impl FnOnce(Option<&'static str>) -> futures::future::BoxFuture<'static, ()>,
+    ) {
+        let (created, ready) = tokio::sync::oneshot::channel();
+        let (finish, decision) = tokio::sync::oneshot::channel::<Option<&'static str>>();
+        let task = self.config.contexts.then(|| {
+            let provider = self.provider.clone();
+            tokio::spawn(async move {
+                let Some(control) = provider.control() else {
+                    return;
+                };
+                let Ok(Some(id)) = control.create_work_group_with_spec(spec).await else {
+                    return;
+                };
+                let _ = created.send(id.clone());
+                let close = match decision.await {
+                    Ok(None) => control.seal_work_group(&id),
+                    Ok(reason) => control.cancel_work_group(&id, reason),
+                    Err(_) => control.cancel_work_group(&id, Some("turn cancelled")),
+                };
+                let _ = tokio::time::timeout(Duration::from_secs(5), close).await;
+            })
+        });
+        let group_id = ready.await.ok();
+        (group_id, move |reason| {
+            let _ = finish.send(reason);
+            Box::pin(async move {
+                if let Some(task) = task {
+                    let _ = task.await;
+                }
+            })
+        })
     }
 
     pub fn with_extension(mut self, ext: Arc<dyn crate::extensions::AgentExtension>) -> Self {
@@ -601,6 +664,7 @@ impl Agent {
         hook: &dyn Hook,
         cancel: &CancellationToken,
     ) -> Result<TurnResult, TurnError> {
+        let start_history_len = session.history.len();
         let budget = Budget::new(self.config.max_model_calls)
             .with_read_only_limit(self.config.max_read_only_calls)
             .with_max_output_tokens(self.config.max_turn_output_tokens)
@@ -612,8 +676,36 @@ impl Agent {
         // Reap any turn-scoped foreground commands (including auto-yielded ones) on both
         // normal completion and cancellation; explicit `background=true` daemons survive.
         session.commands.stop_foreground_and_wait().await;
-        // Another turn may follow after a while.
-        if let (true, Some(context)) = (self.config.keep_between_turns, &session.context) {
+        if let Err((code, _)) = &result {
+            // Keep session history structurally valid after a failed or interrupted turn:
+            // - If the turn failed before any assistant/tool step was committed, drop the
+            //   unanswered user turn so follow-ups do not stack consecutive User messages.
+            // - If tool rounds ran and left a trailing User(ToolResult) or steered User
+            //   message, close the turn with a concise Assistant boundary marker while
+            //   keeping all paired ToolCall/ToolResult history intact.
+            // Retire any server-side KV continuation context so the next turn does not
+            // replay against a stale or mismatched prefix.
+            if session.history.len() == start_history_len + 1
+                && session
+                    .history
+                    .last()
+                    .is_some_and(|m| m.role == octos_llm::Role::User)
+            {
+                session.history.truncate(start_history_len);
+            } else if session.history.len() > start_history_len
+                && session
+                    .history
+                    .last()
+                    .is_some_and(|m| m.role == octos_llm::Role::User)
+            {
+                session.history.push(octos_llm::Message::text(
+                    octos_llm::Role::Assistant,
+                    format!("[Previous turn stopped before final response: {code}]"),
+                ));
+            }
+            session.invalidate_context();
+        } else if let (true, Some(context)) = (self.config.keep_between_turns, &session.context) {
+            // Another turn may follow after a while.
             context.tell(Told::Idle);
         }
         let usage = budget.usage();
@@ -730,7 +822,9 @@ impl Agent {
                     .clone(),
             }))
         });
+        let reasoning_off = AtomicBool::default();
         let subagent = (!subagent_specs.is_empty()).then(|| Subagent {
+            reasoning_off: &reasoning_off,
             specs: subagent_specs,
             agent: self,
             workspace: workspace.root(),
@@ -751,6 +845,8 @@ impl Agent {
             .filter(|&allowed| allowed)
             .map(|_| workflow::WorkflowRunner {
                 spec: tools::workflow_run_spec(&driver_infos),
+                drivers: driver_infos,
+                reasoning_off: &reasoning_off,
                 reply_only: Default::default(),
                 agent: self,
                 workspace: workspace.root(),
@@ -919,6 +1015,7 @@ impl Agent {
             crate::exec_policy::ExecPolicyRules::load(workspace.root(), None);
         effective_exec_policy.merge(self.config.exec_policy.clone());
         let policy = Policy {
+            reasoning_off: &reasoning_off,
             config: &self.config,
             host: hook,
             workspace: workspace.root(),
@@ -963,12 +1060,15 @@ impl Agent {
             context: context.as_ref().map(|context| context.id.clone()),
         };
         let result = kernel.run_blocks(history, blocks, cancel, budget).await;
-        *fork_points = policy
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .fork_points
-            .clone();
+        let pending = {
+            let mut state = policy.state.lock().unwrap_or_else(|e| e.into_inner());
+            *fork_points = std::mem::take(&mut state.fork_points);
+            state.bg_summary.take()
+        };
+        if let Some(bg) = pending {
+            bg.handle.abort();
+            let _ = bg.handle.await;
+        }
         result
     }
 }
@@ -1077,6 +1177,7 @@ impl Tools for Builtin<'_> {
             self.config.sandbox,
             self.config.unrestricted_host,
             &self.config.sandbox_network_allowlist,
+            self.config.container_sandbox.as_ref(),
             images,
             Some(self.file_cache.clone()),
         );

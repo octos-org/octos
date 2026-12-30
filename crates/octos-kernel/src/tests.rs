@@ -673,3 +673,98 @@ fn child_budget_inherits_all_parent_dimensions() {
     });
     assert!(parent.derive_child(5).is_none());
 }
+
+#[test]
+fn workers_cannot_wrap_up_outside_their_share() {
+    let parent = Budget::new(5).with_max_output_tokens(Some(2));
+    let worker = BudgetShare::reserve(&parent, 1).unwrap();
+    assert_eq!(worker.child.remaining_output_tokens(), Some(1));
+    assert_eq!(parent.remaining_output_tokens(), Some(1));
+    assert!(BudgetShare::reserve(&parent, 2).is_none());
+    assert!(worker.child.take_wrap_up());
+    assert!(!worker.child.take_wrap_up());
+    worker.child.add(Usage {
+        output_tokens: 1,
+        ..Usage::default()
+    });
+    drop(worker);
+    assert_eq!(parent.snapshot().calls_remaining, 4);
+    assert_eq!(parent.remaining_output_tokens(), Some(1));
+    assert!(parent.take_wrap_up());
+    parent.add(Usage {
+        output_tokens: 1,
+        ..Usage::default()
+    });
+    assert!(!parent.take_wrap_up());
+}
+
+#[test]
+fn concurrent_workers_return_unused_capacity_once() {
+    let parent = Budget::new(9)
+        .with_max_output_tokens(Some(900))
+        .with_max_compactions(Some(1));
+    let barrier = std::sync::Barrier::new(8);
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..8)
+            .map(|_| {
+                scope.spawn(|| {
+                    let share = BudgetShare::reserve(&parent, 1);
+                    barrier.wait();
+                    let share = share.unwrap();
+                    let compacted = share.child.record_compaction();
+                    assert_eq!(share.child.remaining_output_tokens(), Some(100));
+                    assert!(share.child.take_call());
+                    share.child.add(Usage {
+                        output_tokens: 25,
+                        ..Usage::default()
+                    });
+                    compacted
+                })
+            })
+            .collect();
+        let count = workers
+            .into_iter()
+            .map(|t| usize::from(t.join().unwrap()))
+            .sum::<usize>();
+        assert_eq!(count, 1);
+    });
+    assert_eq!(parent.snapshot().calls_remaining, 1);
+    assert_eq!(parent.remaining_output_tokens(), Some(700));
+    assert_eq!(parent.usage().output_tokens, 200);
+}
+
+#[test]
+fn reserve_with_output_gives_single_call_workers_full_headroom_and_splits_tight_budget() {
+    // Realistic turn budget: 512 max calls, 524,288 output tokens, 5 concurrent single-call
+    // map workers requesting 65,536 tokens each must NOT be starved to 524,288 / 512 = 1,024.
+    let parent = Budget::new(512).with_max_output_tokens(Some(524_288));
+    let mut shares = Vec::new();
+    for slot in (1..=5).rev() {
+        let share = BudgetShare::reserve_with_output(&parent, 1, 65_536, slot).unwrap();
+        assert_eq!(share.child.remaining_output_tokens(), Some(65_536));
+        shares.push(share);
+    }
+    assert_eq!(parent.remaining_output_tokens(), Some(524_288 - 5 * 65_536));
+    for share in &shares {
+        share.child.add(Usage {
+            output_tokens: 2_500,
+            ..Usage::default()
+        });
+    }
+    drop(shares);
+    assert_eq!(parent.remaining_output_tokens(), Some(524_288 - 12_500));
+    assert_eq!(parent.usage().output_tokens, 12_500);
+
+    // Tight budget: 5 concurrent workers + parent split 20,000 tokens evenly without overdraft.
+    let tight = Budget::new(512).with_max_output_tokens(Some(20_000));
+    let mut tight_shares = Vec::new();
+    for slot in (1..=5).rev() {
+        let share = BudgetShare::reserve_with_output(&tight, 1, 65_536, slot).unwrap();
+        let alloc = share.child.remaining_output_tokens().unwrap();
+        assert!((3_333..=3_334).contains(&alloc), "unexpected alloc {alloc}");
+        tight_shares.push(share);
+    }
+    assert_eq!(tight.remaining_output_tokens(), Some(3_334));
+    drop(tight_shares);
+    assert_eq!(tight.remaining_output_tokens(), Some(20_000));
+}

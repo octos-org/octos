@@ -203,19 +203,32 @@ async fn write_with_system(
     let (mut length, ceiling) = summary_limits(window, budget, output_cap.unwrap_or_default());
     let mut used = Usage::default();
     for last in [false, true] {
-        let take = |calls: usize| (calls >= 2).then(|| calls - 1);
-        if spent.calls.fetch_update(Relaxed, Relaxed, take).is_err() {
-            break;
+        if let Some(left) = spent.remaining_output_tokens() {
+            let room = left.saturating_sub(used.output_tokens);
+            if room == 0 {
+                break;
+            }
+            length = length.min(u32::try_from(room).unwrap_or(u32::MAX));
         }
-        // The summary request has to fit the window like any other.
-        let fixed = length as usize + context::estimate_text(system_prompt) + 1000;
+        // Give the model a writing target below the hard stop. A truncated
+        // summary cannot stand in for any part of the transcript.
+        let system = format!(
+            "{system_prompt}\nKeep the summary much shorter than the source. \
+             Use at most {} tokens. Omit empty sections and code listings.",
+            length.div_ceil(2)
+        );
+        let fixed = length as usize + context::estimate_text(&system) + 1000;
         let (rendered, covered_start) =
             transcript_with_coverage(older, window.saturating_sub(fixed));
         if rendered.trim().is_empty() || covered_start >= older.len() {
             break;
         }
+        let take = |calls: usize| calls.checked_sub(1).filter(|left| *left > 0);
+        if spent.calls.fetch_update(Relaxed, Relaxed, take).is_err() {
+            break;
+        }
         let request = Request {
-            system: system_prompt.into(),
+            system,
             messages: vec![Message::text(Role::User, rendered)],
             tools: Vec::new(),
             options: Options {

@@ -90,15 +90,22 @@ impl SessionHub {
 
     // Hold this only during admission or a session mutation. Disk I/O and
     // branch summarization must not block admission in unrelated sessions.
-    fn try_write_session(&self, id: &str) -> Result<tokio::sync::OwnedMutexGuard<()>, String> {
+    pub(crate) fn session_writer(&self, id: &str) -> Arc<tokio::sync::Mutex<()>> {
         let mut writes = self.writes.lock().unwrap_or_else(|e| e.into_inner());
         writes.retain(|_, lock| lock.strong_count() > 0);
-        let lock = writes.get(id).and_then(Weak::upgrade).unwrap_or_else(|| {
+        writes.get(id).and_then(Weak::upgrade).unwrap_or_else(|| {
             let lock = Arc::new(tokio::sync::Mutex::new(()));
             writes.insert(id.to_owned(), Arc::downgrade(&lock));
             lock
-        });
-        lock.try_lock_owned()
+        })
+    }
+
+    pub(crate) fn try_write_session(
+        &self,
+        id: &str,
+    ) -> Result<tokio::sync::OwnedMutexGuard<()>, String> {
+        self.session_writer(id)
+            .try_lock_owned()
             .map_err(|_| "session is being updated".into())
     }
 

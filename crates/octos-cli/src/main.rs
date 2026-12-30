@@ -126,11 +126,7 @@ impl ApiType {
                 "https://aiplatform.googleapis.com",
                 &["VERTEX_SA_JSON", "GOOGLE_APPLICATION_CREDENTIALS"],
             ),
-            Self::Oasp => (
-                Protocol::Oasp,
-                "ws://127.0.0.1:8000/v1/oasp/ws",
-                &["OASP_API_KEY", "OPENAI_API_KEY"],
-            ),
+            Self::Oasp => parse_protocol("oasp"),
         }
     }
 }

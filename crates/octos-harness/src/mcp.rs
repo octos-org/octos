@@ -99,6 +99,9 @@ fn sanitize_tool_name(raw: &str) -> String {
 }
 
 impl McpManager {
+    /// Allow the same startup time for a cold stdio probe and a real turn.
+    pub const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(25);
+
     pub async fn connect(&mut self, name: &str, config: McpConfig) -> Result<usize> {
         self.connect_with_policy(name, config, allow_local_mcp())
             .await
@@ -111,7 +114,7 @@ impl McpManager {
         allow_private: bool,
     ) -> Result<usize> {
         let saved_config = config.clone();
-        let client = tokio::time::timeout(Duration::from_secs(25), async {
+        let client = tokio::time::timeout(Self::INITIALIZE_TIMEOUT, async {
             let client = match config {
                 McpConfig::Stdio {
                     command,
@@ -261,28 +264,15 @@ impl McpManager {
         Ok(cloned)
     }
 
-    /// Return `(server_name, local_driver_tool_name, tool_prefix)` for every connected server
-    /// that exposes the generic `workflow_driver` MCP tool.
-    pub(crate) fn workflow_drivers(&self) -> Vec<(String, String, String)> {
-        self.tools
-            .iter()
-            .filter(|(_, tool)| tool.remote_name == "workflow_driver")
-            .map(|(local_name, tool)| {
-                let prefix = sanitize_tool_name(&format!("mcp__{}__", tool.server_name));
-                (tool.server_name.clone(), local_name.clone(), prefix)
-            })
-            .collect()
-    }
-
     /// Return structured workflow metadata (`server`, advertised `workflow` enum values,
     /// and tool description) for each connected `workflow_driver` MCP server so `workflow_run`
     /// advertises real driver capabilities without hardcoding domain workflow names.
     pub(crate) fn workflow_driver_infos(&self) -> Vec<crate::tools::WorkflowDriverInfo> {
         let mut infos: Vec<crate::tools::WorkflowDriverInfo> = self
             .tools
-            .values()
-            .filter(|tool| tool.remote_name == "workflow_driver")
-            .map(|tool| {
+            .iter()
+            .filter(|(_, tool)| tool.remote_name == "workflow_driver")
+            .map(|(name, tool)| {
                 let workflows = tool
                     .spec
                     .parameters
@@ -297,8 +287,18 @@ impl McpManager {
                     .unwrap_or_default();
                 crate::tools::WorkflowDriverInfo {
                     server: tool.server_name.clone(),
+                    tool: name.clone(),
+                    prefix: sanitize_tool_name(&format!("mcp__{}__", tool.server_name)),
                     workflows,
                     description: tool.spec.description.clone(),
+                    input_description: tool
+                        .spec
+                        .parameters
+                        .pointer("/properties/input/description")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| truncate_tool_description(s, MAX_TOOL_DESCRIPTION_BYTES)),
                 }
             })
             .collect();

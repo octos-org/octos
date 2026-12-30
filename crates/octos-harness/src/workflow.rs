@@ -85,6 +85,7 @@ struct DriverJob {
 
 pub(crate) struct WorkflowRunner<'a> {
     pub(crate) spec: ToolSpec,
+    pub(crate) drivers: Vec<tools::WorkflowDriverInfo>,
     pub(crate) reply_only: AtomicBool,
     pub(crate) agent: &'a Agent,
     pub(crate) workspace: &'a Path,
@@ -92,20 +93,25 @@ pub(crate) struct WorkflowRunner<'a> {
     pub(crate) instructions: &'a str,
     pub(crate) host: &'a dyn Hook,
     pub(crate) budget: &'a Budget,
+    pub(crate) reasoning_off: &'a AtomicBool,
 }
 
 impl octos_kernel::Hook for WorkflowRunner<'_> {
     fn reply_instructions(&self) -> Option<&str> {
         self.reply_only.load(Ordering::Relaxed).then_some(
-            "The workflow you chose to complete this request has returned its final result. \
-             Write your final response to the user now in their language. Use the result above \
-             as data. Include the main findings, any saved deliverable paths and relevant limitations. \
-             This is a text response only. Do not call or describe calls to tools."
+            "Finish with a text response in the user's language using the workflow result. \
+             If blocked, explain the reason, what remains unfinished and what is needed. \
+             Only report deliverables confirmed by successful finalization. Include relevant findings \
+             and limitations. Do not call tools."
         )
     }
 
     fn on_input(&self, _text: &str) {
         self.reply_only.store(false, Ordering::Relaxed);
+    }
+
+    fn on_follow_up(&self, text: &str) {
+        self.on_input(text);
     }
 }
 
@@ -209,6 +215,36 @@ impl Tools for WorkflowRunner<'_> {
     }
 }
 
+fn select_driver<'a>(
+    drivers: &'a [tools::WorkflowDriverInfo],
+    workflow: &str,
+    requested: Option<&str>,
+) -> Result<&'a tools::WorkflowDriverInfo> {
+    if let Some(wanted) = requested.map(str::trim).filter(|s| !s.is_empty()) {
+        return drivers
+            .iter()
+            .find(|d| d.server == wanted)
+            .ok_or_else(|| eyre!("unknown workflow driver `{wanted}`"));
+    }
+    match drivers {
+        [] => bail!("no connected MCP server exposes `workflow_driver`"),
+        [driver] => Ok(driver),
+        _ => {
+            let mut matching = drivers
+                .iter()
+                .filter(|d| d.workflows.iter().any(|w| w == workflow));
+            if let (Some(driver), None) = (matching.next(), matching.next()) {
+                return Ok(driver);
+            }
+            let names: Vec<_> = drivers.iter().map(|d| d.server.as_str()).collect();
+            bail!(
+                "no unique driver for `{workflow}` among ({}); specify `driver`",
+                names.join(", ")
+            )
+        }
+    }
+}
+
 fn workflow_status(next: &Value, budget_deferred: bool, max_rounds_hit: bool) -> &'static str {
     if next["done"] == true {
         "completed"
@@ -254,45 +290,24 @@ impl WorkflowRunner<'_> {
             .get("next")
             .map(|v| serde_json::from_value::<Next>(v.clone()))
             .transpose()?;
-        let drivers = self.agent.mcp.workflow_drivers();
-        if drivers.is_empty() {
-            bail!("no connected MCP server exposes `workflow_driver`");
-        }
-        let requested_driver = args["driver"]
-            .as_str()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let (server_name, driver_tool, tool_prefix) = match requested_driver {
-            Some(wanted) => drivers
-                .into_iter()
-                .find(|(server, _, _)| server == wanted)
-                .ok_or_else(|| eyre!("unknown workflow driver `{wanted}`"))?,
-            None if drivers.len() == 1 => drivers.into_iter().next().unwrap(),
-            None => {
-                let names: Vec<_> = drivers.iter().map(|(s, _, _)| s.as_str()).collect();
-                bail!(
-                    "multiple workflow drivers connected ({}); specify `driver`",
-                    names.join(", ")
-                );
-            }
-        };
+        let driver = select_driver(&self.drivers, workflow, args["driver"].as_str())?;
 
         let seq = RUN_SEQ.fetch_add(1, Ordering::Relaxed);
         let coordinator = format!("session:wf-{}-{seq}-coordinator", std::process::id());
         let coord_mcp = self
             .agent
             .mcp
-            .clone_server_with_env(&server_name, role_env(&coordinator))
+            .clone_server_with_env(&driver.server, role_env(&coordinator))
             .await?;
 
         let prepared = coord_mcp
             .call_json(
-                &driver_tool,
+                &driver.tool,
                 json!({
                     "op": "prepare",
                     "workflow": workflow,
                     "coordinator": coordinator,
-                    "tool_prefix": tool_prefix,
+                    "tool_prefix": driver.prefix,
                     "input": input
                 }),
             )
@@ -328,11 +343,10 @@ impl WorkflowRunner<'_> {
         // When backed by an OASP-capable provider, create an open correlated `policy=all`
         // work group with `straggler_boost=true` (leaving `expected_members` unset so
         // multi-turn worker iterations stay accepted until `seal_work_group` at exit).
-        let oasp_group_id = if let Some(control) = self.agent.provider.control() {
-            control.create_work_group(0, true).await.ok().flatten()
-        } else {
-            None
-        };
+        let (oasp_group_id, finish_group) = self
+            .agent
+            .start_work_group(octos_llm::WorkGroupSpec::all(0, true))
+            .await;
 
         // Warm role-scoped MCP & Session pools: each role identity gets one persistent
         // stdio MCP server (with unforgeable OS env identity) and one persistent Session
@@ -355,235 +369,272 @@ impl WorkflowRunner<'_> {
         // Continuous per-item pipeline scheduling: whenever any worker completes,
         // immediately query `op=next` and dispatch newly unblocked phases for that
         // item without waiting for slower sibling items in a round barrier.
-        let status = loop {
-            if cancel.is_cancelled() {
-                drop(in_flight);
-                for (_, session) in role_sessions {
-                    if let Ok(mutex) = Arc::try_unwrap(session) {
-                        let _ = tokio::time::timeout(
-                            Duration::from_secs(5),
-                            mutex.into_inner().close(),
+        let outcome: Result<&str> = async {
+            loop {
+                if cancel.is_cancelled() {
+                    bail!("workflow_run cancelled");
+                }
+
+                let mut budget_deferred = false;
+                while in_flight.len() < concurrency {
+                    schedule_ticks += 1;
+                    let available_slots = concurrency.saturating_sub(in_flight.len());
+                    let mut exclude: Vec<&str> = in_flight_items
+                        .iter()
+                        .chain(stalled_set.iter())
+                        .map(String::as_str)
+                        .collect();
+                    exclude.sort_unstable();
+                    let next = coord_mcp
+                        .call_json(
+                            &driver.tool,
+                            json!({
+                                "op": "next",
+                                "workflow": workflow,
+                                "workflow_id": workflow_id,
+                                "coordinator": coordinator,
+                                "tool_prefix": driver.prefix,
+                                "limit": available_slots,
+                                "exclude_items": exclude
+                            }),
                         )
-                        .await;
-                    }
-                }
-                bail!("workflow_run cancelled");
-            }
+                        .await?;
+                    last_next = next.clone();
 
-            let mut budget_deferred = false;
-            while in_flight.len() < concurrency {
-                schedule_ticks += 1;
-                let available_slots = concurrency.saturating_sub(in_flight.len());
-                let mut exclude: Vec<&str> = in_flight_items
-                    .iter()
-                    .chain(stalled_set.iter())
-                    .map(String::as_str)
-                    .collect();
-                exclude.sort_unstable();
-                let next = coord_mcp
-                    .call_json(
-                        &driver_tool,
-                        json!({
-                            "op": "next",
-                            "workflow": workflow,
-                            "workflow_id": workflow_id,
-                            "coordinator": coordinator,
-                            "tool_prefix": tool_prefix,
-                            "limit": available_slots,
-                            "exclude_items": exclude
-                        }),
-                    )
-                    .await?;
-                last_next = next.clone();
-
-                if next["done"] == true || next["blocked"] == true {
-                    break;
-                }
-
-                let raw_jobs = next["jobs"].as_array().cloned().unwrap_or_default();
-                let mut dispatched = 0usize;
-                for raw in raw_jobs {
-                    if in_flight.len() >= concurrency {
+                    if next["done"] == true || next["blocked"] == true {
                         break;
                     }
-                    let job: DriverJob = serde_json::from_value(raw)
-                        .map_err(|e| eyre!("invalid job from workflow_driver: {e}"))?;
-                    if in_flight_items.contains(&job.item) || stalled_set.contains(&job.item) {
-                        continue;
-                    }
-                    let group = job
-                        .serial_group
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(ToOwned::to_owned);
-                    if let Some(g) = &group
-                        && in_flight_groups.contains(g)
-                    {
-                        continue;
-                    }
-                    let dispatches = item_dispatches.get(&job.item).copied().unwrap_or(0);
-                    if dispatches >= max_rounds {
-                        max_rounds_hit = true;
-                        if stalled_set.insert(job.item.clone()) {
-                            stalled_items.push(json!({
-                                "item": job.item,
-                                "phase": job.phase,
-                                "role": job.role,
-                                "reason": format!("reached max_rounds ({max_rounds}) for item")
-                            }));
+
+                    let raw_jobs = next["jobs"].as_array().cloned().unwrap_or_default();
+                    let mut dispatched = 0usize;
+                    for raw in raw_jobs {
+                        if in_flight.len() >= concurrency {
+                            break;
                         }
-                        continue;
+                        let job: DriverJob = serde_json::from_value(raw)
+                            .map_err(|e| eyre!("invalid job from workflow_driver: {e}"))?;
+                        if in_flight_items.contains(&job.item) || stalled_set.contains(&job.item) {
+                            continue;
+                        }
+                        let group = job
+                            .serial_group
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToOwned::to_owned);
+                        if let Some(g) = &group
+                            && in_flight_groups.contains(g)
+                        {
+                            continue;
+                        }
+                        let dispatches = item_dispatches.get(&job.item).copied().unwrap_or(0);
+                        if dispatches >= max_rounds {
+                            max_rounds_hit = true;
+                            if stalled_set.insert(job.item.clone()) {
+                                stalled_items.push(json!({
+                                    "item": job.item,
+                                    "phase": job.phase,
+                                    "role": job.role,
+                                    "reason": format!("reached max_rounds ({max_rounds}) for item")
+                                }));
+                            }
+                            continue;
+                        }
+
+                        // Reserve worker call + output budget at schedule time BEFORE advancing
+                        // retry/dispatch counters. If budget is temporarily held by in-flight
+                        // workers, defer this job and wait for an in-flight worker to finish and
+                        // refund unused capacity rather than burning retries or stalling the item.
+                        let cap = job.max_model_calls.unwrap_or(default_calls).clamp(1, 256);
+                        let worker_output_cap = job
+                            .max_output_tokens
+                            .filter(|&n| n > 0)
+                            .unwrap_or_else(|| {
+                                self.agent
+                                    .config
+                                    .worker_model(
+                                        parse_effort(job.effort.as_deref()),
+                                        self.reasoning_off.load(Ordering::Relaxed),
+                                    )
+                                    .max_output_tokens
+                            })
+                            .max(1);
+                        let desired_output =
+                            u64::from(worker_output_cap).saturating_mul(cap as u64);
+                        let remaining_slots = concurrency.saturating_sub(in_flight.len()).max(1);
+                        let Some(budget_share) = crate::agent::BudgetShare::reserve_with_output(
+                            self.budget,
+                            cap,
+                            desired_output,
+                            remaining_slots,
+                        ) else {
+                            budget_deferred = true;
+                            break;
+                        };
+
+                        let key = job
+                            .state_key
+                            .clone()
+                            .unwrap_or_else(|| format!("{}:{}", job.phase, job.role));
+                        let entry = last_state
+                            .entry(job.item.clone())
+                            .or_insert((String::new(), 0));
+                        if entry.0 == key {
+                            entry.1 += 1;
+                        } else {
+                            *entry = (key, 0);
+                        }
+                        let retry = entry.1;
+                        if retry >= MAX_STALL_RETRIES {
+                            if stalled_set.insert(job.item.clone()) {
+                                stalled_items.push(json!({
+                                    "item": job.item,
+                                    "phase": job.phase,
+                                    "role": job.role,
+                                    "reason": "no state progress across retries"
+                                }));
+                            }
+                            continue;
+                        }
+
+                        const MAX_ROLE_POOLS: usize = 32;
+                        let needs_mcp = !matches!(job.allowed_tools.as_deref(), Some([]));
+                        let mcp = if needs_mcp {
+                            if !role_mcps.contains_key(&job.identity) {
+                                if role_mcps.len() >= MAX_ROLE_POOLS {
+                                    bail!(
+                                        "workflow_run exceeded maximum distinct role MCP pool limit ({MAX_ROLE_POOLS})"
+                                    );
+                                }
+                                let cloned = self
+                                    .agent
+                                    .mcp
+                                    .clone_server_with_env(&driver.server, role_env(&job.identity))
+                                    .await?;
+                                role_mcps.insert(job.identity.clone(), Arc::new(cloned));
+                            }
+                            Some(Arc::clone(&role_mcps[&job.identity]))
+                        } else {
+                            None
+                        };
+
+                        let shared_session = if job.fresh_session {
+                            None
+                        } else {
+                            if !role_sessions.contains_key(&job.identity) {
+                                if role_sessions.len() >= MAX_ROLE_POOLS {
+                                    bail!(
+                                        "workflow_run exceeded maximum distinct role session pool limit ({MAX_ROLE_POOLS})"
+                                    );
+                                }
+                                let instr = job
+                                    .system_instructions
+                                    .as_deref()
+                                    .unwrap_or(self.instructions);
+                                let session = Session::new(self.workspace)?
+                                    .with_read_roots(self.read_roots.clone())
+                                    .with_instructions(instr)
+                                    .with_group_id(oasp_group_id.clone());
+                                role_sessions.insert(
+                                    job.identity.clone(),
+                                    Arc::new(tokio::sync::Mutex::new(session)),
+                                );
+                            }
+                            Some(Arc::clone(&role_sessions[&job.identity]))
+                        };
+
+                        *item_dispatches.entry(job.item.clone()).or_insert(0) += 1;
+                        let item_id = job.item.clone();
+                        let job_phase = job.phase.clone();
+                        in_flight_items.insert(item_id.clone());
+                        if let Some(g) = &group {
+                            in_flight_groups.insert(g.clone());
+                        }
+                        dispatched += 1;
+                        self.emit_progress(
+                            call_id,
+                            if retry > 0 {
+                                format!(
+                                    "[{job_phase}] Retrying `{item_id}` (attempt {})…",
+                                    retry + 1
+                                )
+                            } else {
+                                format!("[{job_phase}] Running `{item_id}`…")
+                            },
+                        );
+                        let group_id = oasp_group_id.clone();
+                        let progress_call_id = call_id.to_string();
+                        in_flight.push(async move {
+                            if let Some(rel) = job.output_path.as_deref()
+                                && let Err(error) = self.approve_output(&job, rel, cancel).await
+                            {
+                                let denied = json!({
+                                    "item": job.item, "phase": job.phase, "role": job.role,
+                                    "ok": false, "model_calls": 0, "code": "write_denied",
+                                    "error": error.to_string(),
+                                });
+                                return (item_id, group, Err(denied));
+                            }
+                            let log = self
+                                .run_worker(
+                                    &progress_call_id,
+                                    job,
+                                    retry,
+                                    budget_share,
+                                    mcp,
+                                    shared_session,
+                                    group_id,
+                                    cancel,
+                                )
+                                .await;
+                            (item_id, group, Ok(log))
+                        });
                     }
 
-                    // Reserve worker call budget at schedule time BEFORE advancing retry/dispatch
-                    // counters. If budget is temporarily held by in-flight workers, defer this job
-                    // and wait for an in-flight worker to finish and refund unused calls rather
-                    // than burning retries or stalling the item.
-                    let cap = job.max_model_calls.unwrap_or(default_calls).clamp(1, 256);
-                    let Some(budget_share) = crate::agent::BudgetShare::reserve(self.budget, cap)
-                    else {
-                        budget_deferred = true;
+                    if budget_deferred || dispatched == 0 || next["has_more"] != true {
                         break;
-                    };
-
-                    let key = job
-                        .state_key
-                        .clone()
-                        .unwrap_or_else(|| format!("{}:{}", job.phase, job.role));
-                    let entry = last_state
-                        .entry(job.item.clone())
-                        .or_insert((String::new(), 0));
-                    if entry.0 == key {
-                        entry.1 += 1;
-                    } else {
-                        *entry = (key, 0);
                     }
-                    let retry = entry.1;
-                    if retry >= MAX_STALL_RETRIES {
-                        if stalled_set.insert(job.item.clone()) {
+                }
+
+                if in_flight.is_empty() {
+                    // A failed reservation is final only once no worker can refund
+                    // more calls. Record that reason before async session cleanup.
+                    break Ok(workflow_status(&last_next, budget_deferred, max_rounds_hit));
+                }
+
+                if let Some((done_item, done_group, log_entry)) = in_flight.next().await {
+                    in_flight_items.remove(&done_item);
+                    if let Some(g) = done_group {
+                        in_flight_groups.remove(&g);
+                    }
+                    let log_entry = match log_entry {
+                        Ok(entry) => entry,
+                        Err(denied) => {
+                            if cancel.is_cancelled() {
+                                bail!("workflow_run cancelled");
+                            }
+                            self.emit_progress(call_id, format!("[blocked] {}", denied["error"]));
                             stalled_items.push(json!({
-                                "item": job.item,
-                                "phase": job.phase,
-                                "role": job.role,
-                                "reason": "no state progress across retries"
+                                "item": done_item, "phase": denied["phase"],
+                                "code": denied["code"], "reason": denied["error"],
                             }));
+                            worker_log.push(denied);
+                            break Ok("driver_blocked");
                         }
-                        continue;
-                    }
-
-                    const MAX_ROLE_POOLS: usize = 32;
-                    let needs_mcp = !matches!(job.allowed_tools.as_deref(), Some([]));
-                    let mcp = if needs_mcp {
-                        if !role_mcps.contains_key(&job.identity) {
-                            if role_mcps.len() >= MAX_ROLE_POOLS {
-                                bail!(
-                                    "workflow_run exceeded maximum distinct role MCP pool limit ({MAX_ROLE_POOLS})"
-                                );
-                            }
-                            let cloned = self
-                                .agent
-                                .mcp
-                                .clone_server_with_env(&server_name, role_env(&job.identity))
-                                .await?;
-                            role_mcps.insert(job.identity.clone(), Arc::new(cloned));
-                        }
-                        Some(Arc::clone(&role_mcps[&job.identity]))
-                    } else {
-                        None
                     };
-
-                    let shared_session = if job.fresh_session {
-                        None
-                    } else {
-                        if !role_sessions.contains_key(&job.identity) {
-                            if role_sessions.len() >= MAX_ROLE_POOLS {
-                                bail!(
-                                    "workflow_run exceeded maximum distinct role session pool limit ({MAX_ROLE_POOLS})"
-                                );
-                            }
-                            let instr = job
-                                .system_instructions
-                                .as_deref()
-                                .unwrap_or(self.instructions);
-                            let session = Session::new(self.workspace)?
-                                .with_read_roots(self.read_roots.clone())
-                                .with_instructions(instr)
-                                .with_group_id(oasp_group_id.clone());
-                            role_sessions.insert(
-                                job.identity.clone(),
-                                Arc::new(tokio::sync::Mutex::new(session)),
-                            );
-                        }
-                        Some(Arc::clone(&role_sessions[&job.identity]))
-                    };
-
-                    *item_dispatches.entry(job.item.clone()).or_insert(0) += 1;
-                    let item_id = job.item.clone();
-                    let job_phase = job.phase.clone();
-                    in_flight_items.insert(item_id.clone());
-                    if let Some(g) = &group {
-                        in_flight_groups.insert(g.clone());
-                    }
-                    dispatched += 1;
+                    let phase = log_entry["phase"].as_str().unwrap_or("step");
+                    let ok = log_entry["ok"].as_bool().unwrap_or(false);
                     self.emit_progress(
                         call_id,
-                        if retry > 0 {
-                            format!(
-                                "[{job_phase}] Retrying `{item_id}` (attempt {})…",
-                                retry + 1
-                            )
-                        } else {
-                            format!("[{job_phase}] Running `{item_id}`…")
-                        },
+                        format!(
+                            "[{phase}] Finished `{done_item}` ({})",
+                            if ok { "ok" } else { "retry" }
+                        ),
                     );
-                    let group_id = oasp_group_id.clone();
-                    let progress_call_id = call_id.to_string();
-                    in_flight.push(async move {
-                        let log = self
-                            .run_worker(
-                                &progress_call_id,
-                                job,
-                                retry,
-                                budget_share,
-                                mcp,
-                                shared_session,
-                                group_id,
-                                cancel,
-                            )
-                            .await;
-                        (item_id, group, log)
-                    });
-                }
-
-                if budget_deferred || dispatched == 0 || next["has_more"] != true {
-                    break;
+                    worker_log.push(log_entry);
                 }
             }
-
-            if in_flight.is_empty() {
-                // A failed reservation is final only once no worker can refund
-                // more calls. Record that reason before async session cleanup.
-                break workflow_status(&last_next, budget_deferred, max_rounds_hit);
-            }
-
-            if let Some((done_item, done_group, log_entry)) = in_flight.next().await {
-                in_flight_items.remove(&done_item);
-                if let Some(g) = done_group {
-                    in_flight_groups.remove(&g);
-                }
-                let phase = log_entry["phase"].as_str().unwrap_or("step");
-                let ok = log_entry["ok"].as_bool().unwrap_or(false);
-                self.emit_progress(
-                    call_id,
-                    format!(
-                        "[{phase}] Finished `{done_item}` ({})",
-                        if ok { "ok" } else { "retry" }
-                    ),
-                );
-                worker_log.push(log_entry);
-            }
-        };
+        }.await;
 
         let rounds_run = item_dispatches
             .values()
@@ -599,24 +650,24 @@ impl WorkflowRunner<'_> {
                     tokio::time::timeout(Duration::from_secs(5), mutex.into_inner().close()).await;
             }
         }
-        if let Some(gid) = oasp_group_id.as_deref()
-            && let Some(control) = self.agent.provider.control()
-        {
-            let _ =
-                tokio::time::timeout(Duration::from_secs(5), control.seal_work_group(gid)).await;
-        }
+        let stopped = cancel.is_cancelled() || !matches!(outcome, Ok("completed"));
+        finish_group(stopped.then_some("workflow stopped")).await;
 
+        // Once the driver has accepted the work, a driver or finalization
+        // error must reach the parent as a terminal result for this instruction.
+        self.reply_only.store(true, Ordering::Relaxed);
+        let status = outcome?;
         let finalized = if status == "completed" {
             self.emit_progress(call_id, "[finalize] Assembling final deliverable…");
             let fin = coord_mcp
                 .call_json(
-                    &driver_tool,
+                    &driver.tool,
                     json!({
                         "op": "finalize",
                         "workflow": workflow,
                         "workflow_id": workflow_id,
                         "coordinator": coordinator,
-                        "tool_prefix": tool_prefix
+                        "tool_prefix": driver.prefix
                     }),
                 )
                 .await?;
@@ -649,12 +700,55 @@ impl WorkflowRunner<'_> {
             "last_state": last_next["summary"],
             "worker_turns": worker_log
         });
-        let output = tools::Output::text(serde_json::to_string(&summary)?);
-        self.reply_only.store(
-            finalized.is_some() && next == Some(Next::Reply),
-            Ordering::Relaxed,
-        );
-        Ok(output)
+        let completed = finalized.is_some();
+        if completed && next != Some(Next::Reply) {
+            self.reply_only.store(false, Ordering::Relaxed);
+        }
+        let result = serde_json::to_string(&summary)?;
+        Ok(if completed {
+            tools::Output::text(result)
+        } else {
+            tools::Output::error(result)
+        })
+    }
+
+    // An output path commits the runner to a write. Decide before spending a
+    // worker request, and never retry a declined approval as a stalled job.
+    async fn approve_output(
+        &self,
+        job: &DriverJob,
+        rel: &str,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        if self
+            .agent
+            .config
+            .tools
+            .as_deref()
+            .is_some_and(|allowed| !allowed.iter().any(|t| t == "write_file"))
+        {
+            bail!("worker output write `{rel}` denied: parent agent does not allow write_file");
+        }
+        if self.agent.config.require_approval {
+            let call = ToolCall {
+                id: format!("wf-out-{}-{}", job.item, job.phase),
+                name: "write_file".into(),
+                arguments: json!({ "path": rel }),
+                signature: None,
+                invalid_arguments: false,
+            };
+            let approved = match self.host.approvals() {
+                Some(sink) => tokio::select! {
+                    _ = cancel.cancelled() => false,
+                    ok = sink.approve(&call, self.workspace) => ok,
+                },
+                None => false,
+            };
+            if !approved {
+                bail!("worker output write `{rel}` denied by approval policy");
+            }
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -663,7 +757,7 @@ impl WorkflowRunner<'_> {
         call_id: &str,
         job: DriverJob,
         retry: u32,
-        share: crate::agent::BudgetShare<'_>,
+        share: crate::agent::BudgetShare,
         mcp: Option<Arc<McpManager>>,
         shared_session: Option<Arc<tokio::sync::Mutex<Session>>>,
         group_id: Option<String>,
@@ -698,26 +792,19 @@ impl WorkflowRunner<'_> {
 
         let host = WorkflowWorkerHook::new(self.host, call_id, &job.phase, &job.item);
 
-        let model_override =
-            if job.effort.is_some() || job.max_output_tokens.is_some() || job.temperature.is_some()
-            {
-                let mut m = self.agent.config.model.clone();
-                if let Some(eff) = parse_effort(job.effort.as_deref()) {
-                    m.effort = Some(eff);
-                }
-                if let Some(tok) = job.max_output_tokens.filter(|&n| n > 0) {
-                    m.max_output_tokens = tok;
-                }
-                if let Some(temp) = job
-                    .temperature
-                    .filter(|t| t.is_finite() && (0.0..=2.0).contains(t))
-                {
-                    m.temperature = Some(temp);
-                }
-                Some(m)
-            } else {
-                None
-            };
+        let mut model = self.agent.config.worker_model(
+            parse_effort(job.effort.as_deref()),
+            self.reasoning_off.load(Ordering::Relaxed),
+        );
+        if let Some(tok) = job.max_output_tokens.filter(|&n| n > 0) {
+            model.max_output_tokens = tok;
+        }
+        if let Some(temp) = job
+            .temperature
+            .filter(|t| t.is_finite() && (0.0..=2.0).contains(t))
+        {
+            model.temperature = Some(temp);
+        }
 
         let result = if let Some(shared) = shared_session {
             let mut session = shared.lock().await;
@@ -732,7 +819,7 @@ impl WorkflowRunner<'_> {
                     &share.child,
                     mcp.as_deref(),
                     job.allowed_tools.as_deref(),
-                    model_override,
+                    Some(model),
                     None,
                     None,
                 )
@@ -773,7 +860,7 @@ impl WorkflowRunner<'_> {
                     &share.child,
                     mcp.as_deref(),
                     job.allowed_tools.as_deref(),
-                    model_override,
+                    Some(model),
                     None,
                     None,
                 )
@@ -788,22 +875,6 @@ impl WorkflowRunner<'_> {
         match result {
             Ok(text) => {
                 if let Some(rel) = job.output_path.as_deref() {
-                    if self
-                        .agent
-                        .config
-                        .tools
-                        .as_deref()
-                        .is_some_and(|allowed| !allowed.iter().any(|t| t == "write_file"))
-                    {
-                        return json!({
-                            "item": job.item,
-                            "phase": job.phase,
-                            "role": job.role,
-                            "ok": false,
-                            "model_calls": spent,
-                            "error": format!("worker output write `{rel}` denied: parent agent does not allow write_file")
-                        });
-                    }
                     if text.trim().is_empty() {
                         return json!({
                             "item": job.item,
@@ -813,32 +884,6 @@ impl WorkflowRunner<'_> {
                             "model_calls": spent,
                             "error": "worker returned empty text for output_path"
                         });
-                    }
-                    if self.agent.config.require_approval {
-                        let synthetic = ToolCall {
-                            id: format!("wf-out-{}-{}", job.item, job.phase),
-                            name: "write_file".into(),
-                            arguments: json!({ "path": rel }),
-                            signature: None,
-                            invalid_arguments: false,
-                        };
-                        let approved = match self.host.approvals() {
-                            Some(sink) => tokio::select! {
-                                _ = cancel.cancelled() => false,
-                                ok = sink.approve(&synthetic, self.workspace) => ok,
-                            },
-                            None => false,
-                        };
-                        if !approved {
-                            return json!({
-                                "item": job.item,
-                                "phase": job.phase,
-                                "role": job.role,
-                                "ok": false,
-                                "model_calls": spent,
-                                "error": format!("worker output write `{rel}` denied by approval policy")
-                            });
-                        }
                     }
                     if let Err(err) = write_worker_output(self.workspace, rel, &text) {
                         return json!({
@@ -1017,14 +1062,46 @@ mod tests {
         );
     }
 
+    fn driver(name: &str, workflows: &[&str]) -> tools::WorkflowDriverInfo {
+        tools::WorkflowDriverInfo {
+            server: name.into(),
+            tool: format!("mcp__{name}__workflow_driver"),
+            prefix: format!("mcp__{name}__"),
+            workflows: workflows.iter().map(|w| w.to_string()).collect(),
+            description: "Generic test workflow driver.".into(),
+            input_description: Some("Specify the destination in destination_path.".into()),
+        }
+    }
+
+    #[test]
+    fn omitted_driver_requires_an_unambiguous_workflow() {
+        let drivers = [driver("a", &["one", "both"]), driver("b", &["two", "both"])];
+        assert_eq!(select_driver(&drivers, "two", None).unwrap().server, "b");
+        assert!(select_driver(&drivers, "both", None).is_err());
+        assert!(select_driver(&drivers, "other", None).is_err());
+        assert!(select_driver(&drivers, "two", Some("unknown")).is_err());
+        assert_eq!(
+            select_driver(&drivers, "both", Some("a")).unwrap().server,
+            "a"
+        );
+        assert_eq!(
+            select_driver(&[driver("custom", &[])], "other", None)
+                .unwrap()
+                .server,
+            "custom"
+        );
+    }
+
     #[test]
     fn workflow_run_spec_declares_generic_parameters_without_domain_coupling() {
-        let spec = tools::workflow_run_spec(&[tools::WorkflowDriverInfo {
-            server: "office".into(),
-            workflows: vec!["demo_flow".into()],
-            description: "Generic test workflow driver.".into(),
-        }]);
+        let spec = tools::workflow_run_spec(&[driver("office", &["demo_flow"])]);
         assert!(spec.description.contains("demo_flow"));
+        assert!(
+            spec.parameters["properties"]["input"]["description"]
+                .as_str()
+                .unwrap()
+                .contains("destination_path")
+        );
         assert!(
             spec.parameters["properties"]["workflow"]["description"]
                 .as_str()

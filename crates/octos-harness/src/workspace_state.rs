@@ -111,19 +111,22 @@ impl LocalWorkspaceState {
     pub fn restore(&self, id: &FsStateId) -> Result<WorkspaceDiff> {
         let snap_dir = self.snapshot_dir(id)?;
         let diff = self.diff(id)?;
-        for rel in &diff.added {
+        for rel in diff.added.iter().rev() {
             let target = self.root.join(rel);
-            if fs::symlink_metadata(&target)
-                .map(|m| m.file_type().is_file())
-                .unwrap_or(false)
-            {
+            if fs::symlink_metadata(&target)?.is_dir() {
+                fs::remove_dir(&target)?;
+            } else {
                 fs::remove_file(&target)?;
-                prune_empty_parents(&target, &self.root);
             }
+            prune_empty_parents(rel, &self.root, snap_dir.path());
         }
         for rel in diff.modified.iter().chain(diff.removed.iter()) {
             let src = snap_dir.path().join(rel);
             let dst = self.root.join(rel);
+            if src.is_dir() {
+                fs::create_dir_all(dst)?;
+                continue;
+            }
             if let Some(parent) = dst.parent() {
                 fs::create_dir_all(parent)?;
             }
@@ -171,7 +174,7 @@ impl LocalWorkspaceState {
             .ok_or_else(|| eyre!("unknown workspace snapshot: {id}"))
     }
 
-    fn collect_files(&self, base: &Path) -> Result<BTreeMap<PathBuf, u64>> {
+    fn collect_entries(&self, base: &Path) -> Result<BTreeMap<PathBuf, Option<u64>>> {
         if !fs::symlink_metadata(base)?.is_dir() || fs::canonicalize(base)? != base {
             bail!("workspace directory changed");
         }
@@ -180,13 +183,21 @@ impl LocalWorkspaceState {
         Ok(files)
     }
 
-    fn walk_dir(&self, base: &Path, rel: &Path, files: &mut BTreeMap<PathBuf, u64>) -> Result<()> {
+    fn walk_dir(
+        &self,
+        base: &Path,
+        rel: &Path,
+        files: &mut BTreeMap<PathBuf, Option<u64>>,
+    ) -> Result<()> {
         let dir = if rel.as_os_str().is_empty() {
             base.to_path_buf()
         } else {
             base.join(rel)
         };
         let mut entries: Vec<_> = fs::read_dir(&dir)?.collect::<io::Result<Vec<_>>>()?;
+        if entries.is_empty() && !rel.as_os_str().is_empty() {
+            files.insert(rel.to_owned(), None);
+        }
         entries.sort_by_key(|e| e.file_name());
         for entry in entries {
             let name = entry.file_name();
@@ -211,7 +222,7 @@ impl LocalWorkspaceState {
                 }
                 self.walk_dir(base, &child_rel, files)?;
             } else if file_type.is_file() {
-                files.insert(child_rel, meta.len());
+                files.insert(child_rel, Some(meta.len()));
             }
         }
         Ok(())
@@ -219,7 +230,11 @@ impl LocalWorkspaceState {
 
     fn copy_tree(&self, source: &Path, dest: &Path) -> Result<()> {
         let mut remaining = self.config.max_snapshot_bytes;
-        for (rel, len) in self.collect_files(source)? {
+        for (rel, len) in self.collect_entries(source)? {
+            let Some(len) = len else {
+                fs::create_dir_all(dest.join(rel))?;
+                continue;
+            };
             remaining = remaining
                 .checked_sub(len)
                 .ok_or_else(|| eyre!("workspace exceeds max_snapshot_bytes"))?;
@@ -258,25 +273,34 @@ impl WorkspaceState for LocalWorkspaceState {
 
     fn diff(&self, from: &FsStateId) -> Result<WorkspaceDiff> {
         let snap_dir = self.snapshot_dir(from)?;
-        let snap_files = self.collect_files(snap_dir.path())?;
-        let current_files = self.collect_files(&self.root)?;
+        let snap_files = self.collect_entries(snap_dir.path())?;
+        let current_files = self.collect_entries(&self.root)?;
 
         let mut diff = WorkspaceDiff::default();
-        for (rel, &cur_len) in &current_files {
-            match snap_files.get(rel) {
-                None => diff.added.push(rel.clone()),
-                Some(&snap_len) => {
-                    if cur_len != snap_len
-                        || !files_equal(&self.root.join(rel), &snap_dir.path().join(rel))?
-                    {
+        for (rel, &entry) in &current_files {
+            let old = snap_dir.path().join(rel);
+            match (entry, snap_files.get(rel).copied()) {
+                (Some(len), Some(Some(prev))) => {
+                    if len != prev || !files_equal(&self.root.join(rel), &old)? {
                         diff.modified.push(rel.clone());
                     }
                 }
+                (None, Some(None)) => {}
+                (None, None) if old.is_dir() => {}
+                (Some(_), None) if !old.is_dir() => diff.added.push(rel.clone()),
+                (None, None) => diff.added.push(rel.clone()),
+                _ => bail!("workspace entry changed type: {}", rel.display()),
             }
         }
-        for rel in snap_files.keys() {
+        for (rel, entry) in &snap_files {
             if !current_files.contains_key(rel) {
-                diff.removed.push(rel.clone());
+                if self.root.join(rel).is_dir() {
+                    if entry.is_some() {
+                        bail!("workspace entry changed type: {}", rel.display());
+                    }
+                } else {
+                    diff.removed.push(rel.clone());
+                }
             }
         }
         Ok(diff)
@@ -323,16 +347,11 @@ fn private_dir(root: &Path, prefix: &str, parent: &Path) -> Result<TempDir> {
     Ok(builder.tempdir_in(parent)?)
 }
 
-fn prune_empty_parents(path: &Path, root: &Path) {
-    let mut cur = path.parent();
-    while let Some(dir) = cur {
-        if dir == root || !dir.starts_with(root) {
+fn prune_empty_parents(path: &Path, root: &Path, snapshot: &Path) {
+    for dir in path.ancestors().skip(1) {
+        if snapshot.join(dir).is_dir() || fs::remove_dir(root.join(dir)).is_err() {
             break;
         }
-        if fs::remove_dir(dir).is_err() {
-            break;
-        }
-        cur = dir.parent();
     }
 }
 
@@ -390,6 +409,25 @@ mod tests {
         );
         assert!(!dir.path().join("extra/new.txt").exists());
         assert!(state.diff(&snap).unwrap().is_empty());
+    }
+
+    #[test]
+    fn preserve_empty_directories_during_fork_and_restore() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = LocalWorkspaceState::new(dir.path()).unwrap();
+        fs::create_dir_all(dir.path().join("stage/pages")).unwrap();
+        fs::create_dir(dir.path().join("output")).unwrap();
+        let snap = ws.snapshot().unwrap();
+        let child = ws.fork(&snap).unwrap();
+        assert!(child.root().join("stage/pages").is_dir());
+        fs::remove_dir(dir.path().join("stage/pages")).unwrap();
+        fs::create_dir_all(dir.path().join("new/leaf")).unwrap();
+        fs::write(dir.path().join("output/note"), "value").unwrap();
+        let diff = ws.restore(&snap).unwrap();
+        assert!(diff.removed.contains(&PathBuf::from("stage/pages")));
+        assert!(!dir.path().join("new").exists());
+        assert!(dir.path().join("output").is_dir());
+        assert!(ws.diff(&snap).unwrap().is_empty());
     }
 
     #[test]

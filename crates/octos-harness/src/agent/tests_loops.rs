@@ -39,6 +39,41 @@ fn budget_share_prevents_zero_launch_and_concurrent_overdraft() {
     assert_eq!(parent.calls.load(Ordering::SeqCst), 7);
 }
 
+#[test]
+fn sibling_budgets_split_output_and_share_progress_before_joining() {
+    let parent = Budget::new(8)
+        .with_max_output_tokens(Some(1000))
+        .with_read_only_limit(Some(3))
+        .with_max_compactions(Some(1));
+    let first = BudgetShare::reserve(&parent, 3).unwrap();
+    let second = BudgetShare::reserve(&parent, 3).unwrap();
+    assert_eq!(first.child.remaining_output_tokens(), Some(375));
+    assert_eq!(second.child.remaining_output_tokens(), Some(375));
+    assert_eq!(parent.remaining_output_tokens(), Some(250));
+    first.child.record_read_only_step();
+    second.child.record_read_only_step();
+    first.child.reset_read_only();
+    assert_eq!(parent.read_only_used(), 2);
+    assert!(first.child.record_compaction());
+    assert!(!second.child.record_compaction());
+    assert_eq!(parent.compactions_used(), 1);
+    assert!(BudgetShare::reserve(&parent, 1).is_none());
+    for share in [&first, &second] {
+        share.child.add(octos_llm::Usage {
+            output_tokens: 200,
+            ..Default::default()
+        });
+    }
+    drop(first);
+    assert_eq!(parent.remaining_output_tokens(), Some(425));
+    drop(second);
+    assert_eq!(parent.usage().output_tokens, 400);
+    assert_eq!(parent.remaining_output_tokens(), Some(600));
+    assert_eq!(parent.compactions_used(), 1);
+    parent.reset_read_only();
+    assert_eq!(parent.read_only_used(), 0);
+}
+
 #[tokio::test]
 async fn system_prompt_injects_static_environment_and_stays_byte_identical_across_turns() {
     // 1. Default prompt avoids shallow-plan / keep-change-small / benchmark-specific phrasing
@@ -405,6 +440,69 @@ async fn isolated_empty_replies_reset_after_tool_progress_and_respect_total_cap(
     .await
     .unwrap_err();
     assert_eq!(err.code, "empty_response");
+}
+
+#[test]
+fn repeated_delivery_requires_the_same_payload_and_successful_readback() {
+    let call = |name: &str, arguments| ToolCall {
+        id: "call".into(),
+        name: name.into(),
+        arguments,
+        signature: None,
+        invalid_arguments: false,
+    };
+    let save = |dest: &str, value: &str| {
+        call(
+            "mcp__export",
+            serde_json::json!({
+                "destination":dest, "records":[value]
+            }),
+        )
+    };
+    let inspect = |path: &str| call("mcp__inspect", serde_json::json!({"file":path}));
+    let text = |s: &str| Output::from(tools::Output::text(s));
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    for dest in [
+        "first.csv",
+        "second.csv",
+        "third.csv",
+        "fourth.csv",
+        "fifth.csv",
+        "sixth.csv",
+    ] {
+        std::fs::write(root.join(dest), "pear").unwrap();
+    }
+    let next = save("next.csv", "pear");
+    let mut tracker = RepeatTracker::default();
+    let body = |value: &str| format!("{}{}{}", "a".repeat(1000), value, "b".repeat(1000));
+    for (index, name) in ["first.csv", "second.csv", "third.csv"].iter().enumerate() {
+        tracker.record(&save(name, "pear"), &text(&format!("Saved {name}")));
+        assert_eq!(tracker.repeated_delivery(&next, root), 0);
+        tracker.record(&inspect(name), &text(&body("pear")));
+        assert_eq!(tracker.repeated_delivery(&next, root), index + 1);
+        assert_eq!(
+            tracker.repeated_delivery(&save("next.csv", "plum"), root),
+            0
+        );
+    }
+    tracker.instruction = Some("Also save a copy to next.csv".into());
+    assert_eq!(tracker.repeated_delivery(&next, root), 0);
+    tracker.instruction = None;
+    tracker.record(&save("fourth.csv", "pear"), &text("Saved fourth.csv"));
+    tracker.record(&inspect("fourth.csv"), &text(&body("plum")));
+    assert_eq!(tracker.repeated_delivery(&next, root), 1);
+    std::fs::remove_file(root.join("fourth.csv")).unwrap();
+    assert_eq!(tracker.repeated_delivery(&next, root), 0);
+    tracker.record(&save("fifth.csv", "pear"), &text("Saved fifth.csv"));
+    tracker.record(&inspect("other.csv"), &text(&body("plum")));
+    assert_eq!(tracker.repeated_delivery(&next, root), 0);
+    tracker.record(&save("sixth.csv", "pear"), &text("Saved sixth.csv"));
+    tracker.record(
+        &inspect("sixth.csv"),
+        &Output::from(tools::Output::error("read failed")),
+    );
+    assert_eq!(tracker.repeated_delivery(&next, root), 0);
 }
 
 #[test]
@@ -1155,4 +1253,48 @@ async fn request_budget_telemetry_tracks_truncation_recovery_limit() {
     assert_eq!(events[1]["recovered_tokens"], serde_json::json!(true));
     assert_eq!(events[1]["reasoning_off"], serde_json::json!(true));
     assert!(limits[1] > limits[0]);
+}
+
+#[test]
+fn worker_effort_respects_the_parent_request_after_recovery() {
+    let mut config = AgentConfig::default();
+    config.model.effort = Some(Effort::Max);
+    assert_eq!(
+        config.worker_model(Some(Effort::Low), false).effort,
+        Some(Effort::Low)
+    );
+    assert_eq!(config.worker_model(None, false).effort, Some(Effort::Max));
+    for effort in [None, Some(Effort::Low), Some(Effort::Max)] {
+        assert_eq!(config.worker_model(effort, true).effort, Some(Effort::Off));
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires a native OASP service with group support"]
+async fn dropping_a_workflow_before_the_first_worker_cancels_its_group() {
+    use octos_llm::{HttpProvider, Protocol, WorkGroupSpec};
+
+    let url = std::env::var("OCTOS_B1_OASP_URL").expect("native OASP endpoint");
+    let model = std::env::var("OASP_LIVE_MODEL").expect("deployed model");
+    let provider = Arc::new(HttpProvider::new(Protocol::Oasp, &url, None, &model).unwrap());
+    let agent = Agent::new(provider.clone(), AgentConfig::default());
+    let control = provider.control().unwrap();
+    let (id, finish) = agent.start_work_group(WorkGroupSpec::all(0, true)).await;
+    let id = id.expect("OASP work group");
+    drop(finish);
+
+    let closed = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let status = control.work_group_status(&id).await.unwrap().unwrap();
+            if status["state"] == "cancelled" && status["active"] == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await;
+    if closed.is_err() {
+        let _ = control.cancel_work_group(&id, Some("test cleanup")).await;
+    }
+    closed.expect("group still open after caller stopped during approval");
 }

@@ -264,15 +264,22 @@ fn spec(name: &str, description: &str, required: &[&str], properties: Value) -> 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct WorkflowDriverInfo {
     pub(crate) server: String,
+    pub(crate) tool: String,
+    pub(crate) prefix: String,
     pub(crate) workflows: Vec<String>,
     pub(crate) description: String,
+    pub(crate) input_description: Option<String>,
 }
 
 pub(crate) fn workflow_run_spec(drivers: &[WorkflowDriverInfo]) -> ToolSpec {
     let driver_names: Vec<&str> = drivers.iter().map(|d| d.server.as_str()).collect();
     let mut all_workflows: Vec<&str> = Vec::new();
     let mut summary_lines: Vec<String> = Vec::new();
+    let mut input_description = String::from("Workflow-specific input passed to prepare.");
     for d in drivers {
+        if let Some(description) = &d.input_description {
+            input_description.push_str(&format!("\n{} — {description}", d.server));
+        }
         for w in &d.workflows {
             if !all_workflows.contains(&w.as_str()) {
                 all_workflows.push(w.as_str());
@@ -325,7 +332,7 @@ pub(crate) fn workflow_run_spec(drivers: &[WorkflowDriverInfo]) -> ToolSpec {
             "driver": {
                 "type": "string",
                 "description": format!(
-                    "MCP server name exposing workflow_driver (available: {}; optional when only one driver is connected).",
+                    "MCP server name exposing workflow_driver (available: {}; optional for a single driver or an unambiguous advertised workflow).",
                     driver_names.join(", ")
                 )
             },
@@ -335,7 +342,7 @@ pub(crate) fn workflow_run_spec(drivers: &[WorkflowDriverInfo]) -> ToolSpec {
             },
             "input": {
                 "type": "object",
-                "description": "Workflow-specific input payload passed to op=prepare."
+                "description": input_description
             },
             "next": {
                 "type": "string",
@@ -575,6 +582,7 @@ pub(crate) async fn run_with_policy_and_cache(
         confined,
         unrestricted_host,
         &[],
+        None,
         images,
         file_cache,
     )
@@ -589,6 +597,7 @@ pub(crate) async fn run_with_policy_and_network(
     confined: bool,
     unrestricted_host: bool,
     sandbox_network_allowlist: &[String],
+    container_sandbox: Option<&crate::container::ContainerSandboxConfig>,
     images: bool,
     file_cache: Option<Arc<FileStateCache>>,
 ) -> Result<Output> {
@@ -682,6 +691,11 @@ pub(crate) async fn run_with_policy_and_network(
             let cwd = resolve_exec_cwd(workspace, raw_cwd, confine_cwd)?;
             let background = args["background"].as_bool().unwrap_or(false);
             if args["tty"].as_bool().unwrap_or(false) {
+                if confined && !unrestricted_host && container_sandbox.is_some() {
+                    bail!(
+                        "interactive PTY is not supported inside container sandbox; run exec_command without tty=true"
+                    );
+                }
                 let cols = args["cols"]
                     .as_u64()
                     .and_then(|v| u16::try_from(v).ok())
@@ -727,13 +741,14 @@ pub(crate) async fn run_with_policy_and_network(
                     DEFAULT_WAIT
                 };
                 commands
-                    .exec_with_policy_and_network(
+                    .exec_with_container_policy(
                         cmd,
                         workspace.root(),
                         &cwd,
                         confined,
                         unrestricted_host,
                         sandbox_network_allowlist,
+                        container_sandbox,
                         wait,
                         deadline,
                         background,

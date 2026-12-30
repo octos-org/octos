@@ -163,6 +163,77 @@ fn decodes_streaming_reasoning_text_tool_calls_and_cache_usage() {
 }
 
 #[test]
+fn function_only_completion_drops_unconfirmed_delimiters_from_stream_and_history() {
+    let mut decoder = OaspDecoder::default();
+    let mut events = Vec::new();
+    for delta in ["\n\n", "<"] {
+        decoder
+            .push(
+                &json!({"type": "task.delta", "kind": "text", "delta": delta}),
+                &mut events,
+            )
+            .unwrap();
+    }
+    assert!(events.is_empty());
+    decoder
+        .push(
+            &json!({
+                "type": "task.completed", "status": "completed",
+                "output": [{"type":"function_call", "call_id":"c1", "name":"read_file", "arguments":"{}"}]
+            }),
+            &mut events,
+        )
+        .unwrap();
+    assert!(!events.iter().any(|e| matches!(e, Event::TextDelta(_))));
+    assert!(events.iter().any(|e| matches!(
+        e, Event::Done {reason: StopReason::ToolUse, blocks}
+        if matches!(blocks.as_slice(), [Block::ToolCall(call)] if call.name == "read_file")
+    )));
+}
+
+#[test]
+fn leading_symbols_survive_text_and_message_completions_exactly_once() {
+    for (deltas, output) in [
+        (vec!["\n", "<", "p>", "示例</p>"], json!([])),
+        (
+            vec!["<"],
+            json!([{"type":"message","content":[{"type":"output_text","text":"<"}]}]),
+        ),
+        (vec!["<", "="], json!([])),
+    ] {
+        let mut decoder = OaspDecoder::default();
+        let mut events = Vec::new();
+        let expected = deltas.concat();
+        for delta in deltas {
+            decoder
+                .push(
+                    &json!({"type":"task.delta", "kind":"text", "delta":delta}),
+                    &mut events,
+                )
+                .unwrap();
+        }
+        decoder
+            .push(
+                &json!({"type":"task.completed","output":output}),
+                &mut events,
+            )
+            .unwrap();
+        let visible = events
+            .iter()
+            .filter_map(|e| match e {
+                Event::TextDelta(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<String>();
+        assert_eq!(visible, expected);
+        assert!(events.iter().any(|e| matches!(
+            e, Event::Done {blocks, ..}
+            if matches!(blocks.as_slice(), [Block::Text { text }] if text == &expected)
+        )));
+    }
+}
+
+#[test]
 fn decoder_maps_truncated_tool_args_at_output_cap_to_max_tokens() {
     let mut dec = OaspDecoder::with_max_output(16_384);
     let mut evs = Vec::new();
@@ -1087,4 +1158,78 @@ async fn replayed_task_completed_does_not_emit_duplicate_telemetry() {
         .collect();
     assert_eq!(telemetries.len(), 1, "{telemetries:?}");
     assert_eq!(telemetries[0]["output_ctx_id"], "real_srv");
+}
+
+#[test]
+fn filter_session_anchors_drops_foreign_cluster_anchors() {
+    let http = HttpProvider::new(
+        Protocol::Oasp,
+        "ws://127.0.0.1:8000/v1/oasp/ws",
+        None,
+        "DeepSeek-V4.1-Flash",
+    )
+    .unwrap();
+    let provider = http.oasp().unwrap();
+    let mut raw = Vec::new();
+    for i in 0..4 {
+        raw.push(SemanticAnchor {
+            boundary_id: format!("session_anchor_{i}"),
+            ctx_id: Some("ctx_session_42".into()),
+            token_pos: (i as u64 + 1) * 1024,
+            ..Default::default()
+        });
+    }
+    for i in 0..253 {
+        raw.push(SemanticAnchor {
+            boundary_id: format!("foreign_anchor_{i}"),
+            ctx_id: Some(format!("ctx_other_{i}")),
+            token_pos: 2048,
+            ..Default::default()
+        });
+    }
+    provider.retain_session_anchors("ctx_session_42", &mut raw);
+    let filtered = raw;
+    assert_eq!(filtered.len(), 4);
+    assert!(
+        filtered
+            .iter()
+            .all(|a| a.ctx_id.as_deref() == Some("ctx_session_42"))
+    );
+}
+
+#[test]
+fn scoped_anchors_keep_only_live_entries_from_the_owning_response() {
+    let http = HttpProvider::new(
+        Protocol::Oasp,
+        "ws://127.0.0.1:8000/v1/oasp/ws",
+        None,
+        "DeepSeek-V4.1-Flash",
+    )
+    .unwrap();
+    let provider = http.oasp().unwrap();
+    let anchor = |owner: &str, name: &str| SemanticAnchor {
+        boundary_id: name.to_owned(),
+        ctx_id: Some(owner.to_owned()),
+        ..Default::default()
+    };
+    provider.held.lock().unwrap().insert(
+        "logical".to_owned(),
+        Held {
+            server: Some("context".to_owned()),
+            line: vec!["context".to_owned()],
+            anchors: vec![anchor("reply", "start"), anchor("reply", "removed")],
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        provider.logical_context_id("context").as_deref(),
+        Some("logical")
+    );
+    let mut live = vec![anchor("reply", "start"), anchor("different", "start")];
+    provider.retain_session_anchors("context", &mut live);
+    assert_eq!(live.len(), 1);
+    assert_eq!(live[0].ctx_id.as_deref(), Some("reply"));
+    live.clear();
+    provider.retain_session_anchors("context", &mut live);
+    assert!(live.is_empty());
 }

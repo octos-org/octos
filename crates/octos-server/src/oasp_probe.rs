@@ -5,7 +5,7 @@
 use std::collections::BTreeSet;
 use std::time::Duration;
 
-use oasp_sdk::{ClientInfo, HelloParams, OaspClient, OaspEndpoint, PROFILE_SEMANTIC_V1};
+use oasp_sdk::{ClientInfo, HelloParams, Modality, OaspClient, OaspEndpoint, PROFILE_SEMANTIC_V1};
 use octos_ui_protocol::{ProfileLlmTestResult, RpcError};
 use serde_json::{Value, json};
 
@@ -60,9 +60,10 @@ pub async fn test_oasp_llm_route(
     let mut discovered = BTreeSet::new();
     match OaspClient::connect_with_timeout(endpoint.clone(), hello, OASP_PROBE_TIMEOUT).await {
         Ok(client) => {
-            for model in &client.hello().models {
+            let models = &client.hello().models;
+            for model in models {
                 let id = model.id.trim();
-                if !id.is_empty() {
+                if !id.is_empty() && matches!(model.modality, Modality::Llm | Modality::Vlm) {
                     discovered.insert(id.to_string());
                 }
             }
@@ -74,7 +75,7 @@ pub async fn test_oasp_llm_route(
                 .any(|p| p == PROFILE_SEMANTIC_V1);
             client.close();
 
-            if discovered.is_empty()
+            if models.is_empty()
                 && let Some(origin) = endpoint.http_origin()
                 && let Ok(http_models) =
                     probe_companion_models(&origin, cleaned_key.as_deref(), allow_private).await

@@ -280,6 +280,8 @@ pub(crate) fn is_previewable_deliverable_ext(ext: &str) -> bool {
             | "gif"
             | "csv"
             | "pptx"
+            | "designcraft"
+            | "idml"
             | "docx"
             | "xlsx"
             | "mp3"
