@@ -36,6 +36,7 @@ pub struct TurnCitations {
     by_chunk: HashMap<String, u32>,
     next_index: u32,
     strict_with_sources: bool,
+    retrieved_in_turn: bool,
 }
 
 impl TurnCitations {
@@ -74,10 +75,12 @@ impl TurnCitations {
             next_index: max_idx + 1,
             strict_with_sources: notebook.grounding_mode == GroundingMode::StrictSources
                 && !notebook.source_ids.is_empty(),
+            retrieved_in_turn: false,
         }
     }
 
     fn record_hit(&mut self, hit: &NotebookChunkHit) -> u32 {
+        self.retrieved_in_turn = true;
         if let Some(&existing) = self.by_chunk.get(&hit.chunk_id) {
             return existing;
         }
@@ -531,24 +534,42 @@ pub fn finalize_turn_reply(
     let Some(recorded) = recorded else {
         return Vec::new();
     };
-    let (all, strict_with_sources) = {
+    let (all, strict_with_sources, retrieved_in_turn) = {
         let guard = recorded.lock().unwrap_or_else(|e| e.into_inner());
-        (guard.all_citations(), guard.strict_with_sources)
+        (
+            guard.all_citations(),
+            guard.strict_with_sources,
+            guard.retrieved_in_turn,
+        )
     };
+    if !strict_with_sources && all.is_empty() {
+        return Vec::new();
+    }
     let (sanitized, citations, stripped_hallucinated) =
         sanitize_and_extract_citations(reply_text, &all);
-    if stripped_hallucinated {
-        *reply_text = sanitized;
-        let _ = events.send(TurnEvent::Warning {
-            message:
-                "Removed unverified citation references that did not match retrieved passages."
-                    .into(),
-        });
+    if strict_with_sources {
+        if stripped_hallucinated {
+            *reply_text = sanitized;
+            let _ = events.send(TurnEvent::Warning {
+                message:
+                    "Removed unverified citation references that did not match retrieved passages."
+                        .into(),
+            });
+        }
+        if citations.is_empty() && !looks_like_source_refusal(reply_text) {
+            let _ = events.send(TurnEvent::Warning {
+                message: "Strict Sources-only reply contained no verified inline citations.".into(),
+            });
+        }
+        return citations;
     }
-    if strict_with_sources && citations.is_empty() && !looks_like_source_refusal(reply_text) {
-        let _ = events.send(TurnEvent::Warning {
-            message: "Strict Sources-only reply contained no verified inline citations.".into(),
-        });
+    // Hybrid (`Sources + tools`): preserve external web/report reference markers
+    // such as `[1]`, `[2]` without stripping text or emitting false-positive warnings.
+    // When this turn did not call `notebook_retrieve` and the reply contains non-notebook
+    // citation indices (e.g. a web research bibliography), avoid misbinding those indices
+    // to older notebook passages from earlier turns.
+    if !retrieved_in_turn && stripped_hallucinated {
+        return Vec::new();
     }
     citations
 }
@@ -631,5 +652,81 @@ mod tests {
         assert!(stripped);
         assert_eq!(cleaned, "Canoe [1]. Tag. Pelicans [3].");
         assert_eq!(used.iter().map(|c| c.index).collect::<Vec<_>>(), [1, 3]);
+    }
+
+    #[test]
+    fn hybrid_turn_without_retrieval_preserves_web_citations_and_emits_no_warning() {
+        let history: Vec<MessageRecord> = serde_json::from_value(json!([{
+            "id": "m1", "session_id": "s", "seq": 1, "role": "assistant",
+            "content": "Canoe [1].", "created_at": "2026-12-27T00:00:00Z",
+            "citations": [
+                {"index":1, "source_id":"lagoon", "source_title":"Lagoon", "chunk_id":"c1", "quote":"Canoe"}
+            ]
+        }])).unwrap();
+        let config = NotebookTurnConfig {
+            grounding_mode: GroundingMode::Hybrid,
+            source_ids: vec!["lagoon".into()],
+        };
+        let recorded = Arc::new(StdMutex::new(TurnCitations::from_history(
+            &history, &config,
+        )));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut reply = "Deep research summary [1] and [2] and [12].".to_string();
+        let used = finalize_turn_reply(&mut reply, Some(&recorded), &tx);
+        assert_eq!(reply, "Deep research summary [1] and [2] and [12].");
+        assert!(used.is_empty(), "must not misbind web [1] to prior PDF");
+        assert!(rx.try_recv().is_err(), "must not emit false warning");
+    }
+
+    #[test]
+    fn hybrid_turn_with_retrieval_keeps_verified_chips_without_stripping_web_refs() {
+        let config = NotebookTurnConfig {
+            grounding_mode: GroundingMode::Hybrid,
+            source_ids: vec!["lagoon".into()],
+        };
+        let mut citations = TurnCitations::from_history(&[], &config);
+        let hit: NotebookChunkHit = serde_json::from_value(json!({
+            "source_id":"lagoon", "source_title":"Lagoon", "chunk_id":"c1", "chunk_index":0,
+            "text":"Pelicans", "snippet":"Pelicans", "score":1.0
+        }))
+        .unwrap();
+        assert_eq!(citations.record_hit(&hit), 1);
+        let recorded = Arc::new(StdMutex::new(citations));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut reply = "Notebook fact [1] and web note [9].".to_string();
+        let used = finalize_turn_reply(&mut reply, Some(&recorded), &tx);
+        assert_eq!(reply, "Notebook fact [1] and web note [9].");
+        assert_eq!(used.iter().map(|c| c.index).collect::<Vec<_>>(), [1]);
+        assert!(rx.try_recv().is_err(), "must not warn in hybrid mode");
+    }
+
+    #[test]
+    fn strict_sources_turn_still_strips_unverified_and_emits_warning() {
+        let config = NotebookTurnConfig {
+            grounding_mode: GroundingMode::StrictSources,
+            source_ids: vec!["lagoon".into()],
+        };
+        let mut citations = TurnCitations::from_history(&[], &config);
+        let hit: NotebookChunkHit = serde_json::from_value(json!({
+            "source_id":"lagoon", "source_title":"Lagoon", "chunk_id":"c1", "chunk_index":0,
+            "text":"Pelicans", "snippet":"Pelicans", "score":1.0
+        }))
+        .unwrap();
+        assert_eq!(citations.record_hit(&hit), 1);
+        let recorded = Arc::new(StdMutex::new(citations));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut reply = "Fact [1] and hallucinated [9].".to_string();
+        let used = finalize_turn_reply(&mut reply, Some(&recorded), &tx);
+        assert_eq!(reply, "Fact [1] and hallucinated.");
+        assert_eq!(used.iter().map(|c| c.index).collect::<Vec<_>>(), [1]);
+        match rx.try_recv().expect("expected warning") {
+            TurnEvent::Warning { message } => {
+                assert_eq!(
+                    message,
+                    "Removed unverified citation references that did not match retrieved passages."
+                );
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
     }
 }

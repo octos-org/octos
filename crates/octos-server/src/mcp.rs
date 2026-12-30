@@ -498,7 +498,7 @@ impl McpManager {
         stdin.flush().await?;
 
         let _ = tokio::time::timeout(
-            Duration::from_secs(5),
+            octos_harness::McpManager::INITIALIZE_TIMEOUT,
             read_bounded_line(&mut reader, MAX_STDIO_PROBE_LINE_BYTES),
         )
         .await??;

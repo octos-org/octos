@@ -988,6 +988,11 @@ async fn closing_running_peer_stays_closed_after_turn_exits_and_rejects_new_inpu
     assert_eq!(sent.delivered, "started");
     started.notified().await;
 
+    assert!(mgr.reopen_peer("slow-helper", "u1").is_err());
+    assert_eq!(
+        store.get_peer("slow-helper").unwrap().unwrap().status,
+        PeerStatus::Running
+    );
     // Close peer while its turn is actively running.
     let closed = mgr.close_peer("slow-helper", "u1").await.unwrap();
     assert_eq!(closed.status, PeerStatus::Closed);
@@ -1007,4 +1012,11 @@ async fn closing_running_peer_stays_closed_after_turn_exits_and_rejects_new_inpu
         .await
         .unwrap_err();
     assert!(err.contains("closed"), "expected closed error, got: {err}");
+    mgr.reopen_peer("slow-helper", "u1").unwrap();
+    let transcript = store
+        .list_active_branch_messages(&after.peer_session_id)
+        .unwrap();
+    assert_eq!(transcript.len(), 1);
+    assert!(transcript[0].content.contains("long task"));
+    assert!(mgr.task_history(&after.peer_session_id).unwrap().is_empty());
 }

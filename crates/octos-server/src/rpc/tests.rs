@@ -1342,6 +1342,26 @@ async fn auto_import_deliverable_upserts_report_into_notebook_sources_and_skips_
 }
 
 #[test]
+fn editorial_downloads_include_print_and_editable_files_but_skip_working_scripts() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path();
+    let start = std::time::SystemTime::now();
+    for file in ["issue.pdf", "issue.designcraft", "issue.IDML", "work.dcs"] {
+        std::fs::File::create(ws.join(file)).unwrap();
+    }
+    let paths = collect_turn_deliverables(
+        ws,
+        "Print `issue.pdf` and sources `issue.designcraft`, `issue.IDML`. Draft `work.dcs`.",
+        &[],
+        start,
+    );
+    assert_eq!(
+        paths.into_iter().map(|(path, _)| path).collect::<Vec<_>>(),
+        ["issue.pdf", "issue.designcraft", "issue.IDML"]
+    );
+}
+
+#[test]
 fn collect_turn_deliverables_finds_script_html_and_md_and_ignores_stale_or_code() {
     let dir = tempfile::tempdir().unwrap();
     let ws = dir.path();
@@ -1373,6 +1393,39 @@ fn collect_turn_deliverables_finds_script_html_and_md_and_ignores_stale_or_code(
     // Future turn_start treats previously written file as stale when only mentioned in prose.
     let future = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
     assert!(collect_turn_deliverables(ws, &reply, &[], future).is_empty());
+}
+
+#[test]
+fn collect_turn_deliverables_drops_work_qa_images_when_pptx_delivered() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path();
+    std::fs::create_dir_all(ws.join("output")).unwrap();
+    std::fs::create_dir_all(ws.join("work/d2/rendered")).unwrap();
+
+    let turn_start = std::time::SystemTime::now();
+    std::fs::write(ws.join("output/deck.pptx"), b"pptx").unwrap();
+    std::fs::write(ws.join("output/chart.png"), b"png").unwrap();
+    std::fs::write(ws.join("work/final-sheet.png"), b"sheet").unwrap();
+    std::fs::write(ws.join("work/d2/rendered/slide-001.png"), b"slide").unwrap();
+
+    // When output/deck.pptx is delivered, work/ QA images are suppressed while output/ images stay.
+    let reply = "交付 `output/deck.pptx`，质检图 `work/final-sheet.png` 和 `work/d2/rendered/slide-001.png`。";
+    let found = collect_turn_deliverables(ws, reply, &[], turn_start);
+    let rels: Vec<&str> = found.iter().map(|(r, _)| r.as_str()).collect();
+    assert_eq!(rels, vec!["output/deck.pptx"]);
+
+    // Explicit non-work image alongside PPTX is preserved after PPTX.
+    let reply_with_chart =
+        "附图 `output/chart.png` 和演示文稿 `output/deck.pptx`，以及 `work/final-sheet.png`。";
+    let found = collect_turn_deliverables(ws, reply_with_chart, &[], turn_start);
+    let rels: Vec<&str> = found.iter().map(|(r, _)| r.as_str()).collect();
+    assert_eq!(rels, vec!["output/deck.pptx", "output/chart.png"]);
+
+    // If a turn ONLY mentions an image under work/ (no primary deck/doc), keep it visible.
+    let image_only = "生成预览图 `work/final-sheet.png`。";
+    let found = collect_turn_deliverables(ws, image_only, &[], turn_start);
+    let rels: Vec<&str> = found.iter().map(|(r, _)| r.as_str()).collect();
+    assert_eq!(rels, vec!["work/final-sheet.png"]);
 }
 
 #[tokio::test]
@@ -1455,5 +1508,237 @@ async fn strict_sources_turn_skips_pre_turn_workspace_checkpoint() {
             .list_checkpoints(&sess.session_id)
             .is_empty(),
         "strict_sources turns cannot write files and must not copy the workspace"
+    );
+}
+
+#[tokio::test]
+async fn turn_error_preserves_deliverables_and_persists_error_record_for_hydrate() {
+    use crate::backend::{TurnBackend, TurnEvent, TurnHandle, TurnRequest};
+    use octos_ui_protocol::{ToolCallRecord, ToolStatusItem, TurnUsage};
+
+    struct PartialFailBackend {
+        report_rel: String,
+    }
+    #[async_trait::async_trait]
+    impl TurnBackend for PartialFailBackend {
+        async fn start_turn(
+            &self,
+            req: TurnRequest,
+            events: mpsc::Sender<TurnEvent>,
+        ) -> eyre::Result<TurnHandle> {
+            let handle = TurnHandle::new(req.turn_id.clone());
+            self.start_turn_with_handle(req, events, handle).await
+        }
+
+        async fn start_turn_with_handle(
+            &self,
+            _req: TurnRequest,
+            events: mpsc::Sender<TurnEvent>,
+            handle: TurnHandle,
+        ) -> eyre::Result<TurnHandle> {
+            let rel = self.report_rel.clone();
+            tokio::spawn(async move {
+                let _ = events.send(TurnEvent::Started).await;
+                let _ = events
+                    .send(TurnEvent::MessageDelta {
+                        delta: "Checking the PDF first...".into(),
+                    })
+                    .await;
+                let _ = events
+                    .send(TurnEvent::FileAttached {
+                        handle: rel.clone(),
+                        filename: "raw_workflow_report.md".into(),
+                        mime_type: Some("text/markdown".into()),
+                    })
+                    .await;
+                let _ = events
+                    .send(TurnEvent::Error {
+                        message: "[provider_error] HTTP 502 upstream".into(),
+                        tool_calls: vec![ToolCallRecord {
+                            tool_call_id: "tc_1".into(),
+                            name: "workflow_run".into(),
+                            arguments: json!({ "workflow": "deep_research" }),
+                            output: Some("wrote raw_workflow_report.md".into()),
+                            is_error: false,
+                        }],
+                        usage: Some(TurnUsage {
+                            input_tokens: 100,
+                            output_tokens: 20,
+                            cache_read_tokens: 0,
+                            cache_write_tokens: 0,
+                            ..TurnUsage::default()
+                        }),
+                    })
+                    .await;
+            });
+            Ok(handle)
+        }
+
+        async fn respond_approval(
+            &self,
+            _session_id: &str,
+            _request_id: &str,
+            _decision: octos_ui_protocol::ApprovalDecision,
+        ) -> eyre::Result<()> {
+            Ok(())
+        }
+
+        async fn respond_user_question(
+            &self,
+            _session_id: &str,
+            _request_id: &str,
+            _answers: Value,
+        ) -> eyre::Result<()> {
+            Ok(())
+        }
+
+        async fn list_builtin_tools(&self) -> Vec<ToolStatusItem> {
+            Vec::new()
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::write(ws.join("raw_workflow_report.md"), "# Partial Report\n").unwrap();
+
+    let store = Arc::new(octos_store::Store::open(dir.path()).unwrap());
+    let user = store
+        .ensure_user_with_id("local", "local@octos.local", "Local", UserRole::Admin)
+        .unwrap();
+    let ws_str = ws.to_string_lossy().to_string();
+    let (profile, _) = store
+        .upsert_profile(&user.id, "Local", Some(&ws_str))
+        .unwrap();
+    let (sess, _) = store
+        .open_or_create_session(None, &profile.id, &user.id, &ws_str, None, None)
+        .unwrap();
+
+    let cfg = crate::ServerConfig::new(
+        "127.0.0.1:0".parse().unwrap(),
+        true,
+        dir.path().to_path_buf(),
+    );
+    let backend = Arc::new(PartialFailBackend {
+        report_rel: "raw_workflow_report.md".into(),
+    });
+    let state = crate::AppState::new(cfg, store.clone(), backend);
+    let id = AuthIdentity {
+        user,
+        is_admin_token: true,
+        raw_token: None,
+    };
+    let mut rx = state.hub.subscribe_events();
+
+    dispatch(
+        &state,
+        &id,
+        methods::TURN_START,
+        json!({
+            "session_id": sess.session_id,
+            "input": "fact check pdf",
+            "permission_profile": "sandbox"
+        }),
+    )
+    .await
+    .unwrap();
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut saw_error = false;
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Ok(ev)) = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv()).await
+            && ev.notification.method == octos_ui_protocol::events::TURN_ERROR
+        {
+            saw_error = true;
+            break;
+        }
+    }
+    assert!(saw_error, "expected turn/error event");
+
+    let hydrated = dispatch(
+        &state,
+        &id,
+        methods::SESSION_HYDRATE,
+        json!({ "session_id": sess.session_id }),
+    )
+    .await
+    .unwrap();
+    let msgs = hydrated["messages"].as_array().unwrap();
+    assert_eq!(
+        msgs.len(),
+        3,
+        "expected user + partial assistant + persisted error row, got {msgs:?}"
+    );
+    assert_eq!(msgs[0]["role"], "user");
+    assert_eq!(msgs[1]["role"], "assistant");
+    assert_eq!(msgs[1]["media"][0]["handle"], "raw_workflow_report.md");
+    assert_eq!(msgs[2]["role"], "error");
+    assert_eq!(msgs[2]["content"], "[provider_error] HTTP 502 upstream");
+    assert!(
+        msgs[2]["usage"].is_null(),
+        "usage must not be double-counted when already recorded on partial assistant row"
+    );
+
+    // Reloading the persisted history into Harness must ignore role="error" and
+    // preserve valid alternating roles even if a follow-up user turn also failed.
+    let persisted = store.list_active_branch_messages(&sess.session_id).unwrap();
+    let converted = crate::harness_backend::convert_history(&persisted);
+    assert_eq!(converted.len(), 4);
+    assert_eq!(converted[0].role, octos_llm::Role::User);
+    assert_eq!(converted[1].role, octos_llm::Role::Assistant);
+    assert_eq!(converted[2].role, octos_llm::Role::User);
+    assert_eq!(converted[3].role, octos_llm::Role::Assistant);
+}
+
+#[test]
+fn convert_history_coalesces_consecutive_users_and_closes_tool_only_assistant() {
+    use octos_ui_protocol::{MessageRecord, ToolCallRecord};
+
+    let mk = |seq: i64, role: &str, content: &str, tool_calls: Vec<ToolCallRecord>| MessageRecord {
+        id: format!("m{seq}"),
+        session_id: "s1".into(),
+        seq,
+        turn_id: Some(format!("t{seq}")),
+        role: role.into(),
+        content: content.into(),
+        reasoning: None,
+        tool_calls,
+        media: Vec::new(),
+        citations: Vec::new(),
+        usage: None,
+        created_at: chrono::Utc::now(),
+    };
+    let records = vec![
+        mk(1, "user", "first prompt", vec![]),
+        mk(
+            2,
+            "assistant",
+            "",
+            vec![ToolCallRecord {
+                tool_call_id: "tc1".into(),
+                name: "search".into(),
+                arguments: json!({"q": "x"}),
+                output: Some("hit".into()),
+                is_error: false,
+            }],
+        ),
+        mk(3, "error", "[provider_error] boom", vec![]),
+        mk(4, "user", "second prompt", vec![]),
+        mk(5, "error", "[provider_error] boom 2", vec![]),
+        mk(6, "user", "continue", vec![]),
+    ];
+
+    let converted = crate::harness_backend::convert_history(&records);
+    let roles: Vec<_> = converted.iter().map(|m| m.role).collect();
+    assert_eq!(
+        roles,
+        vec![
+            octos_llm::Role::User,
+            octos_llm::Role::Assistant,
+            octos_llm::Role::User,
+            octos_llm::Role::Assistant,
+            octos_llm::Role::User,
+        ],
+        "converted history must strictly alternate without consecutive User rows or bare ToolResult tails"
     );
 }

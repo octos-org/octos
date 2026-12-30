@@ -1069,3 +1069,52 @@ async fn http_provider_with_oasp_shared_ctx_seeds_turn_one_without_env() {
     assert_eq!(submits[0].1["ctx_id"], "cli-root-ctx");
     assert!(submits[0].1.get("instructions").is_none());
 }
+
+#[tokio::test]
+async fn rpc_502_on_continued_context_clears_held_and_retries_whole() {
+    let answer = answering();
+    let (provider, calls) = serve(move |connection, call| {
+        if call["method"] == "task.submit" && call["params"].get("ctx_id").is_some() {
+            return vec![Do::Send(json!({
+                "jsonrpc": "2.0",
+                "id": call["id"],
+                "error": {"code": -32000, "message": "upstream context rejected"}
+            }))];
+        }
+        answer(connection, call)
+    })
+    .await;
+
+    let control = provider.control().unwrap();
+    let ctx = control.create_context(None).await.unwrap();
+
+    // Turn 1 establishes srv1.
+    let mut r1 = ask(Some(&ctx), &[(USER, "one")]);
+    r1.system = "sys".into();
+    let ev1: Vec<_> = provider.stream(r1).collect().await;
+    assert!(ev1.iter().any(|e| matches!(e, Ok(Event::Done { .. }))));
+
+    // Turn 2 sends ctx_id="srv1", server rejects with -32000 (mapped to 502)
+    // before forwarding output -> must clear held continuation and retry whole!
+    let mut r2 = ask(
+        Some(&ctx),
+        &[(USER, "one"), (ASSISTANT, "ok"), (USER, "two")],
+    );
+    r2.system = "sys".into();
+    let ev2: Vec<_> = provider.stream(r2).collect().await;
+    assert!(
+        ev2.iter().any(|e| matches!(e, Ok(Event::Done { .. }))),
+        "expected whole-request recovery after -32000 on continued ctx_id, got {ev2:?}"
+    );
+
+    let submits = called(&calls, "task.submit");
+    assert_eq!(submits.len(), 3);
+    assert!(submits[0].1.get("ctx_id").is_none());
+    assert_eq!(submits[1].1["ctx_id"], "srv1");
+    assert!(
+        submits[2].1.get("ctx_id").is_none(),
+        "retry after -32000 must drop stale ctx_id and send full instructions/history"
+    );
+    assert_eq!(submits[2].1["instructions"], "sys");
+    assert_eq!(submits[2].1["delta"].as_array().unwrap().len(), 3);
+}

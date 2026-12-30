@@ -820,47 +820,16 @@ pub(super) async fn handle_turn_start(
                                 .await;
                         }
                     }
-                    for (rel, abs) in
-                        collect_turn_deliverables(root, &final_text, &tool_calls, turn_started_at)
-                    {
-                        if turn_deliverables.iter().any(|item| item.handle == rel) {
-                            continue;
-                        }
-                        let filename = abs
-                            .file_name()
-                            .and_then(|s| s.to_str())
-                            .unwrap_or(&rel)
-                            .to_string();
-                        let ext = abs
-                            .extension()
-                            .and_then(|e| e.to_str())
-                            .map(str::to_ascii_lowercase)
-                            .unwrap_or_default();
-                        let mime_type = if ext.is_empty() {
-                            None
-                        } else {
-                            Some(crate::notebook_chunk::guess_mime(&ext).to_string())
-                        };
-                        let size_bytes = std::fs::metadata(&abs).ok().map(|m| m.len());
-                        st.hub.emit_session_event(
-                            &sid,
-                            Some(&tid),
-                            events::FILE_ATTACHED,
-                            json!({
-                                "handle": rel,
-                                "path": rel,
-                                "filename": filename,
-                                "mime_type": mime_type,
-                                "size_bytes": size_bytes,
-                            }),
-                        );
-                        turn_deliverables.push(octos_ui_protocol::MediaAttachment {
-                            handle: rel,
-                            filename,
-                            mime_type,
-                            size_bytes,
-                        });
-                    }
+                    append_discovered_deliverables(
+                        &st,
+                        &sid,
+                        &tid,
+                        root,
+                        &final_text,
+                        &tool_calls,
+                        turn_started_at,
+                        &mut turn_deliverables,
+                    );
                     let _ = st
                         .store
                         .append_message_with_citations(octos_store::NewMessage {
@@ -953,9 +922,31 @@ pub(super) async fn handle_turn_start(
                         })
                         .await;
                     }
+                    let root = Path::new(&sess_for_pump.workspace_root);
+                    for item in &mut turn_deliverables {
+                        if let Some((_, path)) =
+                            crate::notebook_ingest::workspace_relative_deliverable(
+                                root,
+                                &item.handle,
+                            )
+                        {
+                            item.size_bytes = std::fs::metadata(path).ok().map(|meta| meta.len());
+                        }
+                    }
+                    append_discovered_deliverables(
+                        &st,
+                        &sid,
+                        &tid,
+                        root,
+                        &streamed_text,
+                        &tool_calls,
+                        turn_started_at,
+                        &mut turn_deliverables,
+                    );
                     let has_partial = !tool_calls.is_empty()
                         || !streamed_text.trim().is_empty()
-                        || !streamed_reasoning.trim().is_empty();
+                        || !streamed_reasoning.trim().is_empty()
+                        || !turn_deliverables.is_empty();
                     if has_partial {
                         let partial_reasoning = if streamed_reasoning.is_empty() {
                             None
@@ -969,12 +960,25 @@ pub(super) async fn handle_turn_start(
                             &streamed_text,
                             partial_reasoning,
                             &tool_calls,
-                            &[],
+                            &turn_deliverables,
                             usage.as_ref(),
                         );
-                    } else if let Some(usage) = &usage {
-                        let _ = st.store.set_turn_usage(&sid, &tid, usage);
                     }
+                    let error_text = if message.trim().is_empty() {
+                        "turn failed"
+                    } else {
+                        message.as_str()
+                    };
+                    let _ = st.store.append_message(
+                        &sid,
+                        Some(&tid),
+                        "error",
+                        error_text,
+                        None,
+                        &[],
+                        &[],
+                        if has_partial { None } else { usage.as_ref() },
+                    );
                     st.hub.emit_session_event(
                         &sid,
                         Some(&tid),
@@ -997,6 +1001,16 @@ pub(super) async fn handle_turn_start(
                 })
                 .await;
             }
+            let _ = st.store.append_message(
+                &sid,
+                Some(&tid),
+                "error",
+                "turn stream ended unexpectedly",
+                None,
+                &[],
+                &turn_deliverables,
+                None,
+            );
             st.hub.emit_session_event(
                 &sid,
                 Some(&tid),
@@ -1012,6 +1026,58 @@ pub(super) async fn handle_turn_start(
         session_id: sess.session_id,
         turn_id,
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_discovered_deliverables(
+    st: &Arc<AppState>,
+    sid: &str,
+    tid: &str,
+    root: &Path,
+    text: &str,
+    tool_calls: &[octos_ui_protocol::ToolCallRecord],
+    turn_started_at: std::time::SystemTime,
+    turn_deliverables: &mut Vec<octos_ui_protocol::MediaAttachment>,
+) {
+    for (rel, abs) in collect_turn_deliverables(root, text, tool_calls, turn_started_at) {
+        if turn_deliverables.iter().any(|item| item.handle == rel) {
+            continue;
+        }
+        let filename = abs
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&rel)
+            .to_string();
+        let ext = abs
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+        let mime_type = if ext.is_empty() {
+            None
+        } else {
+            Some(crate::notebook_chunk::guess_mime(&ext).to_string())
+        };
+        let size_bytes = std::fs::metadata(&abs).ok().map(|m| m.len());
+        st.hub.emit_session_event(
+            sid,
+            Some(tid),
+            events::FILE_ATTACHED,
+            json!({
+                "handle": rel,
+                "path": rel,
+                "filename": filename,
+                "mime_type": mime_type,
+                "size_bytes": size_bytes,
+            }),
+        );
+        turn_deliverables.push(octos_ui_protocol::MediaAttachment {
+            handle: rel,
+            filename,
+            mime_type,
+            size_bytes,
+        });
+    }
 }
 
 /// Discover user-facing deliverable files (`.html`, `.md`, `.pdf`, `.svg`, images,
@@ -1108,7 +1174,67 @@ pub(super) fn collect_turn_deliverables(
         push_if_deliverable(candidate, true);
     }
 
+    // When a turn delivers a primary document/presentation artifact (e.g. `output/deck.pptx`),
+    // suppress intermediate QA render images living under `work/` (such as `work/final-sheet.png`
+    // or `work/.../slide-001.png`) so they do not crowd out the real deliverable.
+    let has_primary_deliverable = found.iter().any(|(rel, _)| is_primary_deliverable(rel));
+    if has_primary_deliverable {
+        found.retain(|(rel, _)| !is_work_intermediate_image(rel));
+    }
+    found.sort_by_key(|(rel, _)| deliverable_display_rank(rel));
+
     found
+}
+
+fn rel_ext(rel: &str) -> String {
+    Path::new(rel)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default()
+}
+
+fn is_work_dir_path(rel: &str) -> bool {
+    let trimmed = rel.trim_start_matches("./");
+    trimmed.starts_with("work/") || trimmed.contains("/work/")
+}
+
+fn is_primary_deliverable(rel: &str) -> bool {
+    if is_work_dir_path(rel) {
+        return false;
+    }
+    matches!(
+        rel_ext(rel).as_str(),
+        "pptx"
+            | "html"
+            | "htm"
+            | "pdf"
+            | "docx"
+            | "xlsx"
+            | "designcraft"
+            | "idml"
+            | "md"
+            | "markdown"
+    )
+}
+
+fn is_work_intermediate_image(rel: &str) -> bool {
+    is_work_dir_path(rel)
+        && matches!(
+            rel_ext(rel).as_str(),
+            "png" | "jpg" | "jpeg" | "webp" | "gif"
+        )
+}
+
+fn deliverable_display_rank(rel: &str) -> u8 {
+    match rel_ext(rel).as_str() {
+        "pptx" | "pdf" | "designcraft" | "idml" => 0,
+        "html" | "htm" => 1,
+        "docx" | "xlsx" => 2,
+        "md" | "markdown" | "csv" => 3,
+        "mp4" | "webm" | "mp3" | "wav" | "m4a" | "ogg" => 4,
+        _ => 5,
+    }
 }
 
 pub(super) async fn auto_import_deliverable_to_notebook(

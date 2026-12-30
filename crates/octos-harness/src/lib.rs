@@ -3,6 +3,7 @@ pub mod board;
 mod checkpoint;
 pub mod codemode;
 pub mod commands;
+pub mod container;
 mod context;
 mod context_aging;
 mod exec;
@@ -39,6 +40,7 @@ pub use commands::{
     PromptCommand, PromptCommandInfo, discover_prompt_commands, expand_template,
     find_prompt_command, try_expand_slash_command,
 };
+pub use container::{ContainerPool, ContainerSandboxConfig, sweep_orphan_containers};
 pub use exec_policy::{ExecPolicyDecision, ExecPolicyRules, suggest_exec_scope};
 pub use extensions::{
     AgentExtension, BeforeToolAction, BoaJsExtension, ExtensionInfo, discover_extensions,

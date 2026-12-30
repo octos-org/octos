@@ -5,6 +5,7 @@ use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use base64::Engine;
 use eyre::{Result, bail, eyre};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
@@ -35,6 +36,33 @@ impl SandboxNetProxy {
 
     /// Spawn a loopback-only domain-allowlisting proxy on `127.0.0.1:0`.
     pub(crate) async fn start(allowlist: Vec<String>) -> Result<Self> {
+        Self::start_with_options(allowlist, "127.0.0.1", None).await
+    }
+
+    /// Spawn an authenticated domain-allowlisting proxy reachable from a sandbox container.
+    ///
+    /// Returns the running proxy handle and the `HTTP_PROXY` URL containing an ephemeral
+    /// per-execution Basic auth token so no other container on the host can use this proxy.
+    pub(crate) async fn start_for_container(
+        allowlist: Vec<String>,
+        bind_addr: &str,
+        proxy_host: &str,
+    ) -> Result<(Self, String)> {
+        let token = generate_proxy_token();
+        let expected_header = format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode(format!("octos:{token}"))
+        );
+        let proxy = Self::start_with_options(allowlist, bind_addr, Some(expected_header)).await?;
+        let url = format!("http://octos:{token}@{proxy_host}:{}", proxy.port());
+        Ok((proxy, url))
+    }
+
+    async fn start_with_options(
+        allowlist: Vec<String>,
+        bind_addr: &str,
+        expected_auth: Option<String>,
+    ) -> Result<Self> {
         let normalized: Vec<String> = allowlist
             .into_iter()
             .filter_map(|d| normalize_allow_entry(&d))
@@ -42,11 +70,12 @@ impl SandboxNetProxy {
         if normalized.is_empty() {
             bail!("sandbox_network_allowlist contains no valid domain entries");
         }
-        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let listener = TcpListener::bind((bind_addr, 0)).await?;
         let port = listener.local_addr()?.port();
         let cancel = CancellationToken::new();
         let task_cancel = cancel.clone();
         let domains = Arc::new(normalized);
+        let auth = expected_auth.map(Arc::<str>::from);
         let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNS));
 
         tokio::spawn(async move {
@@ -62,16 +91,40 @@ impl SandboxNetProxy {
                     continue;
                 };
                 let domains = domains.clone();
+                let auth = auth.clone();
                 let conn_cancel = task_cancel.clone();
                 tokio::spawn(async move {
                     let _permit = permit;
-                    let _ = handle_proxy_connection(stream, &domains, conn_cancel).await;
+                    let _ = handle_proxy_connection(stream, &domains, auth.as_deref(), conn_cancel)
+                        .await;
                 });
             }
         });
 
         Ok(Self { port, cancel })
     }
+}
+
+fn generate_proxy_token() -> String {
+    #[cfg(unix)]
+    {
+        use std::io::Read;
+        if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+            let mut bytes = [0u8; 16];
+            if f.read_exact(&mut bytes).is_ok() {
+                let mut out = String::with_capacity(32);
+                for b in bytes {
+                    out.push_str(&format!("{b:02x}"));
+                }
+                return out;
+            }
+        }
+    }
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    let a = RandomState::new().build_hasher().finish();
+    let b = RandomState::new().build_hasher().finish();
+    format!("{a:016x}{b:016x}")
 }
 
 /// Configure a sandboxed `tokio::process::Command` to route outbound HTTP/HTTPS exclusively
@@ -243,6 +296,7 @@ async fn resolve_safe_target(
 async fn handle_proxy_connection(
     stream: TcpStream,
     allowlist: &[String],
+    expected_auth: Option<&str>,
     cancel: CancellationToken,
 ) -> Result<()> {
     let mut reader = BufReader::new(stream);
@@ -268,6 +322,18 @@ async fn handle_proxy_connection(
         headers.push(line);
         if headers.len() > 128 {
             let _ = write_http_error(reader.get_mut(), 431, "Headers Too Large").await;
+            return Ok(());
+        }
+    }
+
+    if let Some(required) = expected_auth {
+        let authorized = headers.iter().any(|h| {
+            h.split_once(':').is_some_and(|(name, val)| {
+                name.trim().eq_ignore_ascii_case("proxy-authorization") && val.trim() == required
+            })
+        });
+        if !authorized {
+            let _ = write_http_error(reader.get_mut(), 407, "Proxy Authentication Required").await;
             return Ok(());
         }
     }
@@ -334,7 +400,8 @@ async fn handle_proxy_connection(
     };
     let mut forward = format!("{method} {path_and_query} {version}\r\n");
     for h in &headers {
-        if !h.to_ascii_lowercase().starts_with("proxy-connection:") {
+        let lower = h.to_ascii_lowercase();
+        if !lower.starts_with("proxy-connection:") && !lower.starts_with("proxy-authorization:") {
             forward.push_str(h);
         }
     }
@@ -399,6 +466,53 @@ mod tests {
         assert!(
             reply.starts_with("HTTP/1.1 403"),
             "expected 403, got: {reply}"
+        );
+    }
+
+    #[tokio::test]
+    async fn container_proxy_requires_ephemeral_token_and_enforces_allowlist() {
+        let (proxy, url) = SandboxNetProxy::start_for_container(
+            vec!["crates.io".into()],
+            "127.0.0.1",
+            "127.0.0.1",
+        )
+        .await
+        .unwrap();
+        // 1. Missing Proxy-Authorization must be rejected with 407.
+        let mut unauth = TcpStream::connect(("127.0.0.1", proxy.port()))
+            .await
+            .unwrap();
+        unauth
+            .write_all(b"CONNECT crates.io:443 HTTP/1.1\r\nHost: crates.io:443\r\n\r\n")
+            .await
+            .unwrap();
+        let mut buf = [0u8; 512];
+        let n = unauth.read(&mut buf).await.unwrap();
+        let reply = String::from_utf8_lossy(&buf[..n]);
+        assert!(
+            reply.starts_with("HTTP/1.1 407"),
+            "expected 407 without proxy token, got: {reply}"
+        );
+
+        // 2. Valid Proxy-Authorization passes auth and hits domain allowlist (403 on evil.example).
+        let parsed = reqwest::Url::parse(&url).unwrap();
+        let auth_val = base64::engine::general_purpose::STANDARD.encode(format!(
+            "{}:{}",
+            parsed.username(),
+            parsed.password().unwrap_or("")
+        ));
+        let mut authed = TcpStream::connect(("127.0.0.1", proxy.port()))
+            .await
+            .unwrap();
+        let req = format!(
+            "CONNECT evil.example:443 HTTP/1.1\r\nHost: evil.example:443\r\nProxy-Authorization: Basic {auth_val}\r\n\r\n"
+        );
+        authed.write_all(req.as_bytes()).await.unwrap();
+        let n2 = authed.read(&mut buf).await.unwrap();
+        let reply2 = String::from_utf8_lossy(&buf[..n2]);
+        assert!(
+            reply2.starts_with("HTTP/1.1 403"),
+            "expected 403 after valid proxy auth on disallowed host, got: {reply2}"
         );
     }
 

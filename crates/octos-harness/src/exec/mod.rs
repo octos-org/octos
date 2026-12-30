@@ -38,6 +38,7 @@ pub(crate) struct Commands {
     jobs: Mutex<HashMap<u64, Arc<Job>>>,
     spill_registry: Arc<SpillRegistry>,
     pty: PtyRegistry,
+    containers: Arc<crate::container::ContainerPool>,
 }
 
 impl Default for Commands {
@@ -50,6 +51,7 @@ impl Default for Commands {
             jobs: Mutex::default(),
             spill_registry: Arc::new(SpillRegistry::default()),
             pty: PtyRegistry::default(),
+            containers: Arc::new(crate::container::ContainerPool::default()),
         }
     }
 }
@@ -94,6 +96,7 @@ impl Commands {
             map.drain().map(|(_, job)| job).collect()
         };
         wait_jobs_stopped(jobs).await;
+        self.containers.shutdown_all().await;
     }
 
     pub(crate) async fn stop_foreground_and_wait(&self) {
@@ -251,6 +254,35 @@ impl Commands {
         deadline: Duration,
         background: bool,
     ) -> Result<(String, bool)> {
+        self.exec_with_container_policy(
+            script,
+            root,
+            cwd,
+            sandbox,
+            unrestricted_host,
+            sandbox_network_allowlist,
+            None,
+            wait,
+            deadline,
+            background,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn exec_with_container_policy(
+        &self,
+        script: &str,
+        root: &Path,
+        cwd: &Path,
+        sandbox: bool,
+        unrestricted_host: bool,
+        sandbox_network_allowlist: &[String],
+        container_sandbox: Option<&crate::container::ContainerSandboxConfig>,
+        wait: Duration,
+        deadline: Duration,
+        background: bool,
+    ) -> Result<(String, bool)> {
         {
             let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
             Self::reap_completed(&mut jobs, Instant::now(), COMPLETED_JOB_TTL, MAX_JOBS, None);
@@ -268,6 +300,25 @@ impl Commands {
             }
         }
         let deadline = deadline.clamp(Duration::from_millis(1), MAX_DEADLINE);
+
+        if sandbox
+            && !unrestricted_host
+            && let Some(container_cfg) = container_sandbox
+        {
+            return self
+                .exec_in_container(
+                    script,
+                    root,
+                    cwd,
+                    container_cfg,
+                    sandbox_network_allowlist,
+                    wait,
+                    deadline,
+                    background,
+                )
+                .await;
+        }
+
         let (mut command, scratch_guard) = crate::sandbox::build_command_with_policy(
             script,
             root,
@@ -410,6 +461,132 @@ impl Commands {
             .await
     }
 
+    #[allow(clippy::too_many_arguments)]
+    async fn exec_in_container(
+        &self,
+        script: &str,
+        root: &Path,
+        cwd: &Path,
+        container_cfg: &crate::container::ContainerSandboxConfig,
+        sandbox_network_allowlist: &[String],
+        wait: Duration,
+        deadline: Duration,
+        background: bool,
+    ) -> Result<(String, bool)> {
+        let (net_proxy, proxy_endpoint) = if !sandbox_network_allowlist.is_empty() {
+            let (proxy, proxy_url) = net_proxy::SandboxNetProxy::start_for_container(
+                sandbox_network_allowlist.to_vec(),
+                &container_cfg.proxy_bind_addr,
+                &container_cfg.proxy_host,
+            )
+            .await?;
+            (
+                Some(proxy),
+                Some(crate::container::ContainerProxyEndpoint { proxy_url }),
+            )
+        } else {
+            (None, None)
+        };
+        let spill_dir = root
+            .canonicalize()
+            .ok()
+            .and_then(|canon_root| workspace_spill_dir(&canon_root).map(|dir| (dir, canon_root)));
+        let spill_enabled = spill_dir.is_some();
+        let spill_writer = if spill_enabled {
+            global_spill_writer()
+        } else {
+            None
+        };
+
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
+        let (report, done) = watch::channel(None);
+        let output = Arc::new(Mutex::new(Buffer::with_spill_dir(
+            spill_enabled,
+            spill_dir,
+            spill_writer,
+            self.spill_registry.clone(),
+        )));
+        let cancel = CancellationToken::new();
+        let reaped = Arc::new(AtomicBool::new(false));
+        let job = Arc::new(Job {
+            child_id: None,
+            explicit_background: background,
+            collected: OnceLock::new(),
+            reaped: reaped.clone(),
+            done,
+            output: output.clone(),
+            cancel: cancel.clone(),
+        });
+        self.jobs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id, job);
+
+        let containers = self.containers.clone();
+        let cfg = container_cfg.clone();
+        let root_buf = root.to_path_buf();
+        let cwd_buf = cwd.to_path_buf();
+        let script_owned = script.to_string();
+
+        tokio::spawn(async move {
+            let _net_proxy = net_proxy;
+            let mut out_utf8 = Utf8StreamSplitter::default();
+            let mut err_utf8 = Utf8StreamSplitter::default();
+            let exec_result = containers
+                .exec_streaming(
+                    &cfg,
+                    &root_buf,
+                    &cwd_buf,
+                    &script_owned,
+                    proxy_endpoint.as_ref(),
+                    |chunk| out_utf8.push(chunk, &output),
+                    |chunk| err_utf8.push(chunk, &output),
+                    cancel,
+                    deadline,
+                )
+                .await;
+            reaped.store(true, Ordering::Release);
+            out_utf8.finish(&output);
+            err_utf8.finish(&output);
+            let status = match exec_result {
+                Ok(status) => status,
+                Err(err) => {
+                    output
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .append(format!("container sandbox error: {err}\n").as_bytes());
+                    "container_error".to_string()
+                }
+            };
+            let flush_rx = {
+                let mut buffer = output.lock().unwrap_or_else(|e| e.into_inner());
+                buffer.finish()
+            };
+            if let Some(rx) = flush_rx {
+                let outcome = tokio::time::timeout(Duration::from_secs(2), rx).await;
+                let mut buffer = output.lock().unwrap_or_else(|e| e.into_inner());
+                match outcome {
+                    Ok(Ok(FlushOutcome::Ok { capped, written })) => {
+                        buffer.mark_spill_flushed(capped, written);
+                    }
+                    Err(_) => {
+                        buffer.mark_spill_failed_and_abort(SPILL_FAIL_FLUSH_TIMEOUT);
+                    }
+                    Ok(Ok(FlushOutcome::Failed)) | Ok(Err(_)) => {
+                        buffer.mark_spill_failed_and_abort(SPILL_FAIL_FLUSH_FAILED);
+                    }
+                }
+            }
+            report.send_replace(Some(FinishedJob {
+                status,
+                finished_at: Instant::now(),
+            }));
+        });
+
+        self.observe(id, if background { Duration::ZERO } else { wait }, true)
+            .await
+    }
+
     pub(crate) async fn stop_job(&self, id: u64) -> Result<(String, bool)> {
         let job = {
             let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
@@ -529,7 +706,49 @@ impl Commands {
 impl Drop for Commands {
     fn drop(&mut self) {
         self.stop_all();
+        self.containers.spawn_shutdown_all();
         self.spill_registry.close_and_clean();
+    }
+}
+
+#[derive(Default)]
+struct Utf8StreamSplitter {
+    pending: Vec<u8>,
+}
+
+impl Utf8StreamSplitter {
+    fn push(&mut self, data: &[u8], output: &Arc<Mutex<Buffer>>) {
+        if data.is_empty() {
+            return;
+        }
+        self.pending.extend_from_slice(data);
+        let len = self.pending.len();
+        let ready = (0..len)
+            .rev()
+            .take(3)
+            .find(|&i| self.pending[i] & 0xc0 != 0x80)
+            .filter(|&i| {
+                std::str::from_utf8(&self.pending[i..len]).is_err_and(|e| e.error_len().is_none())
+            })
+            .unwrap_or(len);
+        if ready > 0 {
+            output
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .append(&self.pending[..ready]);
+            self.pending.drain(..ready);
+        }
+    }
+
+    fn finish(&mut self, output: &Arc<Mutex<Buffer>>) {
+        if !self.pending.is_empty() {
+            output
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .eof_tail
+                .extend_from_slice(&self.pending);
+            self.pending.clear();
+        }
     }
 }
 

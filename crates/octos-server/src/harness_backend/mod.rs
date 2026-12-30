@@ -45,13 +45,15 @@ impl SessionState {
     /// Keep the provider's prefix when all previous strict sources are still
     /// in scope. Neither unrestricted turns nor removed passages may be
     /// replayed into a strict turn, even as tool results or compacted text.
-    fn select_history(
+    fn prepare_turn(
         &mut self,
+        instructions: String,
         sources: Option<HashSet<String>>,
         history: &[MessageRecord],
     ) -> bool {
+        let instructions_changed = self.harness.set_instructions(instructions);
         let reset = match (&self.strict_sources, &sources) {
-            (None, None) => return false,
+            (None, None) => false,
             (Some(previous), Some(current)) => !previous.is_subset(current),
             _ => true,
         };
@@ -64,7 +66,7 @@ impl SessionState {
             self.harness.replace_history(messages);
         }
         self.strict_sources = sources;
-        reset
+        reset || instructions_changed
     }
 }
 
@@ -268,17 +270,10 @@ impl HarnessTurnBackend {
                 return Ok(existing.session.clone());
             }
             let ws = PathBuf::from(workspace_root);
-            let scoped_data_dir = match (self.data_dir.as_deref(), profile_id) {
-                (Some(base), Some(pid)) => crate::memory::profile_memory_data_dir(base, pid).ok(),
-                (Some(base), None) => Some(base.to_path_buf()),
-                (None, _) => None,
-            };
-            let inst = instructions(&ws, scoped_data_dir.as_deref()).unwrap_or_default();
             let converted = convert_history(history);
             let session = HarnessSession::new(&ws)?
                 .with_read_roots(skill_read_roots(&ws, self.data_dir.as_deref()))
-                .with_history(converted)
-                .with_instructions(inst);
+                .with_history(converted);
             let arc = Arc::new(AsyncMutex::new(SessionState {
                 harness: session,
                 strict_sources: None,
@@ -582,6 +577,15 @@ impl TurnBackend for HarnessTurnBackend {
             }
 
             let ws_path = PathBuf::from(&req.workspace_root);
+            if let Some(container_cfg) = config.container_sandbox.take() {
+                let tenant = req
+                    .actor_user_id
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "solo".to_string());
+                config.container_sandbox =
+                    Some(container_cfg.with_tenant_session(tenant, req.session_id.clone()));
+            }
             config.exec_policy =
                 octos_harness::ExecPolicyRules::load(&ws_path, data_dir.as_deref());
             let runtime_snapshot = peer_runtime
@@ -828,12 +832,11 @@ impl TurnBackend for HarnessTurnBackend {
                 (None, _) => None,
             };
             let fresh_inst = instructions(&ws_path, scoped_data_dir.as_deref()).unwrap_or_default();
-            let instructions_changed = session.harness.set_instructions(fresh_inst);
             let sources = req
                 .notebook
                 .filter(|_| strict)
                 .map(|nb| nb.source_ids.into_iter().collect());
-            if (instructions_changed || session.select_history(sources, &req.history))
+            if session.prepare_turn(fresh_inst, sources, &req.history)
                 && let Some(state) = hook
                     .oasp_states
                     .lock()
@@ -847,9 +850,18 @@ impl TurnBackend for HarnessTurnBackend {
             if let Some(warnings) = warnings {
                 *warnings.lock().unwrap_or_else(|e| e.into_inner()) = Some(raw_tx.downgrade());
             }
-            let _ = agent
+            let turn_res = agent
                 .turn_blocks(&mut session.harness, prompt_blocks, &hook, &cancel)
                 .await;
+            if turn_res.is_err()
+                && let Some(state) = hook
+                    .oasp_states
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get_mut(&req.session_id)
+            {
+                *state = SessionOaspState::new(state.provider.clone(), state.route_label.take());
+            }
             drop(session);
             clear_active_cancel(&active_cancels, &req.session_id, &req.turn_id);
             drop(hook);
@@ -1197,46 +1209,16 @@ impl TurnBackend for HarnessTurnBackend {
     }
 
     async fn invalidate_profile_sessions(&self, profile_id: &str) {
-        let active: HashSet<String> = self
-            .active_cancels
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .keys()
-            .cloned()
-            .collect();
-        let target_ids: Vec<String> = {
-            let pool = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-            pool.iter()
-                .filter(|(_, entry)| entry.profile_id.as_deref() == Some(profile_id))
-                .map(|(sid, _)| sid.clone())
-                .collect()
-        };
-        if target_ids.is_empty() {
-            return;
-        }
-        {
-            let mut providers = self.providers.lock().unwrap_or_else(|e| e.into_inner());
-            let mut oasp = self.oasp_states.lock().unwrap_or_else(|e| e.into_inner());
-            for sid in &target_ids {
-                if !active.contains(sid) {
-                    providers.remove(sid);
-                    oasp.remove(sid);
-                }
-            }
-        }
-        let evicted: Vec<Arc<AsyncMutex<SessionState>>> = {
-            let mut pool = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-            target_ids
-                .iter()
-                .filter(|sid| !active.contains(*sid))
-                .filter_map(|sid| pool.remove(sid).map(|e| e.session))
-                .collect()
-        };
-        for arc in evicted {
-            if let Ok(session) =
-                tokio::time::timeout(std::time::Duration::from_secs(3), arc.lock()).await
+        // A memory edit invalidates the model prefix, not the session's process
+        // group or transcript. Busy sessions refresh from disk on the next turn.
+        let pool = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let mut states = self.oasp_states.lock().unwrap_or_else(|e| e.into_inner());
+        for (sid, entry) in pool.iter() {
+            if entry.profile_id.as_deref() == Some(profile_id)
+                && let Ok(mut session) = entry.session.try_lock()
             {
-                session.harness.stop_all_commands_and_wait().await;
+                session.harness.invalidate_context();
+                states.remove(sid);
             }
         }
     }

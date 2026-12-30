@@ -723,6 +723,8 @@ fn guess_mime(path: &Path) -> &'static str {
         Some("gif") => "image/gif",
         Some("webp") => "image/webp",
         Some("svg") => "image/svg+xml",
+        Some("mp4") => "video/mp4",
+        Some("mov") => "video/quicktime",
         Some("mp3") => "audio/mpeg",
         Some("wav") => "audio/wav",
         Some("m4a") => "audio/mp4",
@@ -798,7 +800,7 @@ pub fn resolve_upload_handle(
     resolve_under_root(uploads_dir, Some(&rel)).map_err(|_| StatusCode::NOT_FOUND)
 }
 
-const MAX_HTTP_FILE_BYTES: u64 = 50 * 1024 * 1024;
+const MAX_HTTP_FILE_BYTES: u64 = 150 * 1024 * 1024;
 
 async fn read_bounded_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>, StatusCode> {
     use tokio::io::AsyncReadExt as _;

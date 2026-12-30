@@ -13,7 +13,7 @@
 
 use std::{
     sync::{
-        Mutex,
+        Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
@@ -139,36 +139,48 @@ impl BudgetSnapshot {
     }
 }
 
+#[derive(Default)]
+struct Spending {
+    usage: Usage,
+    reserved_output: u64,
+}
+
 /// Model calls a run may still make, multi-dimensional caps, and the tokens it
 /// has used. A tool that runs a loop of its own draws on the same budget.
 pub struct Budget {
-    pub calls: AtomicUsize,
+    pub calls: Arc<AtomicUsize>,
     initial_calls: usize,
-    read_only_used: AtomicUsize,
+    read_only_used: Arc<AtomicUsize>,
+    is_child: bool,
+    read_only_start: usize,
     read_only_limit: Option<usize>,
     max_output_tokens: Option<u64>,
     started_at: Instant,
     deadline: Option<Instant>,
     total_deadline: Option<Duration>,
-    compactions_used: AtomicUsize,
+    compactions_used: Arc<AtomicUsize>,
+    compactions_start: usize,
     max_compactions: Option<usize>,
-    usage: Mutex<Usage>,
+    spending: Arc<Mutex<Spending>>,
 }
 
 impl Budget {
     pub fn new(calls: usize) -> Self {
         Self {
-            calls: AtomicUsize::new(calls),
+            calls: Arc::new(AtomicUsize::new(calls)),
             initial_calls: calls,
-            read_only_used: AtomicUsize::new(0),
+            read_only_used: Arc::default(),
+            is_child: false,
+            read_only_start: 0,
             read_only_limit: None,
             max_output_tokens: None,
             started_at: Instant::now(),
             deadline: None,
             total_deadline: None,
-            compactions_used: AtomicUsize::new(0),
+            compactions_used: Arc::default(),
+            compactions_start: 0,
             max_compactions: None,
-            usage: Mutex::new(Usage::default()),
+            spending: Arc::default(),
         }
     }
 
@@ -203,51 +215,61 @@ impl Budget {
             .is_ok()
     }
 
-    /// Record one consecutive read-only exploration step.
+    /// All concurrent workers observe the same exploration streak. Only the
+    /// owning turn can clear it on a new instruction or successful mutation.
     pub fn record_read_only_step(&self) {
         self.read_only_used.fetch_add(1, Ordering::AcqRel);
     }
 
-    /// Reset the consecutive read-only step counter after a real mutating tool
-    /// succeeded or a new user instruction arrived.
     pub fn reset_read_only(&self) {
-        self.read_only_used.store(0, Ordering::Release);
-    }
-
-    /// Record one compaction event in this turn.
-    pub fn record_compaction(&self) {
-        self.compactions_used.fetch_add(1, Ordering::AcqRel);
-    }
-
-    /// Add compaction counts rolled back from a child subagent/worker.
-    pub fn add_compactions(&self, count: usize) {
-        if count > 0 {
-            self.compactions_used.fetch_add(count, Ordering::AcqRel);
+        if !self.is_child {
+            self.read_only_used.store(0, Ordering::Release);
         }
     }
 
-    /// Number of compactions recorded so far on this budget.
-    pub fn compactions_used(&self) -> usize {
-        self.compactions_used.load(Ordering::Acquire)
-    }
-
-    /// Number of consecutive read-only steps currently recorded on this budget.
     pub fn read_only_used(&self) -> usize {
-        self.read_only_used.load(Ordering::Acquire)
+        self.read_only_used
+            .load(Ordering::Acquire)
+            .saturating_sub(self.read_only_start)
     }
 
-    /// Add consecutive read-only steps performed by a read-only child without
-    /// resetting the parent's exploration counter.
-    pub fn add_read_only_steps(&self, steps: usize) {
-        if steps > 0 {
-            self.read_only_used.fetch_add(steps, Ordering::AcqRel);
-        }
+    /// Claim the compaction before changing history, including across siblings.
+    pub fn record_compaction(&self) -> bool {
+        self.add_compactions(1)
     }
 
-    /// Remaining output token allowance in this turn, if bounded.
+    pub fn add_compactions(&self, count: usize) -> bool {
+        self.compactions_used
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+                let next = used.checked_add(count)?;
+                self.max_compactions
+                    .is_none_or(|limit| next.saturating_sub(self.compactions_start) <= limit)
+                    .then_some(next)
+            })
+            .is_ok()
+    }
+
+    pub fn compactions_used(&self) -> usize {
+        self.compactions_used
+            .load(Ordering::Acquire)
+            .saturating_sub(self.compactions_start)
+    }
+
+    /// Only the parent owns the extra synthesis request. A worker's final
+    /// response must fit within its reservation.
+    pub(crate) fn take_wrap_up(&self) -> bool {
+        self.remaining_output_tokens() != Some(0) && (!self.is_child || self.take_call())
+    }
+
+    /// Remaining output token allowance after deductions for in-flight workers.
     pub fn remaining_output_tokens(&self) -> Option<u64> {
         let max_out = self.max_output_tokens?;
-        Some(max_out.saturating_sub(self.usage().output_tokens))
+        let spent = self.spending.lock().unwrap_or_else(|e| e.into_inner());
+        Some(
+            max_out
+                .saturating_sub(spent.reserved_output)
+                .saturating_sub(spent.usage.output_tokens),
+        )
     }
 
     /// Wall-clock deadline instant, if configured.
@@ -263,82 +285,165 @@ impl Budget {
         }
     }
 
-    /// Derive a child budget inheriting ALL remaining parent dimensions (wall-clock
-    /// deadline, remaining output tokens, remaining read-only steps, and remaining
-    /// compactions). Returns `None` if the parent is already exhausted on any dimension.
+    /// Derive a child inheriting the turn deadline and shared progress counts.
     pub fn derive_child(&self, reserved_calls: usize) -> Option<Self> {
         let snap = self.snapshot();
-        if snap.remaining_time.is_some_and(|r| r.is_zero()) {
+        if reserved_calls == 0 || snap.exhausted_reason().is_some() {
             return None;
         }
-        let child_max_out = match snap.max_output_tokens {
-            Some(max_out) => {
-                let rem = max_out.saturating_sub(snap.output_tokens_used);
-                if rem == 0 {
-                    return None;
-                }
-                Some(rem)
-            }
-            None => None,
-        };
-        let child_read_only = match snap.read_only_limit {
-            Some(limit) => {
-                let rem = limit.saturating_sub(snap.read_only_used);
-                if rem == 0 {
-                    return None;
-                }
-                Some(rem)
-            }
-            None => None,
-        };
-        let child_compactions = match snap.max_compactions {
-            Some(limit) => {
-                let rem = limit.saturating_sub(snap.compactions_used);
-                if rem == 0 {
-                    return None;
-                }
-                Some(rem)
-            }
-            None => None,
-        };
         Some(Self {
-            calls: AtomicUsize::new(reserved_calls),
+            calls: Arc::new(AtomicUsize::new(reserved_calls)),
             initial_calls: reserved_calls,
-            read_only_used: AtomicUsize::new(0),
-            read_only_limit: child_read_only,
-            max_output_tokens: child_max_out,
+            read_only_used: self.read_only_used.clone(),
+            is_child: true,
+            read_only_start: self.read_only_start + snap.read_only_used,
+            read_only_limit: snap.read_only_limit.map(|n| n - snap.read_only_used),
+            max_output_tokens: snap.max_output_tokens.map(|n| n - snap.output_tokens_used),
             started_at: self.started_at,
             deadline: self.deadline,
             total_deadline: self.total_deadline,
-            compactions_used: AtomicUsize::new(0),
-            max_compactions: child_compactions,
-            usage: Mutex::new(Usage::default()),
+            compactions_used: self.compactions_used.clone(),
+            compactions_start: self.compactions_start + snap.compactions_used,
+            max_compactions: snap.max_compactions.map(|n| n - snap.compactions_used),
+            spending: Arc::default(),
         })
     }
 
     pub fn add(&self, usage: Usage) {
-        *self.usage.lock().unwrap_or_else(|e| e.into_inner()) += usage;
+        self.spending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .usage += usage;
     }
 
     pub fn usage(&self) -> Usage {
-        *self.usage.lock().unwrap_or_else(|e| e.into_inner())
+        self.spending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .usage
     }
 
     pub fn snapshot(&self) -> BudgetSnapshot {
         let now = Instant::now();
-        let usage = self.usage();
+        let spent = self.spending.lock().unwrap_or_else(|e| e.into_inner());
         BudgetSnapshot {
             calls_remaining: self.calls.load(Ordering::Acquire),
             calls_total: self.initial_calls,
-            read_only_used: self.read_only_used.load(Ordering::Acquire),
+            read_only_used: self.read_only_used(),
             read_only_limit: self.read_only_limit,
-            output_tokens_used: usage.output_tokens,
-            max_output_tokens: self.max_output_tokens,
+            output_tokens_used: spent.usage.output_tokens,
+            max_output_tokens: self
+                .max_output_tokens
+                .map(|n| n.saturating_sub(spent.reserved_output)),
             elapsed: now.saturating_duration_since(self.started_at),
             total_deadline: self.total_deadline,
             remaining_time: self.deadline.map(|d| d.saturating_duration_since(now)),
-            compactions_used: self.compactions_used.load(Ordering::Acquire),
+            compactions_used: self.compactions_used(),
             max_compactions: self.max_compactions,
         }
+    }
+}
+
+/// Calls and output allocated to a worker. Cancellation returns the unused
+/// share and charges actual usage exactly once, just like normal completion.
+pub struct BudgetShare {
+    pub child: Budget,
+    parent_calls: Arc<AtomicUsize>,
+    parent_spending: Arc<Mutex<Spending>>,
+}
+
+impl BudgetShare {
+    pub fn reserve(parent: &Budget, cap: usize) -> Option<Self> {
+        Self::reserve_inner(parent, cap, None)
+    }
+
+    /// Reserve calls and output tokens for a worker whose expected per-worker
+    /// output demand (`desired_output`) is known alongside the number of
+    /// concurrent `peer_slots` sharing the remaining pool (including this one).
+    ///
+    /// Unlike [`Self::reserve`], this avoids dividing a large turn output cap
+    /// across hundreds of unused `parent.calls` (which would starve single-call
+    /// workers like map/reduce stages down to ~1K tokens), while still capping
+    /// concurrent reservations so the parent always retains output headroom.
+    pub fn reserve_with_output(
+        parent: &Budget,
+        cap: usize,
+        desired_output: u64,
+        peer_slots: usize,
+    ) -> Option<Self> {
+        Self::reserve_inner(
+            parent,
+            cap,
+            Some((desired_output.max(1), peer_slots.max(1))),
+        )
+    }
+
+    fn reserve_inner(
+        parent: &Budget,
+        cap: usize,
+        output_request: Option<(u64, usize)>,
+    ) -> Option<Self> {
+        let mut child = parent.derive_child(cap)?;
+        let mut spent = parent.spending.lock().unwrap_or_else(|e| e.into_inner());
+        let available = parent.max_output_tokens.map(|limit| {
+            limit
+                .saturating_sub(spent.reserved_output)
+                .saturating_sub(spent.usage.output_tokens)
+        });
+        // Reserve calls and output while keeping at least one call and its
+        // token allowance available for the parent's final response.
+        let calls = parent
+            .calls
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |calls| {
+                let take = calls.saturating_sub(1).min(cap);
+                if take == 0 {
+                    return None;
+                }
+                if let Some(remaining) = available {
+                    if remaining < 2 {
+                        return None;
+                    }
+                    let proportional =
+                        (u128::from(remaining) * take as u128 / calls as u128) as u64;
+                    let share = match output_request {
+                        Some((desired, peer_slots)) => {
+                            let fair = remaining / (peer_slots as u64 + 1);
+                            let ceiling = desired.max(proportional);
+                            fair.max(proportional).min(ceiling).min(remaining - 1)
+                        }
+                        None => proportional,
+                    };
+                    child.max_output_tokens = Some(share.max(1));
+                }
+                Some(calls - take)
+            })
+            .ok()?;
+        spent.reserved_output += child.max_output_tokens.unwrap_or_default();
+        child.initial_calls = (calls - 1).min(cap);
+        child.calls.store(child.initial_calls, Ordering::Release);
+        Some(Self {
+            child,
+            parent_calls: parent.calls.clone(),
+            parent_spending: parent.spending.clone(),
+        })
+    }
+
+    pub fn spent(&self) -> usize {
+        self.child
+            .initial_calls
+            .saturating_sub(self.child.calls.load(Ordering::Acquire))
+    }
+}
+
+impl Drop for BudgetShare {
+    fn drop(&mut self) {
+        let mut spent = self
+            .parent_spending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        spent.reserved_output -= self.child.max_output_tokens.unwrap_or_default();
+        spent.usage += self.child.usage();
+        self.parent_calls
+            .fetch_add(self.child.calls.load(Ordering::Acquire), Ordering::AcqRel);
     }
 }

@@ -628,6 +628,7 @@ pub struct OaspDecoder {
     pub(super) last_seq: u64,
     requested_max_output: u32,
     text: String,
+    text_streamed: bool,
     reasoning: String,
     tool_calls: Vec<(String, String, String, String)>,
 }
@@ -663,7 +664,18 @@ impl OaspDecoder {
                     Some("text") => {
                         if let Some(d) = ev.delta.as_deref().filter(|s| !s.is_empty()) {
                             self.text.push_str(d);
-                            out.push(Event::TextDelta(d.to_string()));
+                            // A gateway can stream a tool delimiter before it recognizes
+                            // a function call. Keep leading punctuation provisional until
+                            // message content arrives or the completed items resolve it.
+                            if self.text_streamed {
+                                out.push(Event::TextDelta(d.to_owned()));
+                            } else if d
+                                .bytes()
+                                .any(|b| !b.is_ascii_whitespace() && !b.is_ascii_punctuation())
+                            {
+                                self.text_streamed = true;
+                                out.push(Event::TextDelta(self.text.clone()));
+                            }
                         }
                     }
                     Some("reasoning") => {
@@ -740,13 +752,20 @@ impl OaspDecoder {
             }
             "task.completed" => {
                 let (out_text, out_reason, out_calls) = extract_completed_output(ev);
-                let final_text = if !self.text.is_empty() {
+                let final_text = if self.text_streamed {
                     std::mem::take(&mut self.text)
                 } else {
-                    if !out_text.is_empty() {
-                        out.push(Event::TextDelta(out_text.clone()));
+                    // A message may legitimately consist entirely of symbols. Preserve
+                    // it as well as streams from engines that omit completed output.
+                    let text = if out_text.is_empty() && out_calls.is_empty() {
+                        std::mem::take(&mut self.text)
+                    } else {
+                        out_text
+                    };
+                    if !text.is_empty() {
+                        out.push(Event::TextDelta(text.clone()));
                     }
-                    out_text
+                    text
                 };
                 let final_reason = if !self.reasoning.is_empty() {
                     std::mem::take(&mut self.reasoning)

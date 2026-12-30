@@ -1522,6 +1522,7 @@ async fn overflow_invalidates_summary_ranges_and_cached_file_results() {
         provider: Arc::new(Scripted(Mutex::default())),
         context: None,
         budget: &Budget::new(4),
+        reasoning_off: &AtomicBool::new(false),
         cancel: &CancellationToken::new(),
         file_cache: Default::default(),
         file_tracker: Default::default(),
@@ -1589,4 +1590,145 @@ async fn overflow_invalidates_summary_ranges_and_cached_file_results() {
     assert!(!cached());
     assert!(state.fork_points.is_empty());
     assert_eq!(state.last_aged_round, 1);
+}
+
+#[tokio::test]
+async fn failed_turn_repairs_dangling_history_and_invalidates_context() {
+    use octos_llm::Role;
+    // 1. Failing on iteration 1 before any assistant/tool output must roll back
+    //    the unanswered User message so Turn 2 never stacks consecutive User messages.
+    struct FailFirstThenOk {
+        calls: AtomicUsize,
+        seen: Mutex<Vec<Vec<Role>>>,
+    }
+    impl LlmProvider for FailFirstThenOk {
+        fn stream(
+            &self,
+            request: Request,
+        ) -> futures::stream::BoxStream<'static, Result<Event, octos_llm::Error>> {
+            self.seen
+                .lock()
+                .unwrap()
+                .push(request.messages.iter().map(|m| m.role).collect());
+            if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Box::pin(futures::stream::iter(vec![Err(octos_llm::Error::Http {
+                    status: 502,
+                    message: "upstream failure".into(),
+                })]));
+            }
+            Box::pin(futures::stream::iter(vec![Ok(Event::Done {
+                reason: StopReason::EndTurn,
+                blocks: vec![Block::Text {
+                    text: "recovered".into(),
+                }],
+            })]))
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let p1 = Arc::new(FailFirstThenOk {
+        calls: AtomicUsize::new(0),
+        seen: Mutex::new(Vec::new()),
+    });
+    let agent1 = Agent::new(p1.clone(), AgentConfig::default());
+    let mut session1 = Session::new(dir.path()).unwrap();
+    let cancel = CancellationToken::new();
+
+    assert!(
+        agent1
+            .turn(&mut session1, "first question", &(), &cancel)
+            .await
+            .is_err()
+    );
+    assert!(
+        session1.history().is_empty(),
+        "unanswered failed turn must not leave a dangling User row"
+    );
+    let ok = agent1
+        .turn(&mut session1, "second question", &(), &cancel)
+        .await
+        .unwrap();
+    assert_eq!(ok.text, "recovered");
+    assert_eq!(p1.seen.lock().unwrap()[1], vec![Role::User]);
+
+    // 2. Failing AFTER a tool round must keep the ToolCall/ToolResult pair AND
+    //    close the dangling User(ToolResult) with a synthetic Assistant boundary.
+    struct ToolThenFailThenOk {
+        calls: AtomicUsize,
+        seen: Mutex<Vec<Vec<Role>>>,
+    }
+    impl LlmProvider for ToolThenFailThenOk {
+        fn stream(
+            &self,
+            request: Request,
+        ) -> futures::stream::BoxStream<'static, Result<Event, octos_llm::Error>> {
+            self.seen
+                .lock()
+                .unwrap()
+                .push(request.messages.iter().map(|m| m.role).collect());
+            match self.calls.fetch_add(1, Ordering::SeqCst) {
+                0 => Box::pin(futures::stream::iter(vec![Ok(Event::Done {
+                    reason: StopReason::ToolUse,
+                    blocks: vec![Block::ToolCall(ToolCall {
+                        id: "tc_1".into(),
+                        name: "read_file".into(),
+                        arguments: serde_json::json!({ "path": "note.txt" }),
+                        signature: None,
+                        invalid_arguments: false,
+                    })],
+                })])),
+                1 => Box::pin(futures::stream::iter(vec![Err(octos_llm::Error::Http {
+                    status: 502,
+                    message: "failed after tool".into(),
+                })])),
+                _ => Box::pin(futures::stream::iter(vec![Ok(Event::Done {
+                    reason: StopReason::EndTurn,
+                    blocks: vec![Block::Text {
+                        text: "follow-up answered".into(),
+                    }],
+                })])),
+            }
+        }
+    }
+
+    std::fs::write(dir.path().join("note.txt"), "hello world").unwrap();
+    let p2 = Arc::new(ToolThenFailThenOk {
+        calls: AtomicUsize::new(0),
+        seen: Mutex::new(Vec::new()),
+    });
+    let agent2 = Agent::new(
+        p2.clone(),
+        AgentConfig {
+            require_approval: false,
+            ..AgentConfig::default()
+        },
+    );
+    let mut session2 = Session::new(dir.path()).unwrap();
+    assert!(
+        agent2
+            .turn(&mut session2, "inspect note", &(), &cancel)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        session2.history().last().map(|m| m.role),
+        Some(Role::Assistant),
+        "failed post-tool turn must close with a synthetic Assistant boundary"
+    );
+    let ok2 = agent2
+        .turn(&mut session2, "follow-up question", &(), &cancel)
+        .await
+        .unwrap();
+    assert_eq!(ok2.text, "follow-up answered");
+    // Turn 2 must see strict User -> Assistant(ToolCall) -> User(ToolResult) -> Assistant -> User!
+    assert_eq!(
+        p2.seen.lock().unwrap()[2],
+        vec![
+            Role::User,
+            Role::Assistant,
+            Role::User,
+            Role::Assistant,
+            Role::User,
+        ]
+    );
 }

@@ -9,8 +9,11 @@ pub mod files;
 pub mod goal;
 pub mod harness_backend;
 pub mod hub;
+pub mod im;
 pub mod mcp;
+pub mod media_draft;
 pub mod media_proxy;
+pub mod media_store;
 pub mod memory;
 pub mod notebook;
 mod notebook_chunk;
@@ -57,6 +60,7 @@ pub use stdio::serve_stdio;
 use crate::files::MAX_UPLOAD_BYTES;
 use crate::goal::GoalRunner;
 use crate::hub::{SessionHub, new_shared_hub};
+use crate::im::ImBridge;
 use crate::mcp::{McpManager, new_shared_mcp_manager};
 use crate::memory::{MemoryManager, new_shared_memory_manager};
 use crate::peers::PeerManager;
@@ -96,6 +100,7 @@ pub struct AppState {
     pub peers: Arc<PeerManager>,
     pub checkpoints: Arc<workspace_checkpoints::CheckpointManager>,
     pub goals: Arc<GoalRunner>,
+    pub im: Arc<ImBridge>,
     pub shutdown_tx: Option<watch::Sender<bool>>,
 }
 
@@ -136,6 +141,7 @@ impl AppState {
         let checkpoints = Arc::new(workspace_checkpoints::CheckpointManager::new(
             store.data_dir().to_path_buf(),
         ));
+        let im = Arc::new(ImBridge::new(store.data_dir()));
         Arc::new(Self {
             instance_id: format!("srv_{}", Uuid::now_v7().simple()),
             config,
@@ -147,6 +153,7 @@ impl AppState {
             peers,
             checkpoints,
             goals: Arc::new(GoalRunner::new()),
+            im,
             shutdown_tx,
         })
     }
@@ -164,6 +171,11 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route(
             "/api/team/{workspace_id}/{*path}",
             get(files::get_team_preview_file),
+        )
+        // Public cryptographically-verified IM webhooks (Feishu, WeCom, Slack, Telegram)
+        .route(
+            "/api/im/webhook/{id}/{secret}",
+            get(im::webhook_verify).post(im::webhook_inbound),
         );
 
     let protected_routes = Router::new()
@@ -203,6 +215,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/api/media/capabilities",
             get(media_proxy::media_capabilities),
         )
+        .route("/api/media/draft", post(media_draft::draft_media))
         .route(
             "/api/audio/transcriptions",
             post(media_proxy::audio_transcriptions).layer(DefaultBodyLimit::max(
@@ -219,10 +232,39 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/audio/voices/{id}", delete(media_proxy::delete_voice))
         .route("/api/audio/speech", post(media_proxy::audio_speech))
         .route("/api/audio/podcast", post(media_proxy::audio_podcast))
+        .route("/api/audio/podcasts", get(media_proxy::list_podcasts))
+        .route(
+            "/api/audio/podcasts/{id}",
+            axum::routing::patch(media_proxy::rename_podcast).delete(media_proxy::delete_podcast),
+        )
         .route(
             "/api/images/generations",
             post(media_proxy::image_generations),
         )
+        .route("/api/videos", get(media_proxy::list_videos))
+        .route(
+            "/api/videos/generations",
+            post(media_proxy::video_generations),
+        )
+        .route(
+            "/api/videos/jobs",
+            get(media_proxy::list_video_jobs).post(media_proxy::create_video_job),
+        )
+        .route(
+            "/api/videos/jobs/{id}",
+            get(media_proxy::get_video_job).delete(media_proxy::cancel_video_job),
+        )
+        .route("/api/videos/{id}", delete(media_proxy::delete_video))
+        // Authenticated native IM channel bridge management
+        .route(
+            "/api/im/channels",
+            get(im::list_channels).post(im::create_channel),
+        )
+        .route(
+            "/api/im/channels/{id}",
+            patch(im::update_channel).delete(im::delete_channel),
+        )
+        .route("/api/im/channels/{id}/test", post(im::test_channel))
         // Authenticated OASP v0.3.0 semantic KV & anchor management routes
         .route(
             "/api/sessions/{id}/oasp/anchors",
@@ -319,6 +361,7 @@ pub async fn serve_with_memory(
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
     let state = AppState::with_memory(config, store, backend, memory, Some(shutdown_tx.clone()));
     GoalRunner::spawn(state.clone(), shutdown_rx.clone());
+    ImBridge::spawn(state.clone(), shutdown_rx.clone());
     let app = build_router(state.clone());
 
     let listener = TcpListener::bind(bind).await?;

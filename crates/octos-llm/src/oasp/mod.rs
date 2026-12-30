@@ -364,6 +364,17 @@ impl OaspProvider {
             .unwrap_or_default()
     }
 
+    /// Translate an active engine context into the local handle expected by
+    /// SessionControl. An older ancestor is not a handle for its successor.
+    pub fn logical_context_id(&self, server_id: &str) -> Option<String> {
+        self.held
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .find(|(_, entry)| entry.server.as_deref() == Some(server_id))
+            .map(|(id, _)| id.clone())
+    }
+
     /// Return the set of server `ctx_id`s belonging to the session line that owns
     /// `server_ctx_id`, along with the semantic anchors recorded on that session.
     pub fn session_anchors_for_server(
@@ -458,18 +469,29 @@ impl OaspProvider {
             .await
             .map_err(|e| self.redact_error(map_sdk_error(e).0))?;
         if let Some(cid) = ctx_id {
-            let (allowed_ctxs, recorded) = self.session_anchors_for_server(cid);
-            let recorded_ids: HashSet<&str> =
-                recorded.iter().map(|a| a.boundary_id.as_str()).collect();
-            res.anchors.retain(|anchor| match anchor.ctx_id.as_deref() {
-                Some(anchor_ctx) => allowed_ctxs.contains(anchor_ctx),
-                None => recorded_ids.contains(anchor.boundary_id.as_str()),
-            });
-            if res.anchors.is_empty() && !recorded.is_empty() {
-                res.anchors = recorded;
-            }
+            self.retain_session_anchors(cid, &mut res.anchors);
         }
         Ok(res)
+    }
+
+    fn retain_session_anchors(&self, cid: &str, anchors: &mut Vec<SemanticAnchor>) {
+        let (line, recorded) = self.session_anchors_for_server(cid);
+        // Engines can identify an anchor by the response that created it
+        // instead of the output context. Match that pair from this session's
+        // checkpoint, never a shared boundary name from another response.
+        let owners: HashSet<_> = recorded
+            .iter()
+            .map(|a| (a.ctx_id.as_deref(), a.boundary_id.as_str()))
+            .collect();
+        anchors.retain(|a| match a.ctx_id.as_deref() {
+            Some(owner) => {
+                line.contains(owner) || owners.contains(&(Some(owner), a.boundary_id.as_str()))
+            }
+            None => recorded
+                .iter()
+                .any(|known| known.boundary_id == a.boundary_id),
+        });
+        // In particular an empty engine list stays empty after an eviction.
     }
 
     /// Proactively promote a semantic anchor from L2/L3 into L1 HBM (`ctx.anchor.prefetch`).
@@ -490,10 +512,22 @@ impl OaspProvider {
         params: CtxAnchorDropParams,
     ) -> Result<CtxAnchorDropResult, Error> {
         let client = self.client().await.map_err(|(e, _)| e)?;
-        client
+        let boundary_id = params.boundary_id.clone();
+        let result = client
             .ctx_anchor_drop(params)
             .await
-            .map_err(|e| self.redact_error(map_sdk_error(e).0))
+            .map_err(|e| self.redact_error(map_sdk_error(e).0))?;
+        if result.ok || result.deleted {
+            for held in self
+                .held
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .values_mut()
+            {
+                held.anchors.retain(|a| a.boundary_id != boundary_id);
+            }
+        }
+        Ok(result)
     }
 
     /// Fork a new logical context directly from a registered semantic `boundary_id`
@@ -693,16 +727,21 @@ impl OaspProvider {
             };
             return Err((final_err, retry));
         }
-        // Transient overload/network errors and auth/group refusals do not mean the
+        // Transient overload/transport errors and auth/group refusals do not mean the
         // held server context is gone: preserve warm KV cache for the retry.
-        let settled = matches!(
+        // In contrast, a 502 (e.g. generic OASP RPC -32000 from an evicted/corrupted
+        // continued context) or 404/400 before any output was forwarded clears the
+        // held continuation and retries once as a whole request.
+        let preserve_held = matches!(
             error,
-            Error::Http {
-                status: 401 | 409,
-                ..
-            }
+            Error::Interrupted(_)
+                | Error::StreamIdle
+                | Error::Http {
+                    status: 401 | 408 | 409 | 429 | 503,
+                    ..
+                }
         );
-        if error.is_retryable() || settled {
+        if preserve_held {
             return Err((self.redact_error(error), retry));
         }
         // For context overflow or server refusal of the continued context, clear the
@@ -988,7 +1027,7 @@ impl OaspProvider {
                         blocks: blocks.clone(),
                     });
                     held.seeded_epoch = None;
-                    if !left_anchors.is_empty() {
+                    if reuse.is_none() || !left_anchors.is_empty() {
                         held.anchors = std::mem::take(&mut left_anchors);
                     }
                     held.last_used = self.next_held_tick();

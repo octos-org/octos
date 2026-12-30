@@ -11,7 +11,7 @@
 //!   `binding_conflict` overlap checks, canonical `verify_bound_dir`, ADR 0007 `peer_respond`
 //!   refusal, and host-token authenticated request contexts (`peer/context/open|close`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -23,7 +23,9 @@ use octos_store::peers::{
     NewPeer, NewPeerContext, PeerContextRecord, PeerKind, PeerRecord, PeerStatus,
 };
 use octos_store::session::NewMessage;
-use octos_ui_protocol::{ApprovalDecision, PendingApproval, PermissionProfile, events};
+use octos_ui_protocol::{
+    ApprovalDecision, MessageRecord, PendingApproval, PermissionProfile, events,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::{Notify, mpsc};
@@ -404,10 +406,14 @@ impl PeerManager {
             if let Some(aid) = anchor_id.filter(|s| !s.trim().is_empty()) {
                 let _ =
                     octos_llm::SessionControl::prefetch_anchor(oasp.provider.as_ref(), aid).await;
-            } else if let Some(parent_ctx) = oasp.server_ctx_id.as_deref() {
-                let _ =
-                    octos_llm::SessionControl::prefetch_context(oasp.provider.as_ref(), parent_ctx)
-                        .await;
+            } else if let Some(server) = oasp.server_ctx_id.as_deref()
+                && let Some(parent_ctx) = oasp.provider.logical_context_id(server)
+            {
+                let _ = octos_llm::SessionControl::prefetch_context(
+                    oasp.provider.as_ref(),
+                    &parent_ctx,
+                )
+                .await;
             }
         }
 
@@ -430,6 +436,24 @@ impl PeerManager {
             .await
     }
 
+    /// Closing a running peer leaves the original request visible in its
+    /// transcript. Reopening must not submit that abandoned instruction again.
+    pub(super) fn task_history(&self, session_id: &str) -> Result<Vec<MessageRecord>, String> {
+        let mut history = self
+            .store
+            .list_active_branch_messages(session_id)
+            .map_err(|e| e.to_string())?;
+        let answered: HashSet<_> = history
+            .iter()
+            .filter(|msg| msg.role == "assistant")
+            .filter_map(|msg| msg.turn_id.clone())
+            .collect();
+        history.retain(|msg| {
+            msg.role != "user" || msg.turn_id.as_ref().is_none_or(|id| answered.contains(id))
+        });
+        Ok(history)
+    }
+
     pub async fn send_input_with_policy(
         self: &Arc<Self>,
         slug: &str,
@@ -444,6 +468,9 @@ impl PeerManager {
         if prompt.is_empty() {
             return Err("peer input must be non-empty".into());
         }
+        // Serialize admission with close, purge and reopen for this peer only.
+        let writer = self.hub.session_writer(&format!("peer:{slug}"));
+        let _admission = writer.clone().lock_owned().await;
         let peer = self
             .store
             .get_peer(&slug)
@@ -500,22 +527,7 @@ impl PeerManager {
 
         let turn_id = format!("pturn_{}", Uuid::now_v7().simple());
         let labeled_input = label_prompt(&origin, prompt);
-        let history = self
-            .store
-            .list_active_branch_messages(&peer.peer_session_id)
-            .unwrap_or_default();
-        let _ = self.store.append_message_with_citations(NewMessage {
-            session_id: &peer.peer_session_id,
-            turn_id: Some(&turn_id),
-            role: "user",
-            content: &labeled_input,
-            reasoning: None,
-            tool_calls: &[],
-            media: &[],
-            usage: None,
-            citations: &[],
-        });
-
+        let history = self.task_history(&peer.peer_session_id)?;
         let (llm_route, fallback_routes) = self
             .store
             .list_llm_routes(&peer.profile_id)
@@ -571,8 +583,6 @@ impl PeerManager {
             notebook: None,
         };
 
-        self.turn_origins
-            .record(&peer.peer_session_id, &turn_id, origin);
         let Some(running) = self
             .store
             .update_peer_status_if(
@@ -589,30 +599,33 @@ impl PeerManager {
                 peer.slug
             ));
         };
+        if let Err(err) = self.store.append_message_with_citations(NewMessage {
+            session_id: &peer.peer_session_id,
+            turn_id: Some(&turn_id),
+            role: "user",
+            content: &labeled_input,
+            reasoning: None,
+            tool_calls: &[],
+            media: &[],
+            usage: None,
+            citations: &[],
+        }) {
+            let _ = self.store.update_peer_status_if(
+                &peer.slug,
+                PeerStatus::Running,
+                PeerStatus::Idle,
+                None,
+                None,
+            );
+            return Err(err.to_string());
+        }
+
+        self.turn_origins
+            .record(&peer.peer_session_id, &turn_id, origin);
         self.emit_peer_updated(&running);
-
-        // Register the cancel handle BEFORE awaiting backend startup so a concurrent
-        // `close_peer` always finds and cancels the in-flight turn immediately.
-        self.active_handles
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(peer.slug.clone(), handle.clone());
-
         let started_handle = match self.backend.start_turn_with_handle(req, tx, handle).await {
             Ok(h) => h,
             Err(err) => {
-                {
-                    let mut handles = self
-                        .active_handles
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    if handles
-                        .get(&peer.slug)
-                        .is_some_and(|h| h.turn_id == turn_id)
-                    {
-                        handles.remove(&peer.slug);
-                    }
-                }
                 let msg = err.to_string();
                 let failed = self
                     .store
@@ -633,22 +646,10 @@ impl PeerManager {
                 return Err(format!("failed to start peer turn: {msg}"));
             }
         };
-
-        {
-            let mut handles = self
-                .active_handles
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if handles
-                .get(&peer.slug)
-                .is_some_and(|h| h.turn_id == turn_id)
-            {
-                handles.insert(peer.slug.clone(), started_handle.clone());
-            } else {
-                // `close_peer` already cancelled/removed this turn while startup awaited.
-                started_handle.cancel();
-            }
-        }
+        self.active_handles
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(peer.slug.clone(), started_handle);
 
         let mgr = Arc::clone(self);
         let peer_slug = peer.slug.clone();
@@ -659,6 +660,16 @@ impl PeerManager {
             let mut final_summary: Option<String> = None;
             let mut final_error: Option<String> = None;
             while let Some(ev) = rx.recv().await {
+                let _write = writer.lock().await;
+                if !mgr
+                    .active_handles
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&peer_slug)
+                    .is_some_and(|h| h.turn_id == tid)
+                {
+                    return;
+                }
                 match ev {
                     TurnEvent::ToolStarted {
                         tool_call_id,
@@ -784,11 +795,13 @@ impl PeerManager {
                     _ => {}
                 }
             }
+            let write = writer.lock().await;
             {
                 let mut handles = mgr.active_handles.lock().unwrap_or_else(|e| e.into_inner());
-                if handles.get(&peer_slug).is_some_and(|h| h.turn_id == tid) {
-                    handles.remove(&peer_slug);
+                if handles.get(&peer_slug).is_none_or(|h| h.turn_id != tid) {
+                    return;
                 }
+                handles.remove(&peer_slug);
             }
             mgr.pending_approvals
                 .lock()
@@ -808,16 +821,18 @@ impl PeerManager {
                 )
                 .ok()
                 .flatten();
-            if updated.is_some()
-                && let Some(oasp) = mgr.backend.session_oasp_state(&peer_session)
-                && let Some(ctx_id) = oasp.server_ctx_id.as_deref()
-            {
-                let _ = oasp.provider.pin_context(ctx_id, IDLE_PIN_TTL).await;
-            }
             mgr.bump_terminal_generation(&peer_slug);
             mgr.state_notify.notify_waiters();
             if let Some(p) = updated {
                 mgr.emit_peer_updated(&p);
+                let state = mgr.backend.session_oasp_state(&peer_session);
+                drop(write);
+                if let Some(oasp) = state
+                    && let Some(server) = oasp.server_ctx_id.as_deref()
+                    && let Some(ctx_id) = oasp.provider.logical_context_id(server)
+                {
+                    let _ = oasp.provider.pin_context(&ctx_id, IDLE_PIN_TTL).await;
+                }
             }
         });
 
@@ -974,8 +989,29 @@ impl PeerManager {
         res
     }
 
+    fn cancel_peer_turn(&self, slug: &str) {
+        self.pending_approvals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(slug);
+        if let Some(handle) = self
+            .active_handles
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(slug)
+        {
+            handle.cancel();
+            self.bump_terminal_generation(slug);
+        }
+    }
+
     pub async fn close_peer(&self, slug: &str, owner_user_id: &str) -> Result<PeerRecord, String> {
         let slug = validate_peer_slug(slug)?;
+        let _write = self
+            .hub
+            .session_writer(&format!("peer:{slug}"))
+            .lock_owned()
+            .await;
         let peer = self
             .store
             .get_peer(&slug)
@@ -984,14 +1020,10 @@ impl PeerManager {
         if peer.owner_user_id != owner_user_id {
             return Err(format!("forbidden: peer `{slug}` belongs to another user"));
         }
-        if let Some(handle) = self
-            .active_handles
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&slug)
-        {
-            handle.cancel();
+        if peer.status == PeerStatus::Purged {
+            return Err(format!("peer `{slug}` was purged"));
         }
+        self.cancel_peer_turn(&slug);
         self.backend.close_session(&peer.peer_session_id).await;
         let updated = self
             .store
@@ -1005,6 +1037,7 @@ impl PeerManager {
 
     pub fn reopen_peer(&self, slug: &str, owner_user_id: &str) -> Result<PeerRecord, String> {
         let slug = validate_peer_slug(slug)?;
+        let _write = self.hub.try_write_session(&format!("peer:{slug}"))?;
         let peer = self
             .store
             .get_peer(&slug)
@@ -1019,9 +1052,9 @@ impl PeerManager {
         verify_bound_dir(Path::new(&peer.cwd))?;
         let updated = self
             .store
-            .update_peer_status(&slug, PeerStatus::Idle, None, None)
+            .update_peer_status_if(&slug, PeerStatus::Closed, PeerStatus::Idle, None, None)
             .map_err(|e| e.to_string())?
-            .ok_or_else(|| format!("peer `{slug}` vanished"))?;
+            .ok_or_else(|| format!("peer `{slug}` must be closed before reopening"))?;
         self.emit_peer_updated(&updated);
         Ok(updated)
     }
@@ -1033,6 +1066,11 @@ impl PeerManager {
         host_token: Option<&str>,
     ) -> Result<(), String> {
         let slug = validate_peer_slug(slug)?;
+        let _write = self
+            .hub
+            .session_writer(&format!("peer:{slug}"))
+            .lock_owned()
+            .await;
         let peer = self
             .store
             .get_peer(&slug)
@@ -1048,14 +1086,7 @@ impl PeerManager {
                 "invalid or missing host_token for purging host-owned peer `{slug}`"
             ));
         }
-        if let Some(handle) = self
-            .active_handles
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&slug)
-        {
-            handle.cancel();
-        }
+        self.cancel_peer_turn(&slug);
         self.backend.close_session(&peer.peer_session_id).await;
         if let Some(repo_root) = peer.parent_repo_root.as_deref() {
             remove_peer_worktree(Path::new(repo_root), Path::new(&peer.cwd));

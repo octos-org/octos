@@ -30,6 +30,25 @@ fn retry_discards_only_the_current_draft_after_a_tool_or_steer() {
     assert_eq!(reply.draft_text_bytes, 0);
 }
 
+#[tokio::test]
+async fn memory_change_keeps_the_same_workspace_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = HarnessTurnBackend::new();
+    let open = || {
+        backend
+            .get_or_open_session_for_profile(
+                "session",
+                dir.path().to_str().unwrap(),
+                &[],
+                Some("profile"),
+            )
+            .unwrap()
+    };
+    let original = open();
+    backend.invalidate_profile_sessions("profile").await;
+    assert!(Arc::ptr_eq(&original, &open()));
+}
+
 #[test]
 fn strict_notebook_history_only_survives_compatible_selections() {
     let dir = tempfile::tempdir().unwrap();
@@ -46,18 +65,22 @@ fn strict_notebook_history_only_survives_compatible_selections() {
     };
     let ridge = HashSet::from(["ridge".to_string()]);
     let both = HashSet::from(["lagoon".to_string(), "ridge".to_string()]);
-    assert!(session.select_history(Some(ridge.clone()), &transcript));
+    assert!(session.prepare_turn(
+        "updated instructions".into(),
+        Some(ridge.clone()),
+        &transcript
+    ));
     assert!(session.harness.history().is_empty());
     session
         .harness
         .replace_history(convert_history(&transcript));
-    assert!(!session.select_history(Some(ridge), &transcript));
-    assert!(!session.select_history(Some(both), &transcript));
+    assert!(!session.prepare_turn("updated instructions".into(), Some(ridge), &transcript));
+    assert!(!session.prepare_turn("updated instructions".into(), Some(both), &transcript));
     assert_eq!(session.harness.history().len(), 1);
     let lagoon = HashSet::from(["lagoon".to_string()]);
-    assert!(session.select_history(Some(lagoon), &transcript));
+    assert!(session.prepare_turn("updated instructions".into(), Some(lagoon), &transcript));
     assert!(session.harness.history().is_empty());
-    assert!(session.select_history(None, &transcript));
+    assert!(session.prepare_turn("updated instructions".into(), None, &transcript));
     assert_eq!(session.harness.history().len(), 1);
 }
 
@@ -770,8 +793,8 @@ async fn failed_turn_persists_tool_calls_and_emits_model_response_usage() {
         .unwrap();
     assert_eq!(
         messages.len(),
-        2,
-        "failed turn should persist partial assistant message"
+        3,
+        "failed turn should persist user, partial assistant, and error rows"
     );
     let assistant = &messages[1];
     assert_eq!(assistant.role, "assistant");
@@ -780,6 +803,10 @@ async fn failed_turn_persists_tool_calls_and_emits_model_response_usage() {
     assert_eq!(assistant.tool_calls[0].name, "write_file");
     assert!(assistant.tool_calls[0].output.is_some());
     assert!(!assistant.tool_calls[0].is_error);
+    let err_row = &messages[2];
+    assert_eq!(err_row.role, "error");
+    assert!(!err_row.content.trim().is_empty());
+    assert!(err_row.usage.is_none());
 
     // Usage must be recorded once and include estimated output tokens for the
     // aborted partial draft ("Halfway through..." = 18 bytes -> 5 tokens).
@@ -938,6 +965,24 @@ async fn cross_session_respond_approval_rejected_and_single_approval_decided_eve
         approval_decided_count, 1,
         "approval/decided must be emitted exactly once without duplication"
     );
+}
+
+#[test]
+fn oasp_ignores_openai_endpoint_and_other_providers_keys() {
+    let route = |gateway_key: Option<&str>| {
+        resolve_route_with_env(None, Some("chat"), |name| match name {
+            "OCTOS_PROVIDER" => Some("oasp".into()),
+            "OPENAI_BASE_URL" => Some("https://example.org/v1".into()),
+            "OCTOS_API_KEY" | "OPENAI_API_KEY" => Some(name.into()),
+            "OASP_API_KEY" => gateway_key.map(str::to_owned),
+            _ => None,
+        })
+        .unwrap()
+    };
+    assert_eq!(route(None).api_key, None);
+    let gateway = route(Some("gateway"));
+    assert_eq!(gateway.base_url, parse_protocol("oasp").1);
+    assert_eq!(gateway.api_key.as_deref(), Some("gateway"));
 }
 
 #[test]

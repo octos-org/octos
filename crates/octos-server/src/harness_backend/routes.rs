@@ -578,7 +578,10 @@ pub(super) fn resolve_route_with_env(
     let provider_name = env("OCTOS_PROVIDER").unwrap_or_else(|| "openai".into());
     let (protocol, default_url, env_keys) = parse_protocol(&provider_name);
     let base_url = env("OCTOS_BASE_URL")
-        .or_else(|| env("OPENAI_BASE_URL"))
+        .or_else(|| match protocol {
+            Protocol::Oasp => None,
+            _ => env("OPENAI_BASE_URL"),
+        })
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| default_url.to_string());
     let api_key =
@@ -642,10 +645,11 @@ pub(super) fn resolve_provider_env_key_with(
     env_keys: &[&str],
     env: &impl Fn(&str) -> Option<String>,
 ) -> Option<String> {
-    if is_dedicated_env_provider(provider) {
-        if !is_provider_default_url(provider, base_url) {
-            return None;
-        }
+    let dedicated = is_dedicated_env_provider(provider);
+    if dedicated && !is_provider_default_url(provider, base_url) {
+        return None;
+    }
+    if dedicated || protocol == Protocol::Oasp {
         return env_keys
             .iter()
             .find_map(|k| env(k).filter(|v| !v.trim().is_empty()));

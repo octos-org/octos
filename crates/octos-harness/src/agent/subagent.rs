@@ -3,7 +3,10 @@
 
 use std::{
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, atomic::Ordering},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -183,62 +186,7 @@ impl Hook for ChildHook<'_> {
     }
 }
 
-/// Atomically reserves up to `cap` model calls from `parent` and refunds any
-/// unused calls + transfers token usage on drop (including cancellation/panic).
-pub(crate) struct BudgetShare<'a> {
-    parent: &'a Budget,
-    pub(crate) child: Budget,
-    reserved: usize,
-}
-
-impl<'a> BudgetShare<'a> {
-    pub(crate) fn reserve(parent: &'a Budget, cap: usize) -> Option<Self> {
-        if cap == 0 {
-            return None;
-        }
-        let mut reserved = 0;
-        parent
-            .calls
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |avail| {
-                // The parent must be able to read the returned work and answer the user.
-                if avail <= 1 {
-                    return None;
-                }
-                let take = (avail - 1).min(cap);
-                reserved = take;
-                Some(avail - take)
-            })
-            .ok()?;
-        // Inherit ALL remaining parent budget dimensions (deadline, output tokens,
-        // read-only exploration cap, and compaction cap); refund calls if exhausted.
-        let Some(child) = parent.derive_child(reserved) else {
-            parent.calls.fetch_add(reserved, Ordering::AcqRel);
-            return None;
-        };
-        Some(Self {
-            parent,
-            child,
-            reserved,
-        })
-    }
-
-    pub(crate) fn spent(&self) -> usize {
-        self.reserved
-            .saturating_sub(self.child.calls.load(Ordering::Acquire))
-    }
-}
-
-impl Drop for BudgetShare<'_> {
-    fn drop(&mut self) {
-        let unused = self.child.calls.swap(0, Ordering::AcqRel);
-        if unused > 0 {
-            self.parent.calls.fetch_add(unused, Ordering::AcqRel);
-        }
-        self.parent.add(self.child.usage());
-        self.parent.add_compactions(self.child.compactions_used());
-        self.parent.add_read_only_steps(self.child.read_only_used());
-    }
-}
+pub(crate) use octos_kernel::BudgetShare;
 
 struct TaskRequest {
     task: String,
@@ -261,6 +209,7 @@ pub(super) struct Subagent<'a> {
     pub(super) instructions: &'a str,
     pub(super) host: &'a dyn Hook,
     pub(super) budget: &'a Budget,
+    pub(super) reasoning_off: &'a AtomicBool,
     pub(super) parent_snapshot: Arc<Mutex<ParentForkSnapshot>>,
     pub(super) semaphore: Arc<Semaphore>,
 }
@@ -454,6 +403,7 @@ impl Subagent<'_> {
         req: &TaskRequest,
         group_id: Option<String>,
         call_cap_override: Option<usize>,
+        peer_slots: usize,
         cancel: &CancellationToken,
     ) -> Result<String, String> {
         let _permit = tokio::select! {
@@ -489,16 +439,24 @@ impl Subagent<'_> {
         let cap = call_cap_override
             .map(|c| c.min(req.max_calls))
             .unwrap_or(req.max_calls);
-        let Some(share) = BudgetShare::reserve(self.budget, cap) else {
-            return Err("model call budget exhausted".into());
-        };
         let child_tools = self.effective_child_tools(req);
         let effective_effort = req.effort.or_else(|| req.role.default_effort());
-        let child_model_override = effective_effort.map(|effort| {
-            let mut opts = self.agent.config.model.clone();
-            opts.effort = Some(effort);
-            opts
-        });
+        let child_model = self
+            .agent
+            .config
+            .worker_model(effective_effort, self.reasoning_off.load(Ordering::Relaxed));
+        let desired_output = u64::from(if child_model.max_output_tokens > 0 {
+            child_model.max_output_tokens
+        } else {
+            65_536
+        })
+        .saturating_mul(cap as u64);
+        let Some(share) =
+            BudgetShare::reserve_with_output(self.budget, cap, desired_output, peer_slots)
+        else {
+            return Err("model call budget exhausted".into());
+        };
+        let child_model_override = Some(child_model);
         let role_mcp = match &req.role {
             SubagentRole::Custom(role_name) => {
                 let identity = format!("session:subagent-{}-{role_name}", std::process::id());
@@ -624,23 +582,16 @@ impl Subagent<'_> {
             .unwrap_or_else(|e| e.into_inner())
             .context_id
             .clone();
-        let group_id = if let Some(control) = self
+        // Multiple turns can join per child, so leave group membership open.
+        let deadline_ms = self
+            .budget
+            .snapshot()
+            .remaining_time
+            .and_then(|d| u64::try_from(d.as_millis()).ok())
+            .filter(|&ms| ms > 0);
+        let (group_id, finish_group) = self
             .agent
-            .provider
-            .control()
-            .filter(|_| self.agent.config.contexts)
-        {
-            // Multi-turn subagents submit multiple OASP tasks per child; keep
-            // `expected_members = 0` so the engine does not auto-seal the group
-            // after turn 1, and explicitly close it with `seal_work_group` or
-            // `cancel_work_group` when the batch finishes.
-            let deadline_ms = self
-                .budget
-                .snapshot()
-                .remaining_time
-                .and_then(|d| u64::try_from(d.as_millis()).ok())
-                .filter(|&ms| ms > 0);
-            let spec = WorkGroupSpec {
+            .start_work_group(WorkGroupSpec {
                 policy,
                 expected_members: 0,
                 straggler_boost: true,
@@ -648,15 +599,9 @@ impl Subagent<'_> {
                 max_concurrency: Some(concurrency),
                 cancel_on_fail: false,
                 deadline_ms,
-            };
-            control
-                .create_work_group_with_spec(spec)
-                .await
-                .ok()
-                .flatten()
-        } else {
-            None
-        };
+            })
+            .await;
+        let mut finish_group = Some(finish_group);
 
         // Fairly divide available parent model-call budget across concurrent batch
         // children so child #0 cannot starve sibling children when parent budget is tight.
@@ -665,6 +610,7 @@ impl Subagent<'_> {
 
         let batch_cancel = cancel.child_token();
         let batch_sem = Arc::new(Semaphore::new(concurrency));
+        let peer_slots = concurrency.min(requests.len()).max(1);
         let mut futures = FuturesUnordered::new();
         for (idx, req) in requests.iter().enumerate() {
             let gid = group_id.clone();
@@ -679,7 +625,7 @@ impl Subagent<'_> {
                     }
                 };
                 let outcome = self
-                    .execute_one(req, gid, Some(fair_per_child), &b_cancel)
+                    .execute_one(req, gid, Some(fair_per_child), peer_slots, &b_cancel)
                     .await;
                 (idx, outcome)
             });
@@ -709,43 +655,21 @@ impl Subagent<'_> {
             results[idx] = Some(outcome);
 
             if early_reason.is_none() {
-                match policy {
-                    WorkGroupPolicy::Race if ok_count >= 1 => {
-                        early_reason = Some("race_won");
-                        batch_cancel.cancel();
-                        if let (Some(gid), Some(control)) =
-                            (group_id.as_deref(), self.agent.provider.control())
-                        {
-                            let _ = tokio::time::timeout(
-                                Duration::from_secs(3),
-                                control.cancel_work_group(gid, early_reason),
-                            )
-                            .await;
-                        }
-                    }
-                    WorkGroupPolicy::Quorum(k) if ok_count >= k => {
-                        early_reason = Some("quorum_met");
-                        batch_cancel.cancel();
-                        if let (Some(gid), Some(control)) =
-                            (group_id.as_deref(), self.agent.provider.control())
-                        {
-                            let _ = tokio::time::timeout(
-                                Duration::from_secs(3),
-                                control.cancel_work_group(gid, early_reason),
-                            )
-                            .await;
-                        }
-                    }
-                    _ => {}
+                early_reason = match policy {
+                    WorkGroupPolicy::Race if ok_count >= 1 => Some("race_won"),
+                    WorkGroupPolicy::Quorum(k) if ok_count >= k => Some("quorum_met"),
+                    _ => None,
+                };
+                if early_reason.is_some()
+                    && let Some(finish) = finish_group.take()
+                {
+                    batch_cancel.cancel();
+                    finish(early_reason).await;
                 }
             }
         }
-
-        if let (Some(gid), Some(control)) = (group_id.as_deref(), self.agent.provider.control())
-            && early_reason.is_none()
-        {
-            let _ =
-                tokio::time::timeout(Duration::from_secs(5), control.seal_work_group(gid)).await;
+        if let Some(finish) = finish_group {
+            finish(cancel.is_cancelled().then_some("batch cancelled")).await;
         }
 
         let items: Vec<Value> = results
@@ -820,7 +744,7 @@ impl Tools for Subagent<'_> {
             Ok(req) => req,
             Err(err) => return Output::error(err),
         };
-        match self.execute_one(&req, None, None, cancel).await {
+        match self.execute_one(&req, None, None, 1, cancel).await {
             Ok(text) => tools::Output::text(text).into(),
             Err(message) => Output::error(message),
         }

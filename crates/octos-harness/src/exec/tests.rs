@@ -729,3 +729,267 @@ async fn spill_capacity_one_overflow_reclaims_fd_and_cap_keeps_contiguous_utf8_p
     writer3.shutdown();
     writer4.shutdown();
 }
+
+#[tokio::test]
+async fn container_exec_fails_closed_on_missing_socket_and_rejects_tty_bypass() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().canonicalize().unwrap();
+    let missing_sock = ws.join("does-not-exist.sock");
+    let cfg = crate::container::ContainerSandboxConfig {
+        socket_path: missing_sock,
+        image: "python:3.12-slim".into(),
+        runtime: None,
+        tenant_id: "tenant-a".into(),
+        session_id: "sess-1".into(),
+        memory_bytes: crate::container::DEFAULT_MEMORY_BYTES,
+        nano_cpus: crate::container::DEFAULT_NANO_CPUS,
+        pids_limit: crate::container::DEFAULT_PIDS_LIMIT,
+        tmpfs_mb: crate::container::DEFAULT_TMPFS_MB,
+        read_only_rootfs: true,
+        proxy_network: None,
+        proxy_host: "host.docker.internal".into(),
+        proxy_bind_addr: "127.0.0.1".into(),
+        idle_ttl: crate::container::DEFAULT_IDLE_TTL,
+    };
+
+    // 1. Unreachable socket must fail closed and NEVER execute on the host.
+    let sentinel = ws.join("must-not-be-created.txt");
+    let cmds = Commands::default();
+    let (out, is_err) = cmds
+        .exec_with_container_policy(
+            &format!("echo pwned > {}", sentinel.display()),
+            &ws,
+            &ws,
+            true,
+            false,
+            &[],
+            Some(&cfg),
+            Duration::from_secs(5),
+            Duration::from_secs(10),
+            false,
+        )
+        .await
+        .unwrap();
+    assert!(is_err, "expected container error, got: {out}");
+    assert!(out.contains("container sandbox error"), "{out}");
+    assert!(
+        !sentinel.exists(),
+        "failed container sandbox must NEVER fall back to host shell"
+    );
+
+    // 2. Interactive PTY (`tty: true`) must be refused inside container sandbox (no host PTY escape).
+    let workspace = crate::workspace::Workspace::new(&ws).unwrap();
+    let call = octos_llm::ToolCall {
+        id: "call_tty".into(),
+        name: "exec_command".into(),
+        arguments: serde_json::json!({ "cmd": "id", "tty": true }),
+        invalid_arguments: false,
+        signature: None,
+    };
+    let tty_res = crate::tools::run_with_policy_and_network(
+        &workspace,
+        &cmds,
+        &call,
+        true,
+        false,
+        &[],
+        Some(&cfg),
+        false,
+        None,
+    )
+    .await;
+    assert!(
+        tty_res.is_err(),
+        "tty=true must fail closed inside container sandbox"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn container_exec_streams_utf8_kills_on_timeout_and_cleans_up() {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::UnixListener;
+
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().canonicalize().unwrap();
+    let sock = ws.join("mock-engine.sock");
+    let listener = UnixListener::bind(&sock).unwrap();
+
+    let kill_execs = Arc::new(AtomicU64::new(0));
+    let removed = Arc::new(AtomicU64::new(0));
+    let kill_execs_srv = kill_execs.clone();
+    let removed_srv = removed.clone();
+
+    let server = tokio::spawn(async move {
+        let mut next_exec = 0usize;
+        let mut exec_kinds: HashMap<String, String> = HashMap::new();
+        loop {
+            let Ok((mut conn, _)) = listener.accept().await else {
+                break;
+            };
+            let mut reader = BufReader::new(&mut conn);
+            let mut req_line = String::new();
+            if reader.read_line(&mut req_line).await.unwrap_or(0) == 0 {
+                continue;
+            }
+            let mut content_len = 0usize;
+            loop {
+                let mut h = String::new();
+                if reader.read_line(&mut h).await.unwrap_or(0) == 0 || h == "\r\n" || h == "\n" {
+                    break;
+                }
+                if let Some((k, v)) = h.split_once(':')
+                    && k.trim().eq_ignore_ascii_case("content-length")
+                {
+                    content_len = v.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut body = vec![0u8; content_len];
+            if content_len > 0 {
+                let _ = reader.read_exact(&mut body).await;
+            }
+            let method = req_line.split_whitespace().next().unwrap_or("");
+            let path = req_line.split_whitespace().nth(1).unwrap_or("");
+
+            if method == "POST" && path.starts_with("/containers/create") {
+                let resp = r#"{"Id":"ctr_live"}"#;
+                let raw = format!(
+                    "HTTP/1.1 201 Created\r\nContent-Length: {}\r\n\r\n{resp}",
+                    resp.len()
+                );
+                let _ = conn.write_all(raw.as_bytes()).await;
+            } else if method == "POST" && path == "/containers/ctr_live/start" {
+                let _ = conn.write_all(b"HTTP/1.1 204 No Content\r\n\r\n").await;
+            } else if method == "GET" && path == "/containers/ctr_live/json" {
+                let resp = r#"{"State":{"Running":true}}"#;
+                let raw = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{resp}",
+                    resp.len()
+                );
+                let _ = conn.write_all(raw.as_bytes()).await;
+            } else if method == "POST" && path == "/containers/ctr_live/exec" {
+                next_exec += 1;
+                let eid = format!("e_{next_exec}");
+                let val: serde_json::Value =
+                    serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
+                let cmd_str = val["Cmd"].to_string();
+                let kind = if cmd_str.contains("octos-kill") {
+                    kill_execs_srv.fetch_add(1, Ordering::Relaxed);
+                    "kill"
+                } else if cmd_str.contains("HANG_FOREVER") {
+                    "hang"
+                } else {
+                    "utf8"
+                };
+                exec_kinds.insert(eid.clone(), kind.to_string());
+                let resp = serde_json::json!({"Id": eid}).to_string();
+                let raw = format!(
+                    "HTTP/1.1 201 Created\r\nContent-Length: {}\r\n\r\n{resp}",
+                    resp.len()
+                );
+                let _ = conn.write_all(raw.as_bytes()).await;
+            } else if method == "POST" && path.starts_with("/exec/") && path.ends_with("/start") {
+                let eid = path.trim_start_matches("/exec/").trim_end_matches("/start");
+                let kind = exec_kinds.get(eid).map(String::as_str).unwrap_or("utf8");
+                let _ = conn
+                    .write_all(
+                        b"HTTP/1.1 101 UPGRADED\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n",
+                    )
+                    .await;
+                if kind == "hang" {
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_secs(30)).await;
+                        drop(conn);
+                    });
+                } else if kind == "utf8" {
+                    let msg = "中文输出 ok\n".as_bytes();
+                    let mut frame = Vec::with_capacity(8 + msg.len());
+                    frame.push(1);
+                    frame.extend_from_slice(&[0, 0, 0]);
+                    frame.extend_from_slice(&(msg.len() as u32).to_be_bytes());
+                    frame.extend_from_slice(msg);
+                    let _ = conn.write_all(&frame).await;
+                }
+            } else if method == "GET" && path.starts_with("/exec/") && path.ends_with("/json") {
+                let resp = r#"{"Running":false,"ExitCode":0}"#;
+                let raw = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{resp}",
+                    resp.len()
+                );
+                let _ = conn.write_all(raw.as_bytes()).await;
+            } else if method == "POST" && path.contains("/kill") {
+                let _ = conn.write_all(b"HTTP/1.1 204 No Content\r\n\r\n").await;
+            } else if method == "DELETE" && path.starts_with("/containers/") {
+                removed_srv.fetch_add(1, Ordering::Relaxed);
+                let _ = conn.write_all(b"HTTP/1.1 204 No Content\r\n\r\n").await;
+            }
+        }
+    });
+
+    let cfg = crate::container::ContainerSandboxConfig {
+        socket_path: sock,
+        image: "octos-sandbox:latest".into(),
+        runtime: None,
+        tenant_id: "acme-corp".into(),
+        session_id: "sess-99".into(),
+        memory_bytes: crate::container::DEFAULT_MEMORY_BYTES,
+        nano_cpus: crate::container::DEFAULT_NANO_CPUS,
+        pids_limit: crate::container::DEFAULT_PIDS_LIMIT,
+        tmpfs_mb: crate::container::DEFAULT_TMPFS_MB,
+        read_only_rootfs: true,
+        proxy_network: None,
+        proxy_host: "host.docker.internal".into(),
+        proxy_bind_addr: "127.0.0.1".into(),
+        idle_ttl: crate::container::DEFAULT_IDLE_TTL,
+    };
+
+    let cmds = Commands::default();
+    let (out, is_err) = cmds
+        .exec_with_container_policy(
+            "echo hi",
+            &ws,
+            &ws,
+            true,
+            false,
+            &[],
+            Some(&cfg),
+            Duration::from_secs(5),
+            Duration::from_secs(10),
+            false,
+        )
+        .await
+        .unwrap();
+    assert!(!is_err, "{out}");
+    assert!(out.contains("中文输出 ok"), "{out}");
+
+    // Hanging command hits deadline -> kills process group inside container & reports timeout.
+    let (out_to, is_err_to) = cmds
+        .exec_with_container_policy(
+            "HANG_FOREVER",
+            &ws,
+            &ws,
+            true,
+            false,
+            &[],
+            Some(&cfg),
+            Duration::from_secs(3),
+            Duration::from_millis(120),
+            false,
+        )
+        .await
+        .unwrap();
+    assert!(is_err_to, "{out_to}");
+    assert!(out_to.contains("time limit exceeded"), "{out_to}");
+    assert!(
+        kill_execs.load(Ordering::Relaxed) >= 1,
+        "timed-out container exec must trigger in-container process-group kill"
+    );
+
+    cmds.stop_all_and_wait().await;
+    assert_eq!(
+        removed.load(Ordering::Relaxed),
+        1,
+        "stop_all_and_wait must force-remove warm tenant container"
+    );
+    server.abort();
+}

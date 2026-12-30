@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::path::Path;
 
 use octos_kernel::Output;
 use octos_llm::ToolCall;
@@ -7,7 +8,7 @@ use serde_json::Value;
 use crate::{context, tools};
 
 const REPEAT_WINDOW: usize = 12;
-const REPEAT_THRESHOLD: u8 = 3;
+pub(super) const REPEAT_THRESHOLD: u8 = 3;
 const MAX_MARKER_OUTPUT_BYTES: usize = 512;
 
 /// Conservatively check that a shell prefix consists solely of read-only inspection
@@ -407,6 +408,8 @@ struct RecentCall {
 
 #[derive(Default)]
 pub(super) struct RepeatTracker {
+    /// An explicitly named destination is work the user asked for.
+    pub(super) instruction: Option<String>,
     /// Each execution carries forward its count while the previous occurrence
     /// is still in the window. A six-step cycle only fits twice in 12 entries.
     recent: VecDeque<RecentCall>,
@@ -494,7 +497,9 @@ impl RepeatTracker {
         }
         // File reads, searches and command output already have byte limits.
         // A change in the middle is progress even if both ends are unchanged.
-        if !Self::tracks_query_progress(call) {
+        // MCP text is already bounded by the transport. Keep the middle of a
+        // readback too, since that is often the only part an edit changes.
+        if !Self::tracks_query_progress(call) && !call.name.starts_with("mcp__") {
             context::truncate(&mut text, 512);
         }
         (output.is_error, text)
@@ -583,6 +588,75 @@ impl RepeatTracker {
                 .find(|prev| prev.key == key)
                 .is_some_and(|prev| prev.executions >= REPEAT_THRESHOLD)
         })
+    }
+
+    /// A new destination alone can hide a repeating create/inspect cycle.
+    /// Require the producer to have returned the changed argument and the
+    /// following tool to have consumed it. Compare the full inspection text.
+    pub(super) fn repeated_delivery(&self, call: &ToolCall, workspace: &Path) -> usize {
+        let Some(args) = call.arguments.as_object() else {
+            return 0;
+        };
+        if !call.name.starts_with("mcp__") || call.invalid_arguments || args.len() < 2 {
+            return 0;
+        }
+        let Some(last) = self.recent.back() else {
+            return 0;
+        };
+        if last.key.0 == call.name || last.outcome.0 || last.outcome.1.is_empty() {
+            return 0;
+        }
+        let mut recent = self.recent.iter().rev();
+        let mut count = 0;
+        while let (Some(read), Some(write)) = (recent.next(), recent.next()) {
+            if write.key.0 != call.name
+                || write.outcome.0
+                || read.key.0 != last.key.0
+                || read.outcome != last.outcome
+            {
+                break;
+            }
+            let (Some(old), Some(inputs)) = (write.key.1.as_object(), read.key.1.as_object())
+            else {
+                break;
+            };
+            if old.len() != args.len() {
+                break;
+            }
+            let mut changes = old.iter().filter(|(k, value)| args.get(*k) != Some(*value));
+            let Some((field, Value::String(previous))) = changes.next() else {
+                break;
+            };
+            let Some(Value::String(destination)) = args.get(field) else {
+                break;
+            };
+            if changes.next().is_some()
+                || previous.is_empty()
+                || destination.is_empty()
+                || self
+                    .instruction
+                    .as_ref()
+                    .is_some_and(|s| s.contains(destination))
+                || !write.outcome.1.contains(previous)
+                || !inputs
+                    .values()
+                    .any(|v| v.as_str() == Some(previous.as_str()))
+            {
+                break;
+            }
+            // A query or remote ID echoed by two tools is not a saved file.
+            // A deleted local output can legitimately need to be regenerated.
+            if count == 0 {
+                let saved = crate::workspace::Workspace::new(workspace)
+                    .and_then(|ws| ws.locate(Path::new(previous), true))
+                    .and_then(|path| path.file_metadata());
+                if !matches!(saved, Ok(Some(_))) {
+                    break;
+                }
+            }
+            count += 1;
+        }
+        count
     }
 
     fn is_query_tool(name: &str) -> bool {

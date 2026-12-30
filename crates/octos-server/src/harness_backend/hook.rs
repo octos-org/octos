@@ -23,12 +23,27 @@ use crate::backend::TurnEvent;
 
 /// The history a session resumes with, from the messages stored for it.
 pub fn convert_history(records: &[MessageRecord]) -> Vec<HarnessMessage> {
-    let mut out = Vec::new();
+    let mut out: Vec<HarnessMessage> = Vec::new();
     for m in records {
         match m.role.as_str() {
             "user" => {
                 if !m.content.trim().is_empty() {
-                    out.push(HarnessMessage::text(HarnessRole::User, m.content.clone()));
+                    let merge_into_prev = out.last().is_some_and(|prev| {
+                        prev.role == HarnessRole::User
+                            && !prev
+                                .blocks
+                                .iter()
+                                .any(|b| matches!(b, octos_llm::Block::ToolResult { .. }))
+                    });
+                    if merge_into_prev {
+                        if let Some(prev) = out.last_mut() {
+                            prev.blocks.push(octos_llm::Block::Text {
+                                text: format!("\n\n{}", m.content),
+                            });
+                        }
+                    } else {
+                        out.push(HarnessMessage::text(HarnessRole::User, m.content.clone()));
+                    }
                 }
             }
             "assistant" => {
@@ -72,6 +87,11 @@ pub fn convert_history(records: &[MessageRecord]) -> Vec<HarnessMessage> {
                     out.push(HarnessMessage::text(
                         HarnessRole::Assistant,
                         m.content.clone(),
+                    ));
+                } else if !m.tool_calls.is_empty() {
+                    out.push(HarnessMessage::text(
+                        HarnessRole::Assistant,
+                        "[Previous turn stopped before final response]",
                     ));
                 }
             }
@@ -704,6 +724,13 @@ impl Hook for HarnessHook {
                     });
                 }
                 Err(err) => {
+                    tracing::warn!(
+                        session_id = %self.session_id,
+                        turn_id = %self.turn_id,
+                        code = err.code,
+                        message = %err.message,
+                        "agent turn failed"
+                    );
                     let tool_calls = self
                         .tool_calls
                         .lock()
