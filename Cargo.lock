@@ -1839,6 +1839,7 @@ dependencies = [
  "octos-store",
  "octos-ui-protocol",
  "reqwest",
+ "rusqlite",
  "serde",
  "serde_json",
  "sha2",

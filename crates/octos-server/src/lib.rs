@@ -80,6 +80,26 @@ pub struct AppState {
 }
 
 impl AppState {
+    // Execution may already have had external effects. Do not retry it on a storage error.
+    fn report_unsaved_reply(
+        &self,
+        sid: &str,
+        tid: &str,
+        usage: Option<&octos_ui_protocol::TurnUsage>,
+    ) -> &'static str {
+        let message = "Could not save the assistant reply. The operation may have completed.";
+        if let Some(usage) = usage {
+            let _ = self.store.set_turn_usage(sid, tid, usage);
+        }
+        self.hub.emit_session_event(
+            sid,
+            Some(tid),
+            octos_ui_protocol::events::TURN_ERROR,
+            serde_json::json!({ "turn_id": tid, "message": message, "usage": usage }),
+        );
+        message
+    }
+
     pub fn new(
         config: ServerConfig,
         store: Arc<Store>,
@@ -291,6 +311,18 @@ pub async fn serve_with_memory(
     state.hub.interrupt_all_turns().await;
     state.backend.shutdown().await;
     Ok(())
+}
+
+#[cfg(test)]
+fn reject_assistant_inserts(dir: &std::path::Path) {
+    rusqlite::Connection::open(dir.join("octos.db"))
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER reject_assistant BEFORE INSERT ON messages
+             WHEN NEW.role = 'assistant'
+             BEGIN SELECT RAISE(ABORT, 'test database error'); END;",
+        )
+        .unwrap();
 }
 
 #[cfg(test)]
