@@ -232,6 +232,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/audio/voices/{id}", delete(media_proxy::delete_voice))
         .route("/api/audio/speech", post(media_proxy::audio_speech))
         .route("/api/audio/podcast", post(media_proxy::audio_podcast))
+        .route("/api/audio/podcast/ws", get(media_proxy::podcast_ws))
         .route("/api/audio/podcasts", get(media_proxy::list_podcasts))
         .route(
             "/api/audio/podcasts/{id}",
@@ -250,6 +251,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/api/videos/jobs",
             get(media_proxy::list_video_jobs).post(media_proxy::create_video_job),
         )
+        .route("/api/videos/jobs/ws", get(media_proxy::video_jobs_ws))
         .route(
             "/api/videos/jobs/{id}",
             get(media_proxy::get_video_job).delete(media_proxy::cancel_video_job),

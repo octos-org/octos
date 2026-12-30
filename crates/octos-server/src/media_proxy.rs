@@ -1,7 +1,7 @@
-//! Authenticated HTTP proxy endpoints for ASR, TTS, voice cloning, podcast synthesis,
-//! image generation, and video generation backed by OminiX-API / OASP
-//! (`OCTOS_ASR_URL`, `OCTOS_TTS_URL`, `OCTOS_IMAGE_URL`, `OCTOS_VIDEO_URL`,
-//! optional `OCTOS_MEDIA_API_KEY`).
+//! Authenticated multimodal proxy endpoints for ASR, TTS, voice cloning, streaming
+//! podcasts, image generation, and video generation backed by OminiX-API / OASP
+//! WebSocket (`/v1/oasp/ws`) via `OCTOS_ASR_URL`, `OCTOS_TTS_URL`, `OCTOS_IMAGE_URL`,
+//! `OCTOS_VIDEO_URL`, and optional `OCTOS_MEDIA_API_KEY`.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -10,36 +10,43 @@ use std::time::Duration;
 
 use axum::Json;
 use axum::body::Body;
+use axum::extract::ws::{Message as AxumWsMessage, WebSocket, WebSocketUpgrade};
 use axum::extract::{Multipart, Path as AxumPath, State};
-use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, X_CONTENT_TYPE_OPTIONS};
-use axum::http::{HeaderValue, StatusCode};
+use axum::http::header::{
+    CACHE_CONTROL, CONTENT_TYPE, SEC_WEBSOCKET_PROTOCOL, X_CONTENT_TYPE_OPTIONS,
+};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use base64::Engine as _;
 use futures::{SinkExt as _, StreamExt as _};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tokio::sync::broadcast;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::AppState;
-use crate::auth::AuthIdentity;
+use crate::auth::{AuthIdentity, require_allowed_origin_if_present};
 use crate::files::store_upload;
 use crate::media_store::{
     StoredPodcastRecord, StoredPodcastTurn, StoredVideoRecord, delete_stored_podcast,
     delete_stored_video, delete_stored_voice, get_stored_voice, list_stored_podcasts,
     list_stored_videos, list_stored_voices, normalize_audio_to_wav, now_unix_secs,
     record_stored_podcast, record_stored_video, register_stored_voice, rename_stored_podcast,
-    stitch_wav_segments, transcode_wav_to_mp3,
+    stitch_wav_segments, transcode_wav_to_mp3, wav_duration_sec,
 };
 
 pub const MAX_AUDIO_UPLOAD_BYTES: usize = 25 * 1024 * 1024; // 25 MiB
 pub const MAX_VOICE_REF_BYTES: usize = 15 * 1024 * 1024; // 15 MiB
+const MAX_PODCAST_WS_FRAME_BYTES: usize = 32 * 1024 * 1024; // 32 MiB
 
 const ASR_TIMEOUT: Duration = Duration::from_secs(180);
 const TTS_TIMEOUT: Duration = Duration::from_secs(180);
 const IMAGE_TIMEOUT: Duration = Duration::from_secs(240);
 const VIDEO_TIMEOUT: Duration = Duration::from_secs(2400);
+const OASP_WS_PING_INTERVAL: Duration = Duration::from_secs(25);
 const MAX_VIDEO_JOBS: usize = 64;
 
 #[derive(Debug, Clone, Default)]
@@ -80,7 +87,305 @@ fn clean_env_url(key: &str) -> Option<String> {
     std::env::var(key)
         .ok()
         .map(|s| s.trim().trim_end_matches('/').to_string())
-        .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
+        .filter(|s| {
+            s.starts_with("http://")
+                || s.starts_with("https://")
+                || s.starts_with("ws://")
+                || s.starts_with("wss://")
+        })
+}
+
+fn oasp_ws_url(base: &str) -> Result<String, MediaProxyError> {
+    let trimmed = base.trim().trim_end_matches('/');
+    let ws_base = if let Some(rest) = trimmed.strip_prefix("https://") {
+        format!("wss://{rest}")
+    } else if let Some(rest) = trimmed.strip_prefix("http://") {
+        format!("ws://{rest}")
+    } else if trimmed.starts_with("ws://") || trimmed.starts_with("wss://") {
+        trimmed.to_string()
+    } else {
+        return Err(MediaProxyError::bad_request(format!(
+            "unsupported OASP endpoint scheme: {base}"
+        )));
+    };
+    if ws_base.ends_with("/v1/oasp/ws") {
+        Ok(ws_base)
+    } else {
+        Ok(format!("{ws_base}/v1/oasp/ws"))
+    }
+}
+
+fn oasp_http_base(base: &str) -> String {
+    let trimmed = base.trim().trim_end_matches('/');
+    let without_ws = trimmed.strip_suffix("/v1/oasp/ws").unwrap_or(trimmed);
+    if let Some(rest) = without_ws.strip_prefix("wss://") {
+        format!("https://{rest}")
+    } else if let Some(rest) = without_ws.strip_prefix("ws://") {
+        format!("http://{rest}")
+    } else {
+        without_ws.to_string()
+    }
+}
+
+type OaspWsStream =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+/// Reusable authenticated OASP WebSocket session supporting multi-task submission,
+/// periodic client Ping keepalives, live `task/event` callbacks, and `task.cancel`.
+struct OaspWsSession {
+    ws: OaspWsStream,
+    next_id: u64,
+}
+
+impl OaspWsSession {
+    async fn connect(base: &str, api_key: Option<&str>) -> Result<Self, MediaProxyError> {
+        let ws_url = oasp_ws_url(base)?;
+        let mut ws_req = ws_url
+            .into_client_request()
+            .map_err(|e| MediaProxyError::bad_gateway(format!("invalid OASP WS URL: {e}")))?;
+        if let Some(key) = api_key.map(str::trim).filter(|s| !s.is_empty()) {
+            let header_val = HeaderValue::from_str(&format!("Bearer {key}")).map_err(|e| {
+                MediaProxyError::bad_gateway(format!("invalid API key header: {e}"))
+            })?;
+            ws_req.headers_mut().insert("Authorization", header_val);
+        }
+
+        let (mut ws, _) = tokio::time::timeout(
+            Duration::from_secs(15),
+            tokio_tungstenite::connect_async(ws_req),
+        )
+        .await
+        .map_err(|_| MediaProxyError::bad_gateway("OASP WebSocket connect timed out"))?
+        .map_err(|e| MediaProxyError::bad_gateway(format!("OASP WebSocket connect failed: {e}")))?;
+
+        let hello = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "oasp/hello",
+            "params": {
+                "client": "octos-server",
+                "telemetry": { "engine_state_interval_ms": 0 }
+            }
+        });
+        ws.send(WsMessage::Text(hello.to_string().into()))
+            .await
+            .map_err(|e| MediaProxyError::bad_gateway(format!("OASP hello send failed: {e}")))?;
+
+        let hello_reply = tokio::time::timeout(Duration::from_secs(15), async {
+            while let Some(frame) = ws.next().await {
+                let msg = frame.map_err(|e| {
+                    MediaProxyError::bad_gateway(format!("OASP hello read failed: {e}"))
+                })?;
+                match msg {
+                    WsMessage::Text(text) => {
+                        let val: Value = serde_json::from_str(text.as_ref()).map_err(|e| {
+                            MediaProxyError::bad_gateway(format!("invalid OASP hello JSON: {e}"))
+                        })?;
+                        if val.get("id").and_then(Value::as_u64) == Some(1) {
+                            return Ok(val);
+                        }
+                    }
+                    WsMessage::Ping(p) => {
+                        let _ = ws.send(WsMessage::Pong(p)).await;
+                    }
+                    WsMessage::Close(_) => {
+                        return Err(MediaProxyError::bad_gateway(
+                            "OASP WebSocket closed during handshake",
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+            Err(MediaProxyError::bad_gateway(
+                "OASP WebSocket ended before hello reply",
+            ))
+        })
+        .await
+        .map_err(|_| MediaProxyError::bad_gateway("OASP hello handshake timed out"))??;
+
+        if let Some(err) = hello_reply.get("error") {
+            return Err(MediaProxyError::bad_gateway(format!(
+                "OASP hello error: {err}"
+            )));
+        }
+
+        Ok(Self { ws, next_id: 2 })
+    }
+
+    async fn send_cancel(&mut self, task_id: &str) {
+        let cancel_id = self.next_id;
+        self.next_id += 1;
+        let cancel_frame = json!({
+            "jsonrpc": "2.0",
+            "id": cancel_id,
+            "method": "task.cancel",
+            "params": { "task_id": task_id }
+        });
+        let _ = self
+            .ws
+            .send(WsMessage::Text(cancel_frame.to_string().into()))
+            .await;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn submit_task(
+        &mut self,
+        modality: &str,
+        model: &str,
+        schedule: Value,
+        input: Value,
+        timeout: Duration,
+        cancel: CancellationToken,
+        mut on_event: impl FnMut(&str, &Value),
+    ) -> Result<Value, MediaProxyError> {
+        let req_id = self.next_id;
+        self.next_id += 1;
+        let submit = json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "method": "task.submit",
+            "params": {
+                "modality": modality,
+                "model": model,
+                "schedule": schedule,
+                "input": input
+            }
+        });
+        self.ws
+            .send(WsMessage::Text(submit.to_string().into()))
+            .await
+            .map_err(|e| {
+                MediaProxyError::bad_gateway(format!("OASP task.submit send failed: {e}"))
+            })?;
+
+        let mut active_task_id: Option<String> = None;
+        let mut cancelled_by_user = false;
+        let mut ping_interval = tokio::time::interval(OASP_WS_PING_INTERVAL);
+        ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        ping_interval.tick().await; // consume immediate first tick
+
+        let wait_res = tokio::time::timeout(timeout, async {
+            loop {
+                let next_frame = tokio::select! {
+                    _ = cancel.cancelled() => {
+                        cancelled_by_user = true;
+                        return Err(MediaProxyError::bad_request(format!(
+                            "{modality} generation cancelled"
+                        )));
+                    }
+                    _ = ping_interval.tick() => {
+                        if let Err(e) = self.ws.send(WsMessage::Ping(Vec::new().into())).await {
+                            return Err(MediaProxyError::bad_gateway(format!(
+                                "{model} OASP WebSocket keepalive failed: {e}"
+                            )));
+                        }
+                        continue;
+                    }
+                    frame = self.ws.next() => frame,
+                };
+                let Some(frame) = next_frame else {
+                    break;
+                };
+                let msg = frame.map_err(|e| {
+                    MediaProxyError::bad_gateway(format!("OASP {modality} stream error: {e}"))
+                })?;
+                match msg {
+                    WsMessage::Text(text) => {
+                        let val: Value = serde_json::from_str(text.as_ref()).map_err(|e| {
+                            MediaProxyError::bad_gateway(format!("invalid OASP frame JSON: {e}"))
+                        })?;
+                        if val.get("id").and_then(Value::as_u64) == Some(req_id) {
+                            if let Some(err) = val.get("error") {
+                                let msg = err
+                                    .get("message")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("OASP task.submit rejected");
+                                return Err(MediaProxyError::bad_gateway(format!(
+                                    "{model} task.submit failed: {msg}"
+                                )));
+                            }
+                            active_task_id = val
+                                .get("result")
+                                .and_then(|r| r.get("task_id"))
+                                .and_then(Value::as_str)
+                                .map(str::to_string);
+                            if let Some(result_obj) = val.get("result") {
+                                on_event("task.submitted", result_obj);
+                            }
+                            continue;
+                        }
+                        if val.get("method").and_then(Value::as_str) == Some("task/event")
+                            && let Some(params) = val.get("params")
+                        {
+                            if let (Some(expected), Some(got)) = (
+                                active_task_id.as_deref(),
+                                params.get("task_id").and_then(Value::as_str),
+                            ) && expected != got
+                            {
+                                continue;
+                            }
+                            let ev_type = params.get("type").and_then(Value::as_str).unwrap_or("");
+                            on_event(ev_type, params);
+                            match ev_type {
+                                "task.completed" => return Ok(params.clone()),
+                                "task.failed" | "task.cancelled" | "task.deadline_missed" => {
+                                    let detail = params
+                                        .get("error")
+                                        .and_then(|e| {
+                                            e.as_str().or_else(|| {
+                                                e.get("message").and_then(Value::as_str)
+                                            })
+                                        })
+                                        .or_else(|| params.get("message").and_then(Value::as_str))
+                                        .or_else(|| params.get("reason").and_then(Value::as_str))
+                                        .unwrap_or(ev_type);
+                                    return Err(MediaProxyError::bad_gateway(format!(
+                                        "{model} {modality} task {ev_type}: {detail}"
+                                    )));
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    WsMessage::Ping(p) => {
+                        let _ = self.ws.send(WsMessage::Pong(p)).await;
+                    }
+                    WsMessage::Close(_) => {
+                        return Err(MediaProxyError::bad_gateway(format!(
+                            "{model} OASP {modality} stream closed before task.completed"
+                        )));
+                    }
+                    _ => {}
+                }
+            }
+            Err(MediaProxyError::bad_gateway(format!(
+                "{model} OASP {modality} stream ended before task.completed"
+            )))
+        })
+        .await;
+
+        match wait_res {
+            Ok(Ok(res)) => Ok(res),
+            Ok(Err(err)) => {
+                if cancelled_by_user && let Some(tid) = active_task_id.as_deref() {
+                    self.send_cancel(tid).await;
+                }
+                Err(err)
+            }
+            Err(_) => {
+                if let Some(tid) = active_task_id.as_deref() {
+                    self.send_cancel(tid).await;
+                }
+                Err(MediaProxyError::bad_gateway(format!(
+                    "{model} {modality} generation timed out"
+                )))
+            }
+        }
+    }
+
+    async fn close(mut self) {
+        let _ = self.ws.close(None).await;
+    }
 }
 
 pub(crate) fn build_http_client(timeout: Duration) -> Result<reqwest::Client, MediaProxyError> {
@@ -188,54 +493,6 @@ fn default_true() -> bool {
     true
 }
 
-fn sanitize_header_token(raw: &str, fallback: &str) -> String {
-    let cleaned: String = raw
-        .chars()
-        .filter(|&c| !matches!(c, '\r' | '\n' | '"' | '\\'))
-        .collect();
-    let trimmed = cleaned.trim();
-    if trimmed.is_empty() {
-        fallback.to_string()
-    } else {
-        trimmed.to_string()
-    }
-}
-
-/// Build an RFC 7578 `multipart/form-data` payload with text fields and one binary file part.
-pub(crate) fn build_multipart_body(
-    boundary: &str,
-    text_fields: &[(&str, &str)],
-    file_field: (&str, &str, &str, &[u8]),
-) -> Vec<u8> {
-    let (field_name, filename, content_type, data) = file_field;
-    let safe_field = sanitize_header_token(field_name, "file");
-    let safe_filename = sanitize_header_token(filename, "audio.bin");
-    let safe_ct = sanitize_header_token(content_type, "application/octet-stream");
-
-    let mut body = Vec::with_capacity(data.len() + 512);
-    for (name, value) in text_fields {
-        let safe_name = sanitize_header_token(name, "field");
-        body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
-        body.extend_from_slice(
-            format!("Content-Disposition: form-data; name=\"{safe_name}\"\r\n\r\n").as_bytes(),
-        );
-        body.extend_from_slice(value.as_bytes());
-        body.extend_from_slice(b"\r\n");
-    }
-
-    body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
-    body.extend_from_slice(
-        format!(
-            "Content-Disposition: form-data; name=\"{safe_field}\"; filename=\"{safe_filename}\"\r\n"
-        )
-        .as_bytes(),
-    );
-    body.extend_from_slice(format!("Content-Type: {safe_ct}\r\n\r\n").as_bytes());
-    body.extend_from_slice(data);
-    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
-    body
-}
-
 pub(crate) fn validate_voice_id(id: &str) -> Result<&str, MediaProxyError> {
     let trimmed = id.trim();
     if trimmed.is_empty()
@@ -278,7 +535,7 @@ pub fn format_transcript_for_notebook(tr: &AsrTranscription) -> String {
     }
 }
 
-/// Call the configured ASR endpoint (OminiX-API `/v1/audio/transcriptions`)
+/// Call the configured ASR endpoint over OASP WebSocket (`modality: "asr"`, `model: "qwen3-asr"`)
 /// to transcribe raw audio bytes (normalizing non-WAV uploads to 24 kHz WAV).
 pub async fn transcribe_audio_bytes(
     bytes: &[u8],
@@ -305,45 +562,86 @@ pub async fn transcribe_audio_bytes(
         .await
         .map_err(|e| MediaProxyError::bad_request(e.to_string()))?;
     let encoded = base64::engine::general_purpose::STANDARD.encode(&wav_bytes);
-    let mut body = json!({
-        "model": "qwen3-asr",
+    let mut input = json!({
         "file": encoded,
     });
     if let Some(lang) = language.map(str::trim).filter(|s| !s.is_empty()) {
-        body["language"] = json!(lang);
+        input["language"] = json!(lang);
     }
 
-    let client = build_http_client(ASR_TIMEOUT)?;
-    let resp = apply_bearer(
-        client
-            .post(format!("{base}/v1/audio/transcriptions"))
-            .json(&body),
-        endpoints.api_key.as_deref(),
-    )
-    .send()
-    .await
-    .map_err(|e| MediaProxyError::bad_gateway(format!("ASR request failed: {e}")))?;
+    let mut session = OaspWsSession::connect(&base, endpoints.api_key.as_deref()).await?;
+    let mut delta_text = String::new();
+    let completed = session
+        .submit_task(
+            "asr",
+            "qwen3-asr",
+            json!({ "class": "interactive", "priority": 100 }),
+            input,
+            ASR_TIMEOUT,
+            CancellationToken::new(),
+            |ev_type, params| {
+                if ev_type == "task.delta"
+                    && let Some(d) = params.get("delta").and_then(Value::as_str)
+                {
+                    delta_text.push_str(d);
+                }
+            },
+        )
+        .await;
+    session.close().await;
+    let completed = completed?;
 
-    let status = resp.status();
-    let body_text = resp
-        .text()
-        .await
-        .map_err(|e| MediaProxyError::bad_gateway(format!("ASR read failed: {e}")))?;
-    if !status.is_success() {
-        return Err(MediaProxyError::bad_gateway(format!(
-            "ASR upstream returned {status}: {body_text}"
-        )));
-    }
+    let first_out = completed
+        .get("output")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first());
+    let text = completed
+        .get("text")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            first_out
+                .and_then(|o| o.get("text"))
+                .and_then(Value::as_str)
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| delta_text.trim().to_string());
+    let duration_sec = first_out
+        .and_then(|o| o.get("duration").or_else(|| o.get("duration_sec")))
+        .and_then(Value::as_f64)
+        .or_else(|| {
+            completed
+                .get("duration")
+                .or_else(|| completed.get("duration_sec"))
+                .and_then(Value::as_f64)
+        })
+        .or_else(|| wav_duration_sec(&wav_bytes))
+        .unwrap_or(0.0);
+    let segments: Vec<AsrSegment> = first_out
+        .and_then(|o| o.get("segments"))
+        .or_else(|| completed.get("segments"))
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_default();
+    let wall_ms = completed
+        .pointer("/timing/total_ms")
+        .and_then(Value::as_f64);
 
-    serde_json::from_str::<AsrTranscription>(&body_text)
-        .map_err(|e| MediaProxyError::bad_gateway(format!("invalid ASR JSON response: {e}")))
+    Ok(AsrTranscription {
+        ok: true,
+        text,
+        segments,
+        duration_sec,
+        wall_ms,
+    })
 }
 
 async fn discover_video_models(base: &str, api_key: Option<&str>) -> Vec<String> {
+    let http_base = oasp_http_base(base);
     let Ok(client) = build_http_client(Duration::from_secs(3)) else {
         return vec!["minimax-h3".to_string()];
     };
-    let resp = apply_bearer(client.get(format!("{base}/v1/models")), api_key)
+    let resp = apply_bearer(client.get(format!("{http_base}/v1/models")), api_key)
         .send()
         .await;
     let Ok(resp) = resp else {
@@ -505,9 +803,10 @@ pub async fn list_voices(
         })
         .collect();
 
+    let http_base = oasp_http_base(&base);
     let client = build_http_client(Duration::from_secs(15))?;
     let resp = apply_bearer(
-        client.get(format!("{base}/v1/voices")),
+        client.get(format!("{http_base}/v1/voices")),
         ep.api_key.as_deref(),
     )
     .send()
@@ -676,6 +975,110 @@ fn normalize_tts_language(lang: Option<&str>, text: &str) -> String {
     }
 }
 
+fn build_tts_oasp_request(
+    data_dir: &Path,
+    voice: &str,
+    text: &str,
+    lang: Option<&str>,
+) -> (&'static str, Value) {
+    let resolved_lang = normalize_tts_language(lang, text);
+    if let Some((rec, ref_audio)) = get_stored_voice(data_dir, voice) {
+        let effective_lang = if lang.is_some() {
+            resolved_lang
+        } else if text.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)) {
+            "chinese".to_string()
+        } else {
+            normalize_tts_language(Some(rec.lang.as_str()), text)
+        };
+        let encoded_ref = base64::engine::general_purpose::STANDARD.encode(&ref_audio);
+        let mut input = json!({
+            "text": text,
+            "language": effective_lang,
+            "reference_audio": encoded_ref,
+            "response_format": "wav",
+        });
+        if let Some(ref_text) = rec.ref_text.as_deref().filter(|s| !s.trim().is_empty()) {
+            input["ref_text"] = json!(ref_text);
+        }
+        ("qwen3-tts-base", input)
+    } else {
+        let mapped_voice = match voice {
+            "host_a" | "" => "vivian",
+            "host_b" => "ryan",
+            "ellen" => "serena",
+            other => other,
+        };
+        (
+            "qwen3-tts-customvoice",
+            json!({
+                "text": text,
+                "voice": mapped_voice,
+                "language": resolved_lang,
+                "response_format": "wav",
+            }),
+        )
+    }
+}
+
+async fn synthesize_turn_wav_on_ws(
+    session: &mut OaspWsSession,
+    data_dir: &Path,
+    voice: &str,
+    text: &str,
+    lang: Option<&str>,
+    cancel: CancellationToken,
+) -> Result<Vec<u8>, MediaProxyError> {
+    let (model, input) = build_tts_oasp_request(data_dir, voice, text, lang);
+    let mut delta_audio_b64: Option<String> = None;
+    let completed = session
+        .submit_task(
+            "tts",
+            model,
+            json!({ "class": "interactive", "priority": 100 }),
+            input,
+            TTS_TIMEOUT,
+            cancel,
+            |ev_type, params| {
+                if ev_type == "task.delta"
+                    && let Some(b64) = params.get("audio_base64").and_then(Value::as_str)
+                    && !b64.is_empty()
+                {
+                    delta_audio_b64 = Some(b64.to_string());
+                }
+            },
+        )
+        .await?;
+
+    let b64 = completed
+        .get("output")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+        .and_then(|o| o.get("audio_base64"))
+        .and_then(Value::as_str)
+        .or_else(|| {
+            completed
+                .get("result")
+                .and_then(|r| r.get("audio_base64"))
+                .and_then(Value::as_str)
+        })
+        .or(delta_audio_b64.as_deref())
+        .ok_or_else(|| {
+            MediaProxyError::bad_gateway(format!(
+                "{model} OASP task.completed missing audio_base64"
+            ))
+        })?;
+
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(b64.trim())
+        .map_err(|e| MediaProxyError::bad_gateway(format!("invalid OASP TTS base64 audio: {e}")))?;
+    if bytes.len() <= 44 {
+        return Err(MediaProxyError::bad_gateway(
+            "TTS upstream returned empty audio payload",
+        ));
+    }
+    Ok(bytes)
+}
+
 async fn synthesize_turn_wav(
     data_dir: &Path,
     base: &str,
@@ -684,76 +1087,18 @@ async fn synthesize_turn_wav(
     text: &str,
     lang: Option<&str>,
 ) -> Result<Vec<u8>, MediaProxyError> {
-    let client = build_http_client(TTS_TIMEOUT)?;
-    let resolved_lang = normalize_tts_language(lang, text);
-    let resp = if let Some((rec, ref_audio)) = get_stored_voice(data_dir, voice) {
-        let effective_lang = if lang.is_some() {
-            resolved_lang.clone()
-        } else if text.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)) {
-            "chinese".to_string()
-        } else {
-            normalize_tts_language(Some(rec.lang.as_str()), text)
-        };
-        let boundary = format!("octos-clone-{}", Uuid::now_v7().simple());
-        let payload = build_multipart_body(
-            &boundary,
-            &[("input", text), ("language", &effective_lang)],
-            ("reference_audio", &rec.filename, "audio/wav", &ref_audio),
-        );
-        apply_bearer(
-            client
-                .post(format!("{base}/v1/audio/tts/clone?format=wav"))
-                .header(
-                    reqwest::header::CONTENT_TYPE,
-                    format!("multipart/form-data; boundary={boundary}"),
-                )
-                .body(payload),
-            api_key,
-        )
-        .send()
-        .await
-        .map_err(|e| MediaProxyError::bad_gateway(format!("TTS clone request failed: {e}")))?
-    } else {
-        let mapped_voice = match voice {
-            "host_a" | "" => "vivian",
-            "host_b" => "ryan",
-            "ellen" => "serena",
-            other => other,
-        };
-        apply_bearer(
-            client
-                .post(format!("{base}/v1/audio/speech?format=wav"))
-                .json(&json!({
-                    "model": "qwen3-tts-customvoice",
-                    "input": text,
-                    "voice": mapped_voice,
-                    "language": resolved_lang,
-                    "response_format": "wav",
-                })),
-            api_key,
-        )
-        .send()
-        .await
-        .map_err(|e| MediaProxyError::bad_gateway(format!("TTS synthesis failed: {e}")))?
-    };
-
-    let status = resp.status();
-    let bytes = resp
-        .bytes()
-        .await
-        .map_err(|e| MediaProxyError::bad_gateway(format!("TTS body read failed: {e}")))?;
-    if !status.is_success() {
-        return Err(MediaProxyError::bad_gateway(format!(
-            "TTS upstream returned {status}: {}",
-            String::from_utf8_lossy(&bytes)
-        )));
-    }
-    if bytes.len() <= 44 {
-        return Err(MediaProxyError::bad_gateway(
-            "TTS upstream returned empty audio payload",
-        ));
-    }
-    Ok(bytes.to_vec())
+    let mut session = OaspWsSession::connect(base, api_key).await?;
+    let res = synthesize_turn_wav_on_ws(
+        &mut session,
+        data_dir,
+        voice,
+        text,
+        lang,
+        CancellationToken::new(),
+    )
+    .await;
+    session.close().await;
+    res
 }
 
 #[derive(Debug, Deserialize)]
@@ -839,8 +1184,99 @@ pub struct PodcastRequest {
     pub save: bool,
 }
 
+async fn finalize_and_save_podcast(
+    state: &AppState,
+    owner_user_id: &str,
+    req: &PodcastRequest,
+    clean_turns: &[&PodcastTurn],
+    segments: &[Vec<u8>],
+    pause_ms: u32,
+) -> Result<(StoredPodcastRecord, &'static str, Vec<u8>), MediaProxyError> {
+    let (stitched_wav, duration_sec) = stitch_wav_segments(segments, pause_ms)
+        .map_err(|e| MediaProxyError::internal(format!("failed to stitch podcast audio: {e}")))?;
+    let want_mp3 = req.response_format.as_deref() != Some("wav");
+    let (ext, mime, bytes) = if want_mp3 {
+        match transcode_wav_to_mp3(&stitched_wav).await {
+            Some(mp3) => ("mp3", "audio/mpeg", mp3),
+            None => ("wav", "audio/wav", stitched_wav),
+        }
+    } else {
+        ("wav", "audio/wav", stitched_wav)
+    };
+
+    let slug: String = req
+        .title
+        .as_deref()
+        .unwrap_or("notebook-podcast")
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect::<String>()
+        .trim_matches('-')
+        .chars()
+        .take(48)
+        .collect();
+    let stem = if slug.is_empty() {
+        "notebook-podcast"
+    } else {
+        &slug
+    };
+    let filename = format!("{stem}.{ext}");
+    let stored = store_upload(
+        &state.store.uploads_dir(),
+        owner_user_id,
+        &filename,
+        Some(mime.to_string()),
+        &bytes,
+    )
+    .map_err(|e| MediaProxyError::internal(format!("failed to save podcast audio: {e}")))?;
+
+    let rounded_dur = (duration_sec * 100.0).round() / 100.0;
+    let resolved_mime = stored.mime_type.unwrap_or_else(|| mime.to_string());
+    let resolved_size = stored.size_bytes.unwrap_or(bytes.len() as u64);
+    let short = Uuid::now_v7().simple().to_string();
+    let title = req
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Notebook Audio Overview")
+        .to_string();
+    let stored_turns: Vec<StoredPodcastTurn> = clean_turns
+        .iter()
+        .map(|t| StoredPodcastTurn {
+            speaker: t.speaker.clone(),
+            voice: t.voice.clone(),
+            text: t.text.trim().to_string(),
+        })
+        .collect();
+    let record = StoredPodcastRecord {
+        id: format!("pod_{}", &short[..12]),
+        owner_user_id: owner_user_id.to_string(),
+        title,
+        handle: stored.handle,
+        filename: stored.filename,
+        mime_type: resolved_mime,
+        size_bytes: resolved_size,
+        duration_sec: rounded_dur,
+        turn_count: clean_turns.len(),
+        host_a_label: req.host_a_label.clone(),
+        host_b_label: req.host_b_label.clone(),
+        turns: stored_turns,
+        created_at: now_unix_secs(),
+    };
+    let saved = record_stored_podcast(state.store.data_dir(), record)
+        .map_err(|e| MediaProxyError::internal(format!("failed to index podcast: {e}")))?;
+    Ok((saved, mime, bytes))
+}
+
 /// `POST /api/audio/podcast` — synthesize a multi-speaker NotebookLM podcast turn-by-turn
-/// using OminiX-API TTS & voice cloning, stitch PCM with pauses, encode MP3/WAV, and persist
+/// over a single OASP WebSocket session, stitch PCM with pauses, encode MP3/WAV, and persist
 /// under upload storage (`up/<b64>/<name>.mp3`) so `<audio>` plays it via `/api/files`.
 pub async fn audio_podcast(
     State(state): State<Arc<AppState>>,
@@ -870,6 +1306,7 @@ pub async fn audio_podcast(
     }
 
     let pause_ms = req.pause_ms.unwrap_or(320).clamp(0, 2000);
+    let mut oasp = OaspWsSession::connect(&base, ep.api_key.as_deref()).await?;
     let mut segments = Vec::with_capacity(clean_turns.len());
     for (idx, turn) in clean_turns.iter().enumerate() {
         let default_voice = if idx % 2 == 0 { "vivian" } else { "ryan" };
@@ -879,31 +1316,39 @@ pub async fn audio_podcast(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or(default_voice);
-        let wav = synthesize_turn_wav(
+        let wav = match synthesize_turn_wav_on_ws(
+            &mut oasp,
             state.store.data_dir(),
-            &base,
-            ep.api_key.as_deref(),
             voice,
             turn.text.trim(),
             turn.lang.as_deref(),
+            CancellationToken::new(),
         )
-        .await?;
+        .await
+        {
+            Ok(w) => w,
+            Err(err) => {
+                oasp.close().await;
+                return Err(err);
+            }
+        };
         segments.push(wav);
     }
-
-    let (stitched_wav, duration_sec) = stitch_wav_segments(&segments, pause_ms)
-        .map_err(|e| MediaProxyError::internal(format!("failed to stitch podcast audio: {e}")))?;
-    let want_mp3 = req.response_format.as_deref() != Some("wav");
-    let (ext, mime, bytes) = if want_mp3 {
-        match transcode_wav_to_mp3(&stitched_wav).await {
-            Some(mp3) => ("mp3", "audio/mpeg", mp3),
-            None => ("wav", "audio/wav", stitched_wav),
-        }
-    } else {
-        ("wav", "audio/wav", stitched_wav)
-    };
+    oasp.close().await;
 
     if !req.save {
+        let (stitched_wav, _) = stitch_wav_segments(&segments, pause_ms).map_err(|e| {
+            MediaProxyError::internal(format!("failed to stitch podcast audio: {e}"))
+        })?;
+        let want_mp3 = req.response_format.as_deref() != Some("wav");
+        let (mime, bytes) = if want_mp3 {
+            match transcode_wav_to_mp3(&stitched_wav).await {
+                Some(mp3) => ("audio/mpeg", mp3),
+                None => ("audio/wav", stitched_wav),
+            }
+        } else {
+            ("audio/wav", stitched_wav)
+        };
         return Response::builder()
             .status(StatusCode::OK)
             .header(CONTENT_TYPE, HeaderValue::from_static(mime))
@@ -913,87 +1358,317 @@ pub async fn audio_podcast(
             .map_err(|e| MediaProxyError::internal(e.to_string()));
     }
 
-    let slug: String = req
-        .title
-        .as_deref()
-        .unwrap_or("notebook-podcast")
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
-                c
-            } else {
-                '-'
-            }
-        })
-        .collect::<String>()
-        .trim_matches('-')
-        .chars()
-        .take(48)
-        .collect();
-    let stem = if slug.is_empty() {
-        "notebook-podcast"
-    } else {
-        &slug
-    };
-    let filename = format!("{stem}.{ext}");
-    let stored = store_upload(
-        &state.store.uploads_dir(),
+    let (saved, _, _) = finalize_and_save_podcast(
+        &state,
         &identity.user.id,
-        &filename,
-        Some(mime.to_string()),
-        &bytes,
+        &req,
+        &clean_turns,
+        &segments,
+        pause_ms,
     )
-    .map_err(|e| MediaProxyError::internal(format!("failed to save podcast audio: {e}")))?;
+    .await?;
 
-    let rounded_dur = (duration_sec * 100.0).round() / 100.0;
-    let resolved_mime = stored.mime_type.unwrap_or_else(|| mime.to_string());
-    let resolved_size = stored.size_bytes.unwrap_or(bytes.len() as u64);
-    let short = Uuid::now_v7().simple().to_string();
+    Ok(Json(json!({
+        "ok": true,
+        "id": saved.id,
+        "handle": saved.handle,
+        "filename": saved.filename,
+        "mime_type": saved.mime_type,
+        "size_bytes": saved.size_bytes,
+        "duration_sec": saved.duration_sec,
+        "turn_count": saved.turn_count,
+        "podcast": saved,
+    }))
+    .into_response())
+}
+
+fn upgrade_media_ws(
+    ws: WebSocketUpgrade,
+    headers: &HeaderMap,
+    max_frame_bytes: usize,
+) -> Result<WebSocketUpgrade, StatusCode> {
+    require_allowed_origin_if_present(headers)?;
+    let wants_bearer_proto = headers
+        .get(SEC_WEBSOCKET_PROTOCOL)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|raw| raw.split(',').any(|p| p.trim() == "octos.bearer"));
+    let ws = ws
+        .max_message_size(max_frame_bytes)
+        .max_frame_size(max_frame_bytes);
+    Ok(if wants_bearer_proto {
+        ws.protocols(["octos.bearer"])
+    } else {
+        ws
+    })
+}
+
+/// `GET /api/audio/podcast/ws` — streaming turn-by-turn podcast synthesis over WebSocket.
+/// Synthesizes each turn over one OASP WS connection and pushes each turn's WAV audio
+/// immediately so clients start playback on Turn 1 while remaining turns synthesize.
+pub async fn podcast_ws(
+    ws: WebSocketUpgrade,
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    axum::Extension(identity): axum::Extension<AuthIdentity>,
+) -> Response {
+    let ws = match upgrade_media_ws(ws, &headers, MAX_PODCAST_WS_FRAME_BYTES) {
+        Ok(u) => u,
+        Err(status) => return (status, "origin not allowed").into_response(),
+    };
+    ws.on_upgrade(move |socket| handle_podcast_ws(socket, state, identity))
+}
+
+async fn send_ws_json(
+    ws_tx: &mut futures::stream::SplitSink<WebSocket, AxumWsMessage>,
+    v: Value,
+) -> bool {
+    ws_tx
+        .send(AxumWsMessage::Text(v.to_string().into()))
+        .await
+        .is_ok()
+}
+
+async fn handle_podcast_ws(socket: WebSocket, state: Arc<AppState>, identity: AuthIdentity) {
+    let (mut ws_tx, mut ws_rx) = socket.split();
+
+    // Wait for initial `podcast.start` payload.
+    let req: PodcastRequest = loop {
+        match ws_rx.next().await {
+            Some(Ok(AxumWsMessage::Text(raw))) => {
+                let parsed: Value = match serde_json::from_str(raw.as_ref()) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        let _ = send_ws_json(
+                            &mut ws_tx,
+                            json!({ "type": "podcast.error", "error": format!("invalid JSON: {err}") }),
+                        )
+                        .await;
+                        return;
+                    }
+                };
+                if parsed.get("type").and_then(Value::as_str) == Some("podcast.cancel") {
+                    let _ = send_ws_json(&mut ws_tx, json!({ "type": "podcast.cancelled" })).await;
+                    return;
+                }
+                match serde_json::from_value::<PodcastRequest>(parsed) {
+                    Ok(r) => break r,
+                    Err(err) => {
+                        let _ = send_ws_json(
+                            &mut ws_tx,
+                            json!({ "type": "podcast.error", "error": format!("invalid podcast payload: {err}") }),
+                        )
+                        .await;
+                        return;
+                    }
+                }
+            }
+            Some(Ok(AxumWsMessage::Ping(p))) => {
+                if ws_tx.send(AxumWsMessage::Pong(p)).await.is_err() {
+                    return;
+                }
+            }
+            Some(Ok(AxumWsMessage::Close(_))) | None | Some(Err(_)) => return,
+            _ => {}
+        }
+    };
+
+    let ep = MediaEndpoints::from_env();
+    let Some(base) = ep.tts_url else {
+        let _ = send_ws_json(
+            &mut ws_tx,
+            json!({ "type": "podcast.error", "error": "TTS service is not configured (set OCTOS_TTS_URL)" }),
+        )
+        .await;
+        return;
+    };
+
+    let clean_turns: Vec<&PodcastTurn> = req
+        .turns
+        .iter()
+        .filter(|t| !t.text.trim().is_empty())
+        .collect();
+    if clean_turns.is_empty() || clean_turns.len() > 40 {
+        let _ = send_ws_json(
+            &mut ws_tx,
+            json!({ "type": "podcast.error", "error": "podcast requires 1–40 non-empty dialogue turns" }),
+        )
+        .await;
+        return;
+    }
+
+    let cancel = CancellationToken::new();
+    let cancel_reader = cancel.clone();
+    let reader_task = tokio::spawn(async move {
+        while let Some(frame) = ws_rx.next().await {
+            match frame {
+                Ok(AxumWsMessage::Text(raw)) => {
+                    if let Ok(v) = serde_json::from_str::<Value>(raw.as_ref())
+                        && v.get("type").and_then(Value::as_str) == Some("podcast.cancel")
+                    {
+                        cancel_reader.cancel();
+                        break;
+                    }
+                }
+                Ok(AxumWsMessage::Close(_)) | Err(_) => {
+                    cancel_reader.cancel();
+                    break;
+                }
+                _ => {}
+            }
+        }
+        cancel_reader.cancel();
+    });
+
+    let pause_ms = req.pause_ms.unwrap_or(320).clamp(0, 2000);
     let title = req
         .title
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or("Notebook Audio Overview")
-        .to_string();
-    let stored_turns: Vec<StoredPodcastTurn> = clean_turns
-        .iter()
-        .map(|t| StoredPodcastTurn {
-            speaker: t.speaker.clone(),
-            voice: t.voice.clone(),
-            text: t.text.trim().to_string(),
-        })
-        .collect();
-    let record = StoredPodcastRecord {
-        id: format!("pod_{}", &short[..12]),
-        owner_user_id: identity.user.id.clone(),
-        title,
-        handle: stored.handle.clone(),
-        filename: stored.filename.clone(),
-        mime_type: resolved_mime.clone(),
-        size_bytes: resolved_size,
-        duration_sec: rounded_dur,
-        turn_count: clean_turns.len(),
-        host_a_label: req.host_a_label.clone(),
-        host_b_label: req.host_b_label.clone(),
-        turns: stored_turns,
-        created_at: now_unix_secs(),
-    };
-    let saved = record_stored_podcast(state.store.data_dir(), record)
-        .map_err(|e| MediaProxyError::internal(format!("failed to index podcast: {e}")))?;
+        .unwrap_or("Notebook Audio Overview");
 
-    Ok(Json(json!({
-        "ok": true,
-        "id": saved.id,
-        "handle": stored.handle,
-        "filename": stored.filename,
-        "mime_type": resolved_mime,
-        "size_bytes": resolved_size,
-        "duration_sec": rounded_dur,
-        "turn_count": clean_turns.len(),
-        "podcast": saved,
-    }))
-    .into_response())
+    if !send_ws_json(
+        &mut ws_tx,
+        json!({
+            "type": "podcast.started",
+            "total_turns": clean_turns.len(),
+            "title": title,
+            "pause_ms": pause_ms,
+        }),
+    )
+    .await
+    {
+        cancel.cancel();
+        reader_task.abort();
+        return;
+    }
+
+    let mut oasp = match OaspWsSession::connect(&base, ep.api_key.as_deref()).await {
+        Ok(s) => s,
+        Err(err) => {
+            let _ = send_ws_json(
+                &mut ws_tx,
+                json!({ "type": "podcast.error", "error": err.message }),
+            )
+            .await;
+            reader_task.abort();
+            return;
+        }
+    };
+
+    let mut segments = Vec::with_capacity(clean_turns.len());
+    for (idx, turn) in clean_turns.iter().enumerate() {
+        if cancel.is_cancelled() {
+            oasp.close().await;
+            let _ = send_ws_json(&mut ws_tx, json!({ "type": "podcast.cancelled" })).await;
+            reader_task.abort();
+            return;
+        }
+        let default_voice = if idx % 2 == 0 { "vivian" } else { "ryan" };
+        let voice = turn
+            .voice
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(default_voice);
+        let text = turn.text.trim();
+        let wav = match synthesize_turn_wav_on_ws(
+            &mut oasp,
+            state.store.data_dir(),
+            voice,
+            text,
+            turn.lang.as_deref(),
+            cancel.clone(),
+        )
+        .await
+        {
+            Ok(w) => w,
+            Err(err) => {
+                oasp.close().await;
+                if cancel.is_cancelled() {
+                    let _ = send_ws_json(&mut ws_tx, json!({ "type": "podcast.cancelled" })).await;
+                } else {
+                    let _ = send_ws_json(
+                        &mut ws_tx,
+                        json!({ "type": "podcast.error", "error": err.message }),
+                    )
+                    .await;
+                }
+                reader_task.abort();
+                return;
+            }
+        };
+
+        let dur = wav_duration_sec(&wav).unwrap_or(0.0);
+        let rounded = (dur * 1000.0).round() / 1000.0;
+        let audio_b64 = base64::engine::general_purpose::STANDARD.encode(&wav);
+        let pushed = send_ws_json(
+            &mut ws_tx,
+            json!({
+                "type": "podcast.turn",
+                "index": idx,
+                "total_turns": clean_turns.len(),
+                "speaker": turn.speaker.as_deref().unwrap_or(if idx % 2 == 0 { "Host A" } else { "Host B" }),
+                "voice": voice,
+                "text": text,
+                "duration_sec": rounded,
+                "mime_type": "audio/wav",
+                "audio_base64": audio_b64,
+            }),
+        )
+        .await;
+        if !pushed {
+            oasp.close().await;
+            cancel.cancel();
+            reader_task.abort();
+            return;
+        }
+        segments.push(wav);
+    }
+    oasp.close().await;
+
+    if cancel.is_cancelled() {
+        let _ = send_ws_json(&mut ws_tx, json!({ "type": "podcast.cancelled" })).await;
+        reader_task.abort();
+        return;
+    }
+
+    match finalize_and_save_podcast(
+        &state,
+        &identity.user.id,
+        &req,
+        &clean_turns,
+        &segments,
+        pause_ms,
+    )
+    .await
+    {
+        Ok((saved, _, _)) => {
+            let _ = send_ws_json(
+                &mut ws_tx,
+                json!({
+                    "type": "podcast.completed",
+                    "id": saved.id,
+                    "handle": saved.handle,
+                    "filename": saved.filename,
+                    "mime_type": saved.mime_type,
+                    "size_bytes": saved.size_bytes,
+                    "duration_sec": saved.duration_sec,
+                    "turn_count": saved.turn_count,
+                    "podcast": saved,
+                }),
+            )
+            .await;
+        }
+        Err(err) => {
+            let _ = send_ws_json(
+                &mut ws_tx,
+                json!({ "type": "podcast.error", "error": err.message }),
+            )
+            .await;
+        }
+    }
+    reader_task.abort();
 }
 
 /// `GET /api/audio/podcasts` — list persisted generated podcast episodes.
@@ -1164,26 +1839,6 @@ fn resolve_h3_tier(tier: &str, sr_mode: &str) -> (u32, u32, Option<(u32, u32)>) 
     }
 }
 
-fn video_oasp_ws_url(base: &str) -> Result<String, MediaProxyError> {
-    let trimmed = base.trim().trim_end_matches('/');
-    let ws_base = if let Some(rest) = trimmed.strip_prefix("https://") {
-        format!("wss://{rest}")
-    } else if let Some(rest) = trimmed.strip_prefix("http://") {
-        format!("ws://{rest}")
-    } else if trimmed.starts_with("ws://") || trimmed.starts_with("wss://") {
-        trimmed.to_string()
-    } else {
-        return Err(MediaProxyError::bad_request(format!(
-            "unsupported OCTOS_VIDEO_URL scheme: {base}"
-        )));
-    };
-    if ws_base.ends_with("/v1/oasp/ws") {
-        Ok(ws_base)
-    } else {
-        Ok(format!("{ws_base}/v1/oasp/ws"))
-    }
-}
-
 struct PreparedVideoJob {
     model: String,
     tier: String,
@@ -1307,6 +1962,10 @@ pub struct VideoJobView {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub oasp_task_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub progress: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stage: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub video: Option<StoredVideoRecord>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
@@ -1316,7 +1975,7 @@ pub struct VideoJobView {
 
 struct VideoJobEntry {
     view: VideoJobView,
-    cancel: tokio_util::sync::CancellationToken,
+    cancel: CancellationToken,
 }
 
 fn video_jobs_registry() -> &'static Mutex<HashMap<String, VideoJobEntry>> {
@@ -1324,15 +1983,71 @@ fn video_jobs_registry() -> &'static Mutex<HashMap<String, VideoJobEntry>> {
     JOBS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+fn video_jobs_events() -> &'static broadcast::Sender<VideoJobView> {
+    static EVENTS: OnceLock<broadcast::Sender<VideoJobView>> = OnceLock::new();
+    EVENTS.get_or_init(|| {
+        let (tx, _) = broadcast::channel(256);
+        tx
+    })
+}
+
 fn update_video_job(job_id: Option<&str>, f: impl FnOnce(&mut VideoJobView)) {
     let Some(id) = job_id else { return };
-    let mut map = video_jobs_registry()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    if let Some(entry) = map.get_mut(id) {
+    let snapshot = {
+        let mut map = video_jobs_registry()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = map.get_mut(id) else {
+            return;
+        };
         f(&mut entry.view);
         entry.view.updated_at = now_unix_secs();
-    }
+        entry.view.clone()
+    };
+    let _ = video_jobs_events().send(snapshot);
+}
+
+fn list_visible_video_jobs(identity: &AuthIdentity) -> Vec<VideoJobView> {
+    let map = video_jobs_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut jobs: Vec<VideoJobView> = map
+        .values()
+        .filter(|e| identity.is_admin() || e.view.owner_user_id == identity.user.id)
+        .map(|e| e.view.clone())
+        .collect();
+    jobs.sort_by_key(|j| std::cmp::Reverse(j.created_at));
+    jobs
+}
+
+fn cancel_video_job_inner(
+    identity: &AuthIdentity,
+    job_id: &str,
+) -> Result<VideoJobView, MediaProxyError> {
+    let snapshot = {
+        let mut map = video_jobs_registry()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = map.get_mut(job_id) else {
+            return Err(MediaProxyError::bad_request("video job not found"));
+        };
+        if !identity.is_admin() && entry.view.owner_user_id != identity.user.id {
+            return Err(MediaProxyError::forbidden(
+                "cannot cancel another user's video job",
+            ));
+        }
+        entry.cancel.cancel();
+        if matches!(
+            entry.view.status.as_str(),
+            "queued" | "running" | "downloading"
+        ) {
+            entry.view.status = "cancelled".to_string();
+            entry.view.updated_at = now_unix_secs();
+        }
+        entry.view.clone()
+    };
+    let _ = video_jobs_events().send(snapshot.clone());
+    Ok(snapshot)
 }
 
 fn prune_video_jobs(map: &mut HashMap<String, VideoJobEntry>) {
@@ -1350,237 +2065,74 @@ fn prune_video_jobs(map: &mut HashMap<String, VideoJobEntry>) {
 }
 
 async fn submit_oasp_video_task(
-    ws_url: &str,
+    base: &str,
     api_key: Option<&str>,
     model: &str,
     input: Value,
-    cancel: tokio_util::sync::CancellationToken,
+    cancel: CancellationToken,
     job_id: Option<&str>,
 ) -> Result<Value, MediaProxyError> {
-    let mut ws_req = ws_url
-        .into_client_request()
-        .map_err(|e| MediaProxyError::bad_gateway(format!("invalid OASP WS URL: {e}")))?;
-    if let Some(key) = api_key.map(str::trim).filter(|s| !s.is_empty()) {
-        let header_val = HeaderValue::from_str(&format!("Bearer {key}"))
-            .map_err(|e| MediaProxyError::bad_gateway(format!("invalid API key header: {e}")))?;
-        ws_req.headers_mut().insert("Authorization", header_val);
-    }
-
-    let (mut ws, _) = tokio::time::timeout(
-        Duration::from_secs(15),
-        tokio_tungstenite::connect_async(ws_req),
-    )
-    .await
-    .map_err(|_| MediaProxyError::bad_gateway("OASP video WebSocket connect timed out"))?
-    .map_err(|e| {
-        MediaProxyError::bad_gateway(format!("OASP video WebSocket connect failed: {e}"))
-    })?;
-
-    let hello = json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "oasp/hello",
-        "params": {
-            "client": "octos-server",
-            "telemetry": { "engine_state_interval_ms": 0 }
-        }
-    });
-    ws.send(WsMessage::Text(hello.to_string().into()))
-        .await
-        .map_err(|e| MediaProxyError::bad_gateway(format!("OASP hello send failed: {e}")))?;
-
-    let hello_reply = tokio::time::timeout(Duration::from_secs(15), async {
-        while let Some(frame) = ws.next().await {
-            let msg = frame.map_err(|e| {
-                MediaProxyError::bad_gateway(format!("OASP hello read failed: {e}"))
-            })?;
-            match msg {
-                WsMessage::Text(text) => {
-                    let val: Value = serde_json::from_str(text.as_ref()).map_err(|e| {
-                        MediaProxyError::bad_gateway(format!("invalid OASP hello JSON: {e}"))
-                    })?;
-                    if val.get("id").and_then(Value::as_u64) == Some(1) {
-                        return Ok(val);
+    let mut session = OaspWsSession::connect(base, api_key).await?;
+    let res = session
+        .submit_task(
+            "video",
+            model,
+            json!({ "class": "batch", "priority": 80 }),
+            input,
+            VIDEO_TIMEOUT,
+            cancel,
+            |ev_type, params| match ev_type {
+                "task.submitted" => {
+                    if let Some(tid) = params.get("task_id").and_then(Value::as_str) {
+                        update_video_job(job_id, |v| {
+                            v.oasp_task_id = Some(tid.to_string());
+                            v.status = "running".to_string();
+                        });
                     }
                 }
-                WsMessage::Ping(p) => {
-                    let _ = ws.send(WsMessage::Pong(p)).await;
+                "task.queued" => {
+                    let pos = params
+                        .get("position")
+                        .or_else(|| params.get("queue_position"))
+                        .and_then(Value::as_u64);
+                    update_video_job(job_id, |v| {
+                        v.status = "queued".to_string();
+                        v.stage = pos.map(|p| format!("queue #{p}"));
+                    });
                 }
-                WsMessage::Close(_) => {
-                    return Err(MediaProxyError::bad_gateway(
-                        "OASP WebSocket closed during handshake",
-                    ));
+                "task.admission" | "task.started" | "task.progress" | "task.delta" => {
+                    let progress = params.get("progress").and_then(Value::as_f64).or_else(|| {
+                        let step = params.get("step").and_then(Value::as_f64)?;
+                        let total = params
+                            .get("total_steps")
+                            .or_else(|| params.get("steps"))
+                            .and_then(Value::as_f64)?;
+                        (total > 0.0).then_some((step / total).clamp(0.0, 1.0))
+                    });
+                    let stage = params
+                        .get("stage")
+                        .or_else(|| params.get("phase"))
+                        .or_else(|| params.get("message"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    update_video_job(job_id, |v| {
+                        v.status = "running".to_string();
+                        if let Some(p) = progress {
+                            v.progress = Some(p);
+                        }
+                        if stage.is_some() {
+                            v.stage = stage;
+                        }
+                    });
                 }
                 _ => {}
-            }
-        }
-        Err(MediaProxyError::bad_gateway(
-            "OASP WebSocket ended before hello reply",
-        ))
-    })
-    .await
-    .map_err(|_| MediaProxyError::bad_gateway("OASP hello handshake timed out"))??;
-
-    if let Some(err) = hello_reply.get("error") {
-        return Err(MediaProxyError::bad_gateway(format!(
-            "OASP hello error: {err}"
-        )));
-    }
-
-    let submit = json!({
-        "jsonrpc": "2.0",
-        "id": 2,
-        "method": "task.submit",
-        "params": {
-            "modality": "video",
-            "model": model,
-            "schedule": { "class": "batch", "priority": 80 },
-            "input": input
-        }
-    });
-    ws.send(WsMessage::Text(submit.to_string().into()))
-        .await
-        .map_err(|e| MediaProxyError::bad_gateway(format!("OASP task.submit send failed: {e}")))?;
-
-    let mut active_task_id: Option<String> = None;
-    let mut cancelled_by_user = false;
-    let wait_res = tokio::time::timeout(VIDEO_TIMEOUT, async {
-        loop {
-            let next_frame = tokio::select! {
-                _ = cancel.cancelled() => {
-                    cancelled_by_user = true;
-                    return Err(MediaProxyError::bad_request("video generation cancelled"));
-                }
-                frame = ws.next() => frame,
-            };
-            let Some(frame) = next_frame else {
-                break;
-            };
-            let msg = frame.map_err(|e| {
-                MediaProxyError::bad_gateway(format!("OASP video stream error: {e}"))
-            })?;
-            match msg {
-                WsMessage::Text(text) => {
-                    let val: Value = serde_json::from_str(text.as_ref()).map_err(|e| {
-                        MediaProxyError::bad_gateway(format!("invalid OASP frame JSON: {e}"))
-                    })?;
-                    if val.get("id").and_then(Value::as_u64) == Some(2) {
-                        if let Some(err) = val.get("error") {
-                            let msg = err
-                                .get("message")
-                                .and_then(Value::as_str)
-                                .unwrap_or("OASP task.submit rejected");
-                            return Err(MediaProxyError::bad_gateway(format!(
-                                "{model} task.submit failed: {msg}"
-                            )));
-                        }
-                        active_task_id = val
-                            .get("result")
-                            .and_then(|r| r.get("task_id"))
-                            .and_then(Value::as_str)
-                            .map(str::to_string);
-                        if let Some(ref tid) = active_task_id {
-                            update_video_job(job_id, |v| {
-                                v.oasp_task_id = Some(tid.clone());
-                                v.status = "running".to_string();
-                            });
-                        }
-                        continue;
-                    }
-                    if val.get("method").and_then(Value::as_str) == Some("task/event")
-                        && let Some(params) = val.get("params")
-                    {
-                        if let (Some(expected), Some(got)) = (
-                            active_task_id.as_deref(),
-                            params.get("task_id").and_then(Value::as_str),
-                        ) && expected != got
-                        {
-                            continue;
-                        }
-                        let ev_type = params.get("type").and_then(Value::as_str).unwrap_or("");
-                        match ev_type {
-                            "task.queued" => update_video_job(job_id, |v| {
-                                v.status = "queued".to_string();
-                            }),
-                            "task.admission" | "task.started" | "task.progress" | "task.delta" => {
-                                update_video_job(job_id, |v| {
-                                    v.status = "running".to_string();
-                                });
-                            }
-                            "task.completed" => return Ok(params.clone()),
-                            "task.failed" | "task.cancelled" | "task.deadline_missed" => {
-                                let detail = params
-                                    .get("error")
-                                    .and_then(|e| {
-                                        e.as_str()
-                                            .or_else(|| e.get("message").and_then(Value::as_str))
-                                    })
-                                    .or_else(|| params.get("message").and_then(Value::as_str))
-                                    .or_else(|| params.get("reason").and_then(Value::as_str))
-                                    .unwrap_or(ev_type);
-                                return Err(MediaProxyError::bad_gateway(format!(
-                                    "{model} video task {ev_type}: {detail}"
-                                )));
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                WsMessage::Ping(p) => {
-                    let _ = ws.send(WsMessage::Pong(p)).await;
-                }
-                WsMessage::Close(_) => {
-                    return Err(MediaProxyError::bad_gateway(format!(
-                        "{model} OASP video stream closed before task.completed"
-                    )));
-                }
-                _ => {}
-            }
-        }
-        Err(MediaProxyError::bad_gateway(format!(
-            "{model} OASP video stream ended before task.completed"
-        )))
-    })
-    .await;
-
-    let result = match wait_res {
-        Ok(Ok(res)) => res,
-        Ok(Err(err)) => {
-            if cancelled_by_user && let Some(tid) = active_task_id {
-                let cancel_frame = json!({
-                    "jsonrpc": "2.0",
-                    "id": 3,
-                    "method": "task.cancel",
-                    "params": { "task_id": tid }
-                });
-                let _ = ws
-                    .send(WsMessage::Text(cancel_frame.to_string().into()))
-                    .await;
-            }
-            let _ = ws.close(None).await;
-            return Err(err);
-        }
-        Err(_) => {
-            if let Some(tid) = active_task_id {
-                let cancel_frame = json!({
-                    "jsonrpc": "2.0",
-                    "id": 3,
-                    "method": "task.cancel",
-                    "params": { "task_id": tid }
-                });
-                let _ = ws
-                    .send(WsMessage::Text(cancel_frame.to_string().into()))
-                    .await;
-            }
-            let _ = ws.close(None).await;
-            return Err(MediaProxyError::bad_gateway(format!(
-                "{model} video generation timed out"
-            )));
-        }
-    };
-
-    let _ = ws.close(None).await;
-    Ok(result)
+            },
+        )
+        .await;
+    session.close().await;
+    res
 }
 
 fn completed_video_payload(completed: &Value) -> &Value {
@@ -1674,10 +2226,10 @@ async fn execute_video_job(
     }
 
     let job = prepare_video_job(&req, prompt);
-    let ws_url = video_oasp_ws_url(&base)?;
+    let http_base = oasp_http_base(&base);
     let started = std::time::Instant::now();
     let completed = submit_oasp_video_task(
-        &ws_url,
+        &base,
         ep.api_key.as_deref(),
         &job.model,
         job.oasp_input,
@@ -1689,6 +2241,7 @@ async fn execute_video_job(
 
     update_video_job(job_id, |v| {
         v.status = "downloading".to_string();
+        v.stage = Some("downloading".to_string());
     });
 
     let payload = completed_video_payload(&completed);
@@ -1703,7 +2256,7 @@ async fn execute_video_job(
             ))
         })?;
     let full_download_url = if download_url.starts_with('/') {
-        format!("{base}{download_url}")
+        format!("{http_base}{download_url}")
     } else {
         download_url.to_string()
     };
@@ -1873,12 +2426,14 @@ pub async fn create_video_job(
         seconds: prepared.seconds,
         status: "queued".to_string(),
         oasp_task_id: None,
+        progress: None,
+        stage: None,
         video: None,
         error: None,
         created_at: now,
         updated_at: now,
     };
-    let cancel = tokio_util::sync::CancellationToken::new();
+    let cancel = CancellationToken::new();
     {
         let mut map = video_jobs_registry()
             .lock()
@@ -1892,6 +2447,7 @@ pub async fn create_video_job(
         );
         prune_video_jobs(&mut map);
     }
+    let _ = video_jobs_events().send(view.clone());
 
     let bg_job_id = job_id.clone();
     let owner_id = identity.user.id.clone();
@@ -1899,6 +2455,8 @@ pub async fn create_video_job(
         match execute_video_job(state, owner_id, req, cancel.clone(), Some(&bg_job_id)).await {
             Ok(saved) => update_video_job(Some(&bg_job_id), |v| {
                 v.status = "completed".to_string();
+                v.progress = Some(1.0);
+                v.stage = Some("completed".to_string());
                 v.video = Some(saved);
                 v.error = None;
             }),
@@ -1923,16 +2481,103 @@ pub async fn create_video_job(
 pub async fn list_video_jobs(
     axum::Extension(identity): axum::Extension<AuthIdentity>,
 ) -> Json<Value> {
-    let map = video_jobs_registry()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let mut jobs: Vec<VideoJobView> = map
-        .values()
-        .filter(|e| identity.is_admin() || e.view.owner_user_id == identity.user.id)
-        .map(|e| e.view.clone())
-        .collect();
-    jobs.sort_by_key(|j| std::cmp::Reverse(j.created_at));
-    Json(json!({ "ok": true, "jobs": jobs }))
+    Json(json!({ "ok": true, "jobs": list_visible_video_jobs(&identity) }))
+}
+
+/// `GET /api/videos/jobs/ws` — real-time WebSocket push for video jobs (`jobs.snapshot` + `job.update`)
+/// with client-initiated `job.cancel` and periodic Ping keepalive.
+pub async fn video_jobs_ws(
+    ws: WebSocketUpgrade,
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    axum::Extension(identity): axum::Extension<AuthIdentity>,
+) -> Response {
+    let ws = match upgrade_media_ws(ws, &headers, 256 * 1024) {
+        Ok(u) => u,
+        Err(status) => return (status, "origin not allowed").into_response(),
+    };
+    ws.on_upgrade(move |socket| handle_video_jobs_ws(socket, state, identity))
+}
+
+async fn handle_video_jobs_ws(socket: WebSocket, state: Arc<AppState>, identity: AuthIdentity) {
+    let (mut ws_tx, mut ws_rx) = socket.split();
+    let mut rx = video_jobs_events().subscribe();
+    let initial = list_visible_video_jobs(&identity);
+    if !send_ws_json(
+        &mut ws_tx,
+        json!({ "type": "jobs.snapshot", "jobs": initial }),
+    )
+    .await
+    {
+        return;
+    }
+
+    let mut shutdown_rx = state.shutdown_tx.as_ref().map(|tx| tx.subscribe());
+    let mut ping_interval = tokio::time::interval(OASP_WS_PING_INTERVAL);
+    ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    ping_interval.tick().await;
+
+    loop {
+        tokio::select! {
+            ev = rx.recv() => {
+                match ev {
+                    Ok(job) => {
+                        if (identity.is_admin() || job.owner_user_id == identity.user.id)
+                            && !send_ws_json(
+                                &mut ws_tx,
+                                json!({ "type": "job.update", "job": job }),
+                            )
+                            .await
+                        {
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        let jobs = list_visible_video_jobs(&identity);
+                        if !send_ws_json(&mut ws_tx, json!({ "type": "jobs.snapshot", "jobs": jobs })).await {
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            _ = ping_interval.tick() => {
+                if ws_tx.send(AxumWsMessage::Ping(Vec::new().into())).await.is_err() {
+                    break;
+                }
+            }
+            frame = ws_rx.next() => {
+                match frame {
+                    Some(Ok(AxumWsMessage::Text(raw))) => {
+                        if let Ok(val) = serde_json::from_str::<Value>(raw.as_ref())
+                            && val.get("type").and_then(Value::as_str) == Some("job.cancel")
+                            && let Some(raw_id) = val.get("id").and_then(Value::as_str)
+                            && let Ok(job_id) = validate_voice_id(raw_id)
+                        {
+                            let _ = cancel_video_job_inner(&identity, job_id);
+                        }
+                    }
+                    Some(Ok(AxumWsMessage::Ping(p))) => {
+                        if ws_tx.send(AxumWsMessage::Pong(p)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(AxumWsMessage::Close(_))) | None | Some(Err(_)) => break,
+                    _ => {}
+                }
+            }
+            changed = async {
+                match shutdown_rx.as_mut() {
+                    Some(rx) => rx.changed().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                if changed.is_err() || shutdown_rx.as_ref().is_some_and(|r| *r.borrow()) {
+                    break;
+                }
+            }
+        }
+    }
 }
 
 /// `GET /api/videos/jobs/{id}` — fetch current status of one background video job.
@@ -1961,26 +2606,8 @@ pub async fn cancel_video_job(
     AxumPath(id): AxumPath<String>,
 ) -> Result<Json<Value>, MediaProxyError> {
     let job_id = validate_voice_id(&id)?;
-    let mut map = video_jobs_registry()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let Some(entry) = map.get_mut(job_id) else {
-        return Err(MediaProxyError::bad_request("video job not found"));
-    };
-    if !identity.is_admin() && entry.view.owner_user_id != identity.user.id {
-        return Err(MediaProxyError::forbidden(
-            "cannot cancel another user's video job",
-        ));
-    }
-    entry.cancel.cancel();
-    if matches!(
-        entry.view.status.as_str(),
-        "queued" | "running" | "downloading"
-    ) {
-        entry.view.status = "cancelled".to_string();
-        entry.view.updated_at = now_unix_secs();
-    }
-    Ok(Json(json!({ "ok": true, "job": entry.view })))
+    let job = cancel_video_job_inner(&identity, job_id)?;
+    Ok(Json(json!({ "ok": true, "job": job })))
 }
 
 #[cfg(test)]
@@ -1998,24 +2625,28 @@ mod tests {
     }
 
     #[test]
-    fn multipart_body_frames_fields_and_binary_file() {
-        let body = build_multipart_body(
-            "test-boundary",
-            &[("name", "Boss Voice"), ("lang", "Chinese")],
-            (
-                "file",
-                "clip\"bad\r\n.wav",
-                "audio/wav",
-                b"RIFF\x00\x01WAVE",
-            ),
+    fn build_tts_oasp_request_selects_customvoice_and_base_clone() {
+        let dir = tempfile::tempdir().unwrap();
+        let (model, input) = build_tts_oasp_request(dir.path(), "host_a", "你好世界", None);
+        assert_eq!(model, "qwen3-tts-customvoice");
+        assert_eq!(input["voice"], "vivian");
+        assert_eq!(input["language"], "chinese");
+        assert_eq!(input["response_format"], "wav");
+
+        let wav = crate::media_store::encode_wav(&vec![0u8; 4800], 24_000, 1, 16);
+        let rec =
+            register_stored_voice(dir.path(), "Custom Host", "Chinese", Some("参考文本"), &wav)
+                .unwrap();
+        let (clone_model, clone_input) =
+            build_tts_oasp_request(dir.path(), &rec.id, "hello world", Some("en"));
+        assert_eq!(clone_model, "qwen3-tts-base");
+        assert_eq!(clone_input["language"], "english");
+        assert_eq!(clone_input["ref_text"], "参考文本");
+        assert!(
+            clone_input["reference_audio"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty())
         );
-        let text = String::from_utf8_lossy(&body);
-        assert!(text.contains("--test-boundary\r\n"));
-        assert!(text.contains("name=\"name\"\r\n\r\nBoss Voice\r\n"));
-        assert!(text.contains("name=\"lang\"\r\n\r\nChinese\r\n"));
-        assert!(text.contains("filename=\"clipbad.wav\""));
-        assert!(text.contains("Content-Type: audio/wav\r\n\r\n"));
-        assert!(body.ends_with(b"\r\n--test-boundary--\r\n"));
     }
 
     #[test]
@@ -2060,16 +2691,22 @@ mod tests {
         let state = AppState::new(cfg, store, backend);
         let app = crate::build_router(state);
 
-        let resp = app
-            .oneshot(
-                Request::builder()
-                    .uri("/api/media/capabilities")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        for uri in [
+            "/api/media/capabilities",
+            "/api/audio/podcast/ws",
+            "/api/videos/jobs/ws",
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::UNAUTHORIZED,
+                "expected 401 for unauthenticated {uri}"
+            );
+        }
     }
 
     #[test]
@@ -2083,14 +2720,26 @@ mod tests {
     }
 
     #[test]
-    fn video_oasp_ws_url_and_dual_model_inputs() {
+    fn oasp_url_helpers_and_dual_model_video_inputs() {
         assert_eq!(
-            video_oasp_ws_url("http://127.0.0.1:8000").unwrap(),
+            oasp_ws_url("http://127.0.0.1:8000").unwrap(),
             "ws://127.0.0.1:8000/v1/oasp/ws"
         );
         assert_eq!(
-            video_oasp_ws_url("https://gw.example.com/").unwrap(),
+            oasp_ws_url("https://gw.example.com/").unwrap(),
             "wss://gw.example.com/v1/oasp/ws"
+        );
+        assert_eq!(
+            oasp_ws_url("ws://127.0.0.1:8000/v1/oasp/ws").unwrap(),
+            "ws://127.0.0.1:8000/v1/oasp/ws"
+        );
+        assert_eq!(
+            oasp_http_base("ws://127.0.0.1:8000/v1/oasp/ws"),
+            "http://127.0.0.1:8000"
+        );
+        assert_eq!(
+            oasp_http_base("wss://gw.example.com/v1/oasp/ws"),
+            "https://gw.example.com"
         );
 
         let magi_req: VideoGenRequest = serde_json::from_value(json!({
