@@ -75,6 +75,11 @@ pub struct TurnRequest {
     pub notebook: Option<crate::notebook::NotebookTurnConfig>,
 }
 
+/// A reset may exceed locally buffered bytes or split a UTF-8 character.
+pub(crate) fn discard_draft_tail(text: &mut String, bytes: usize) {
+    text.truncate(text.floor_char_boundary(text.len().saturating_sub(bytes)));
+}
+
 /// Streaming events produced by a [`TurnBackend`] during a turn.
 #[derive(Debug, Clone)]
 pub enum TurnEvent {

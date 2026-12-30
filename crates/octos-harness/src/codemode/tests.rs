@@ -23,7 +23,8 @@ fn make_tool<'a>(
     mcp: Option<&'a McpManager>,
     active_tools: Option<&[String]>,
 ) -> CodeModeTool<'a> {
-    let allowed_tools = CodeModeTool::resolve_allowed(active_tools, board.is_some(), false, mcp);
+    let allowed_tools =
+        CodeModeTool::resolve_allowed(active_tools, &[], board.is_some(), false, mcp);
     CodeModeTool {
         workspace: ws,
         commands: cmds,
@@ -290,6 +291,27 @@ async fn run_code_bridges_read_only_mcp_tools_and_blocks_mutating_or_destructive
     )
     .await
     .unwrap();
+
+    let disabled = ["read_file".into(), "web_search".into(), "web_fetch".into()];
+    let filtered = CodeModeTool::resolve_allowed(None, &disabled, false, false, Some(&mcp));
+    for name in [
+        "read_file",
+        "list_dir",
+        "web_search",
+        "web_fetch",
+        "mcp__web-tools__web_search",
+    ] {
+        assert!(!filtered.iter().any(|t| t == name));
+    }
+    assert!(filtered.iter().any(|t| t == "mcp__web-tools__custom_ro"));
+    assert!(
+        CodeModeTool::resolve_allowed(None, &["run_code".into()], false, false, Some(&mcp))
+            .is_empty()
+    );
+    assert!(
+        CodeModeTool::resolve_allowed(Some(&["web_fetch".into()]), &disabled, false, false, None)
+            .is_empty()
+    );
 
     // Full allowlist exposes read-only MCP tools, never mutating/destructive/workflow_driver.
     let tool = make_tool(

@@ -127,13 +127,33 @@ pub(crate) struct CodeModeTool<'a> {
     pub(crate) allowed_tools: Vec<String>,
 }
 
+// Apply the same deny list before exposing a tool directly or through JS.
+pub(crate) fn tool_disabled(disabled: &[String], name: &str) -> bool {
+    disabled.iter().any(|d| {
+        d == name
+            || (name == "list_dir" && d == "read_file")
+            || (name.starts_with("mcp__")
+                && match d.as_str() {
+                    "web_search" => {
+                        name.ends_with("__web_search") || name.ends_with("__deep_search")
+                    }
+                    "web_fetch" => name.ends_with("__web_fetch"),
+                    _ => false,
+                })
+    })
+}
+
 impl<'a> CodeModeTool<'a> {
     pub(crate) fn resolve_allowed(
         active_tools: Option<&[String]>,
+        disabled: &[String],
         has_board: bool,
         has_memory: bool,
         mcp: Option<&McpManager>,
     ) -> Vec<String> {
+        if tool_disabled(disabled, "run_code") {
+            return Vec::new();
+        }
         let mut allowed: Vec<String> = CODEMODE_CANDIDATE_TOOLS
             .iter()
             .filter(|&&name| match name {
@@ -162,6 +182,7 @@ impl<'a> CodeModeTool<'a> {
                 }
             }
         }
+        allowed.retain(|name| !tool_disabled(disabled, name));
         allowed
     }
 

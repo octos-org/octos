@@ -562,8 +562,8 @@ pub(super) async fn handle_turn_start(
                     text_bytes,
                     reasoning_bytes,
                 } => {
-                    streamed_text.truncate(streamed_text.len() - text_bytes);
-                    streamed_reasoning.truncate(streamed_reasoning.len() - reasoning_bytes);
+                    crate::backend::discard_draft_tail(&mut streamed_text, text_bytes);
+                    crate::backend::discard_draft_tail(&mut streamed_reasoning, reasoning_bytes);
                 }
                 TurnEvent::MessageDelta { delta } => {
                     streamed_text.push_str(&delta);

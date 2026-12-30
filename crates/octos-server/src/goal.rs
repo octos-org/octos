@@ -491,7 +491,7 @@ async fn run_registered_goal_turn(
                 events::TURN_STARTED,
                 json!({ "turn_id": turn_id, "goal_id": goal.id }),
             ),
-            TurnEvent::DraftReset { text_bytes, .. } => acc.truncate(acc.len() - text_bytes),
+            TurnEvent::DraftReset { text_bytes, .. } => crate::backend::discard_draft_tail(&mut acc, text_bytes),
             TurnEvent::Warning { message } => state.hub.emit_session_event(
                 &sess.session_id,
                 Some(turn_id),
