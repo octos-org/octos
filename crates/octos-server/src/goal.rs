@@ -426,6 +426,7 @@ async fn run_registered_goal_turn(
         approval_scopes: Vec::new(),
         allow_saved_approval_scopes: false,
         allow_user_questions: false,
+        allow_web_tools: true,
         model: sess
             .model
             .clone()

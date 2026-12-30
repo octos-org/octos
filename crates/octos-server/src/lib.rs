@@ -31,6 +31,7 @@ mod session_title;
 pub mod skills;
 pub mod stdio;
 mod tree_rpc;
+pub mod voice_duplex;
 pub mod workspace_checkpoints;
 pub mod ws;
 
@@ -233,6 +234,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/audio/speech", post(media_proxy::audio_speech))
         .route("/api/audio/podcast", post(media_proxy::audio_podcast))
         .route("/api/audio/podcast/ws", get(media_proxy::podcast_ws))
+        .route("/api/audio/voice/ws", get(voice_duplex::voice_ws))
         .route("/api/audio/podcasts", get(media_proxy::list_podcasts))
         .route(
             "/api/audio/podcasts/{id}",

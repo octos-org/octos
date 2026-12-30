@@ -426,6 +426,7 @@ pub(super) async fn handle_turn_start(
         approval_scopes,
         allow_saved_approval_scopes: true,
         allow_user_questions: true,
+        allow_web_tools: true,
         model,
         effort,
         llm_route,

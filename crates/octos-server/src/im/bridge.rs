@@ -496,6 +496,7 @@ async fn execute_im_turn(
         approval_scopes: Vec::new(),
         allow_saved_approval_scopes: false,
         allow_user_questions: false,
+        allow_web_tools: true,
         model: profile.as_ref().and_then(|p| p.default_model.clone()),
         effort: profile.as_ref().and_then(|p| p.default_effort.clone()),
         llm_route,

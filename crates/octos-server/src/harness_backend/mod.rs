@@ -10,7 +10,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use async_trait::async_trait;
-use base64::Engine as _;
 use eyre::{Result, eyre};
 use octos_harness::{
     Block as HarnessBlock, CancellationToken, McpManager, Session as HarnessSession, instructions,
@@ -27,8 +26,8 @@ use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
 use crate::backend::{SessionOaspState, TurnBackend, TurnEvent, TurnHandle, TurnRequest};
 
 const MAX_CACHED_SESSIONS: usize = 128;
-const MAX_INLINE_IMAGE_BYTES: u64 = 8 * 1024 * 1024;
-const MAX_INLINE_IMAGES_PER_TURN: usize = 4;
+const MAX_INLINE_IMAGE_BYTES: u64 = 20 * 1024 * 1024;
+const MAX_INLINE_IMAGES_PER_TURN: usize = 8;
 
 struct CachedSession {
     session: Arc<AsyncMutex<SessionState>>,
@@ -574,6 +573,11 @@ impl TurnBackend for HarnessTurnBackend {
                     config.sandbox = false;
                     config.require_approval = false;
                 }
+            }
+            if !req.allow_web_tools {
+                config
+                    .disabled_tools
+                    .extend(["web_search".to_string(), "web_fetch".to_string()]);
             }
 
             let ws_path = PathBuf::from(&req.workspace_root);
@@ -1349,11 +1353,20 @@ async fn build_prompt_blocks(
             && size <= MAX_INLINE_IMAGE_BYTES
             && let Ok(bytes) = tokio::fs::read(&path).await
         {
-            inline_images += 1;
-            blocks.push(HarnessBlock::Image {
-                media_type: mime.to_string(),
-                data: base64::engine::general_purpose::STANDARD.encode(bytes),
-            });
+            let remaining = MAX_INLINE_IMAGES_PER_TURN - inline_images;
+            let filename = att.filename.clone();
+            let mime_owned = mime.to_string();
+            let prepared = tokio::task::spawn_blocking(move || {
+                octos_harness::prepare_image_blocks(&bytes, &mime_owned, Some(&filename), remaining)
+            })
+            .await
+            .unwrap_or_default();
+            let added_images = prepared
+                .iter()
+                .filter(|b| matches!(b, HarnessBlock::Image { .. }))
+                .count();
+            inline_images += added_images;
+            blocks.extend(prepared);
             continue;
         }
         let mime = att

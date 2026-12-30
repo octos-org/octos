@@ -1,6 +1,7 @@
 use super::hook::*;
 use super::routes::*;
 use super::*;
+use base64::Engine as _;
 use futures::stream::{self, BoxStream};
 use octos_harness::Role as HarnessRole;
 use octos_llm::{Block, Event, Request, StopReason, ToolCall, Usage};
@@ -151,6 +152,7 @@ async fn harness_backend_streams_events_and_resolves_approval() {
         approval_scopes: Vec::new(),
         allow_saved_approval_scopes: true,
         allow_user_questions: true,
+        allow_web_tools: true,
         model: Some("test-model".into()),
         effort: Some("medium".into()),
         llm_route: None,
@@ -268,6 +270,7 @@ async fn harness_backend_loads_memory_from_data_dir_and_emits_failover_warning()
         approval_scopes: Vec::new(),
         allow_saved_approval_scopes: true,
         allow_user_questions: true,
+        allow_web_tools: true,
         model: None,
         effort: None,
         llm_route: None,
@@ -307,6 +310,7 @@ async fn a_session_keeps_its_provider_while_its_routes_stay_the_same() {
         approval_scopes: Vec::new(),
         allow_saved_approval_scopes: true,
         allow_user_questions: true,
+        allow_web_tools: true,
         model: None,
         effort: None,
         llm_route: Some(LlmRouteSecret {
@@ -582,6 +586,7 @@ async fn turn_interrupt_preserves_prior_background_jobs_and_close_or_shutdown_re
         approval_scopes: Vec::new(),
         allow_saved_approval_scopes: true,
         allow_user_questions: true,
+        allow_web_tools: true,
         model: None,
         effort: None,
         llm_route: None,
@@ -1196,6 +1201,7 @@ async fn custom_base_url_blocks_env_fallback_full_permission_gated_and_rollback_
         approval_scopes: Vec::new(),
         allow_saved_approval_scopes: true,
         allow_user_questions: true,
+        allow_web_tools: true,
         model: Some("gpt-5".into()),
         effort: None,
         llm_route: None,
