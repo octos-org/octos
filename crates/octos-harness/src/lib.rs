@@ -10,6 +10,7 @@ mod exec;
 pub mod exec_policy;
 pub mod extensions;
 mod fs_pool;
+pub mod image_norm;
 mod mcp;
 mod memory;
 pub mod net_guard;
@@ -44,6 +45,10 @@ pub use container::{ContainerPool, ContainerSandboxConfig, sweep_orphan_containe
 pub use exec_policy::{ExecPolicyDecision, ExecPolicyRules, suggest_exec_scope};
 pub use extensions::{
     AgentExtension, BeforeToolAction, BoaJsExtension, ExtensionInfo, discover_extensions,
+};
+pub use image_norm::{
+    DEFAULT_MAX_IMAGE_TILES, PROVIDER_MAX_IMAGE_SIDE, TARGET_MAX_IMAGE_SIDE,
+    prepare_base64_image_blocks, prepare_image_blocks,
 };
 pub use mcp::{McpConfig, McpManager};
 pub use memory::{LoadedMemory, MEMORY_TOOL_NAMES, MemoryHandle};

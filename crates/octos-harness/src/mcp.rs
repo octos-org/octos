@@ -405,13 +405,21 @@ impl McpManager {
                     ));
                 }
             } else if let Some(image) = item.as_image()
-                && content.len() < 4
                 && image.data.len() <= MAX_MCP_IMAGE_BYTES * 4 / 3 + 1024
             {
-                content.push(Block::Image {
-                    media_type: image.mime_type.clone(),
-                    data: image.data.clone(),
-                });
+                let used_images = content
+                    .iter()
+                    .filter(|b| matches!(b, Block::Image { .. }))
+                    .count();
+                let remaining = 6usize.saturating_sub(used_images);
+                if remaining > 0 {
+                    content.extend(crate::image_norm::prepare_base64_image_blocks(
+                        &image.data,
+                        &image.mime_type,
+                        None,
+                        remaining,
+                    ));
+                }
             }
         }
         context::truncate(&mut text, text_limit);

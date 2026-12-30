@@ -11,7 +11,6 @@ pub(crate) mod web;
 
 use file_cache::{FileStamp, FileStateCache};
 
-use base64::{Engine, engine::general_purpose::STANDARD};
 use eyre::{Result, bail, eyre};
 use globset::Glob;
 use octos_llm::{Block, ToolCall, ToolSpec};
@@ -1058,11 +1057,15 @@ fn read_file(
         let mut output = Output::text(format!(
             "Image file {path} ({media_type}). Inspect it with Python/PIL or OCR if it is not shown."
         ));
-        if images && bytes.len() <= 5 * 1024 * 1024 {
-            output.content.push(Block::Image {
-                media_type: media_type.into(),
-                data: STANDARD.encode(bytes),
-            });
+        if images && bytes.len() <= 20 * 1024 * 1024 {
+            output
+                .content
+                .extend(crate::image_norm::prepare_image_blocks(
+                    &bytes,
+                    media_type,
+                    Some(path),
+                    crate::image_norm::DEFAULT_MAX_IMAGE_TILES,
+                ));
         }
         return Ok(output);
     }

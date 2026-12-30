@@ -575,6 +575,7 @@ impl PeerManager {
             approval_scopes: Vec::new(),
             allow_saved_approval_scopes: true,
             allow_user_questions: false,
+            allow_web_tools: true,
             model: peer.model.clone(),
             effort: peer.effort.clone(),
             llm_route,

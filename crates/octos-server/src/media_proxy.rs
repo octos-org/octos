@@ -132,13 +132,16 @@ type OaspWsStream =
 
 /// Reusable authenticated OASP WebSocket session supporting multi-task submission,
 /// periodic client Ping keepalives, live `task/event` callbacks, and `task.cancel`.
-struct OaspWsSession {
+pub(crate) struct OaspWsSession {
     ws: OaspWsStream,
     next_id: u64,
 }
 
 impl OaspWsSession {
-    async fn connect(base: &str, api_key: Option<&str>) -> Result<Self, MediaProxyError> {
+    pub(crate) async fn connect(
+        base: &str,
+        api_key: Option<&str>,
+    ) -> Result<Self, MediaProxyError> {
         let ws_url = oasp_ws_url(base)?;
         let mut ws_req = ws_url
             .into_client_request()
@@ -228,7 +231,7 @@ impl OaspWsSession {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn submit_task(
+    pub(crate) async fn submit_task(
         &mut self,
         modality: &str,
         model: &str,
@@ -383,7 +386,7 @@ impl OaspWsSession {
         }
     }
 
-    async fn close(mut self) {
+    pub(crate) async fn close(mut self) {
         let _ = self.ws.close(None).await;
     }
 }
@@ -535,13 +538,12 @@ pub fn format_transcript_for_notebook(tr: &AsrTranscription) -> String {
     }
 }
 
-/// Call the configured ASR endpoint over OASP WebSocket (`modality: "asr"`, `model: "qwen3-asr"`)
-/// to transcribe raw audio bytes (normalizing non-WAV uploads to 24 kHz WAV).
-pub async fn transcribe_audio_bytes(
-    bytes: &[u8],
-    _filename: &str,
-    _mime: &str,
+/// Transcribe already-normalized PCM WAV bytes via OASP WebSocket (`modality: "asr"`,
+/// `model: "qwen3-asr"`), supporting cancellation for full-duplex voice barge-in.
+pub(crate) async fn transcribe_wav_on_oasp(
+    wav_bytes: &[u8],
     language: Option<&str>,
+    cancel: CancellationToken,
 ) -> Result<AsrTranscription, MediaProxyError> {
     let endpoints = MediaEndpoints::from_env();
     let Some(base) = endpoints.asr_url else {
@@ -549,19 +551,7 @@ pub async fn transcribe_audio_bytes(
             "ASR service is not configured (set OCTOS_ASR_URL)",
         ));
     };
-    if bytes.is_empty() {
-        return Err(MediaProxyError::bad_request("audio file is empty"));
-    }
-    if bytes.len() > MAX_AUDIO_UPLOAD_BYTES {
-        return Err(MediaProxyError::payload_too_large(
-            "audio file exceeds 25 MiB limit",
-        ));
-    }
-
-    let wav_bytes = normalize_audio_to_wav(bytes)
-        .await
-        .map_err(|e| MediaProxyError::bad_request(e.to_string()))?;
-    let encoded = base64::engine::general_purpose::STANDARD.encode(&wav_bytes);
+    let encoded = base64::engine::general_purpose::STANDARD.encode(wav_bytes);
     let mut input = json!({
         "file": encoded,
     });
@@ -578,7 +568,7 @@ pub async fn transcribe_audio_bytes(
             json!({ "class": "interactive", "priority": 100 }),
             input,
             ASR_TIMEOUT,
-            CancellationToken::new(),
+            cancel,
             |ev_type, params| {
                 if ev_type == "task.delta"
                     && let Some(d) = params.get("delta").and_then(Value::as_str)
@@ -616,7 +606,7 @@ pub async fn transcribe_audio_bytes(
                 .or_else(|| completed.get("duration_sec"))
                 .and_then(Value::as_f64)
         })
-        .or_else(|| wav_duration_sec(&wav_bytes))
+        .or_else(|| wav_duration_sec(wav_bytes))
         .unwrap_or(0.0);
     let segments: Vec<AsrSegment> = first_out
         .and_then(|o| o.get("segments"))
@@ -634,6 +624,29 @@ pub async fn transcribe_audio_bytes(
         duration_sec,
         wall_ms,
     })
+}
+
+/// Call the configured ASR endpoint over OASP WebSocket (`modality: "asr"`, `model: "qwen3-asr"`)
+/// to transcribe raw audio bytes (normalizing non-WAV uploads to 24 kHz WAV).
+pub async fn transcribe_audio_bytes(
+    bytes: &[u8],
+    _filename: &str,
+    _mime: &str,
+    language: Option<&str>,
+) -> Result<AsrTranscription, MediaProxyError> {
+    if bytes.is_empty() {
+        return Err(MediaProxyError::bad_request("audio file is empty"));
+    }
+    if bytes.len() > MAX_AUDIO_UPLOAD_BYTES {
+        return Err(MediaProxyError::payload_too_large(
+            "audio file exceeds 25 MiB limit",
+        ));
+    }
+
+    let wav_bytes = normalize_audio_to_wav(bytes)
+        .await
+        .map_err(|e| MediaProxyError::bad_request(e.to_string()))?;
+    transcribe_wav_on_oasp(&wav_bytes, language, CancellationToken::new()).await
 }
 
 async fn discover_video_models(base: &str, api_key: Option<&str>) -> Vec<String> {
@@ -1020,7 +1033,7 @@ fn build_tts_oasp_request(
     }
 }
 
-async fn synthesize_turn_wav_on_ws(
+pub(crate) async fn synthesize_turn_wav_on_ws(
     session: &mut OaspWsSession,
     data_dir: &Path,
     voice: &str,
@@ -1382,7 +1395,7 @@ pub async fn audio_podcast(
     .into_response())
 }
 
-fn upgrade_media_ws(
+pub(crate) fn upgrade_media_ws(
     ws: WebSocketUpgrade,
     headers: &HeaderMap,
     max_frame_bytes: usize,
@@ -2064,6 +2077,186 @@ fn prune_video_jobs(map: &mut HashMap<String, VideoJobEntry>) {
     }
 }
 
+async fn cancel_oasp_video_task_http(base: &str, api_key: Option<&str>, task_id: &str) {
+    let http_base = oasp_http_base(base);
+    let Ok(client) = build_http_client(Duration::from_secs(15)) else {
+        return;
+    };
+    let url = format!("{http_base}/v1/videos/{task_id}");
+    let _ = apply_bearer(client.delete(url), api_key).send().await;
+}
+
+/// Recover an already-submitted OASP video task via `GET /v1/videos/{task_id}`
+/// (shared `OaspRuntime` state machine in OminiX-API) if the WebSocket drops
+/// mid-flight during a long native 720p render.
+async fn poll_oasp_video_task_http(
+    base: &str,
+    api_key: Option<&str>,
+    model: &str,
+    task_id: &str,
+    cancel: CancellationToken,
+    job_id: Option<&str>,
+) -> Result<Value, MediaProxyError> {
+    let http_base = oasp_http_base(base);
+    let poll_url = format!("{http_base}/v1/videos/{task_id}");
+    let client = build_http_client(Duration::from_secs(30))?;
+    let deadline = tokio::time::Instant::now() + VIDEO_TIMEOUT;
+    let mut consecutive_errors: u32 = 0;
+
+    update_video_job(job_id, |v| {
+        v.status = "running".to_string();
+        if v.stage.is_none() {
+            v.stage = Some("reconnecting".to_string());
+        }
+    });
+
+    loop {
+        if cancel.is_cancelled() {
+            cancel_oasp_video_task_http(base, api_key, task_id).await;
+            return Err(MediaProxyError::bad_request("video generation cancelled"));
+        }
+        if tokio::time::Instant::now() >= deadline {
+            cancel_oasp_video_task_http(base, api_key, task_id).await;
+            return Err(MediaProxyError::bad_gateway(format!(
+                "{model} video generation timed out while recovering task {task_id}"
+            )));
+        }
+
+        let req_fut = apply_bearer(client.get(&poll_url), api_key).send();
+        let resp = tokio::select! {
+            _ = cancel.cancelled() => {
+                cancel_oasp_video_task_http(base, api_key, task_id).await;
+                return Err(MediaProxyError::bad_request("video generation cancelled"));
+            }
+            r = req_fut => r,
+        };
+
+        match resp {
+            Ok(r) if r.status().is_success() => {
+                consecutive_errors = 0;
+                let body: Value = match r.json().await {
+                    Ok(v) => v,
+                    Err(e) => {
+                        tracing::warn!(
+                            task_id = %task_id,
+                            error = %e,
+                            "OASP HTTP video recovery returned invalid JSON; retrying"
+                        );
+                        tokio::select! {
+                            _ = cancel.cancelled() => {
+                                cancel_oasp_video_task_http(base, api_key, task_id).await;
+                                return Err(MediaProxyError::bad_request("video generation cancelled"));
+                            }
+                            _ = tokio::time::sleep(Duration::from_secs(3)) => continue,
+                        }
+                    }
+                };
+                let status = body
+                    .get("status")
+                    .or_else(|| body.get("state"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("running");
+                match status {
+                    "completed" | "succeeded" => return Ok(body),
+                    "failed" | "cancelled" | "canceled" | "deadline_missed" => {
+                        let detail = body
+                            .get("error")
+                            .and_then(|e| {
+                                e.as_str()
+                                    .or_else(|| e.get("message").and_then(Value::as_str))
+                            })
+                            .or_else(|| body.pointer("/result/error").and_then(Value::as_str))
+                            .or_else(|| body.get("message").and_then(Value::as_str))
+                            .unwrap_or(status);
+                        return Err(MediaProxyError::bad_gateway(format!(
+                            "{model} video task {status}: {detail}"
+                        )));
+                    }
+                    other => {
+                        let progress = body.get("progress").and_then(Value::as_f64).or_else(|| {
+                            body.get("events")
+                                .and_then(Value::as_array)
+                                .and_then(|evs| {
+                                    evs.iter()
+                                        .rev()
+                                        .find_map(|ev| ev.get("progress").and_then(Value::as_f64))
+                                })
+                        });
+                        let stage = body
+                            .get("stage")
+                            .or_else(|| body.get("phase"))
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .or_else(|| (other == "queued").then(|| "queued".to_string()));
+                        update_video_job(job_id, |v| {
+                            v.status = if other == "queued" {
+                                "queued".to_string()
+                            } else {
+                                "running".to_string()
+                            };
+                            if let Some(p) = progress {
+                                v.progress = Some(p);
+                            }
+                            if stage.is_some() {
+                                v.stage = stage;
+                            }
+                        });
+                    }
+                }
+            }
+            Ok(r) if r.status() == reqwest::StatusCode::NOT_FOUND => {
+                return Err(MediaProxyError::bad_gateway(format!(
+                    "{model} video task {task_id} not found on gateway during recovery"
+                )));
+            }
+            Ok(r) => {
+                consecutive_errors += 1;
+                let code = r.status();
+                tracing::warn!(
+                    task_id = %task_id,
+                    status = %code,
+                    attempt = consecutive_errors,
+                    "transient HTTP status polling OASP video task"
+                );
+                if consecutive_errors >= 20 {
+                    return Err(MediaProxyError::bad_gateway(format!(
+                        "{model} video recovery failed after {consecutive_errors} HTTP errors (last {code})"
+                    )));
+                }
+            }
+            Err(e) => {
+                consecutive_errors += 1;
+                tracing::warn!(
+                    task_id = %task_id,
+                    error = %e,
+                    attempt = consecutive_errors,
+                    "transient network error polling OASP video task"
+                );
+                if consecutive_errors >= 20 {
+                    return Err(MediaProxyError::bad_gateway(format!(
+                        "{model} video recovery lost gateway connection: {e}"
+                    )));
+                }
+            }
+        }
+
+        let backoff_secs = if consecutive_errors == 0 {
+            3
+        } else {
+            (consecutive_errors as u64 * 2).min(10)
+        };
+        tokio::select! {
+            _ = cancel.cancelled() => {
+                cancel_oasp_video_task_http(base, api_key, task_id).await;
+                return Err(MediaProxyError::bad_request("video generation cancelled"));
+            }
+            _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
+        }
+    }
+}
+
 async fn submit_oasp_video_task(
     base: &str,
     api_key: Option<&str>,
@@ -2073,6 +2266,8 @@ async fn submit_oasp_video_task(
     job_id: Option<&str>,
 ) -> Result<Value, MediaProxyError> {
     let mut session = OaspWsSession::connect(base, api_key).await?;
+    let mut submitted_task_id: Option<String> = None;
+    let mut terminal_event = false;
     let res = session
         .submit_task(
             "video",
@@ -2080,10 +2275,11 @@ async fn submit_oasp_video_task(
             json!({ "class": "batch", "priority": 80 }),
             input,
             VIDEO_TIMEOUT,
-            cancel,
+            cancel.clone(),
             |ev_type, params| match ev_type {
                 "task.submitted" => {
                     if let Some(tid) = params.get("task_id").and_then(Value::as_str) {
+                        submitted_task_id = Some(tid.to_string());
                         update_video_job(job_id, |v| {
                             v.oasp_task_id = Some(tid.to_string());
                             v.status = "running".to_string();
@@ -2127,12 +2323,33 @@ async fn submit_oasp_video_task(
                         }
                     });
                 }
+                "task.failed" | "task.cancelled" | "task.deadline_missed" => {
+                    terminal_event = true;
+                }
                 _ => {}
             },
         )
         .await;
     session.close().await;
-    res
+
+    match res {
+        Ok(val) => Ok(val),
+        Err(err) => {
+            if !cancel.is_cancelled()
+                && !terminal_event
+                && let Some(tid) = submitted_task_id.as_deref()
+            {
+                tracing::warn!(
+                    task_id = %tid,
+                    model = %model,
+                    ws_error = %err.message,
+                    "OASP video WebSocket disconnected mid-flight; recovering via GET /v1/videos/{tid}"
+                );
+                return poll_oasp_video_task_http(base, api_key, model, tid, cancel, job_id).await;
+            }
+            Err(err)
+        }
+    }
 }
 
 fn completed_video_payload(completed: &Value) -> &Value {
@@ -2780,5 +2997,81 @@ mod tests {
         let extracted = completed_video_payload(&completed_envelope);
         assert_eq!(extracted["out_res"], "1536x896");
         assert_eq!(extracted["dit_s"], 3.03);
+    }
+
+    #[tokio::test]
+    async fn poll_oasp_video_task_http_recovers_past_transient_502_and_cancels_cleanly() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        use axum::Router;
+        use axum::routing::get;
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let deleted = Arc::new(AtomicBool::new(false));
+        let hits_get = hits.clone();
+        let del_flag = deleted.clone();
+
+        let app = Router::new().route(
+            "/v1/videos/{id}",
+            get(move || {
+                let n = hits_get.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    match n {
+                        0 => (
+                            StatusCode::BAD_GATEWAY,
+                            Json(json!({ "error": "transient proxy 502" })),
+                        )
+                            .into_response(),
+                        _ => Json(json!({
+                            "id": "tsk_recover",
+                            "status": "completed",
+                            "download_url": "/v1/videos/files/recover/output.mp4",
+                            "result": {
+                                "out_res": "1280x720",
+                                "total_s": 412.5,
+                                "download_url": "/v1/videos/files/recover/output.mp4"
+                            }
+                        }))
+                        .into_response(),
+                    }
+                }
+            })
+            .delete(move || {
+                del_flag.store(true, Ordering::SeqCst);
+                async { StatusCode::OK }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let base = format!("http://{addr}");
+        let recovered = poll_oasp_video_task_http(
+            &base,
+            None,
+            "magi-2",
+            "tsk_recover",
+            CancellationToken::new(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(recovered["status"], "completed");
+        assert_eq!(completed_video_payload(&recovered)["out_res"], "1280x720");
+        assert!(hits.load(Ordering::SeqCst) >= 2);
+
+        // Pre-cancelled token triggers DELETE /v1/videos/{id} immediately.
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let err = poll_oasp_video_task_http(&base, None, "magi-2", "tsk_recover", cancel, None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+        assert!(deleted.load(Ordering::SeqCst));
+
+        server.abort();
     }
 }

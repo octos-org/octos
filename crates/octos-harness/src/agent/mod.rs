@@ -93,6 +93,8 @@ pub struct AgentConfig {
     pub unrestricted_host: bool,
     /// None enables every built-in and connected MCP tool; Some restricts both to the named allowlist.
     pub tools: Option<Vec<String>>,
+    /// Built-in tool names explicitly disabled for this turn (e.g. `web_search`, `web_fetch` when web access is off).
+    pub disabled_tools: Vec<String>,
     pub compaction: Compaction,
     /// Ask a provider that keeps contexts between requests for one a
     /// session. Other providers have none to ask for.
@@ -178,6 +180,7 @@ impl Default for AgentConfig {
             require_approval: true,
             unrestricted_host: false,
             tools: None,
+            disabled_tools: Vec::new(),
             // Default to anti-amnesia Summary compaction; opt out with OCTOS_COMPACTION=trim.
             compaction: match std::env::var("OCTOS_COMPACTION").as_deref() {
                 Ok("trim") => Compaction::Trim,
@@ -801,6 +804,30 @@ impl Agent {
             session_instructions.as_str(),
         );
         let mut specs = tools::specs(active_tools, child);
+        if !self.config.disabled_tools.is_empty() {
+            specs.retain(|spec| !self.config.disabled_tools.iter().any(|d| d == &spec.name));
+        }
+        // When an MCP connector (e.g. `octos-web-tools`) already provides a dedicated
+        // multi-engine `mcp__*__web_search` tool and no API key is configured for the
+        // built-in DuckDuckGo fallback, hide the shadowed built-in `web_search` so the
+        // model consistently calls the real MCP search tool.
+        let has_builtin_search_key = std::env::var("OCTOS_SEARCH_API_URL")
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty())
+            || std::env::var("BRAVE_API_KEY")
+                .ok()
+                .is_some_and(|v| !v.trim().is_empty())
+            || std::env::var("TAVILY_API_KEY")
+                .ok()
+                .is_some_and(|v| !v.trim().is_empty());
+        if !has_builtin_search_key
+            && active_mcp
+                .specs()
+                .iter()
+                .any(|s| s.name.ends_with("__web_search"))
+        {
+            specs.retain(|spec| spec.name != "web_search");
+        }
         let mut subagent_specs = Vec::new();
         specs.retain(|spec| {
             if matches!(spec.name.as_str(), "subagent" | "subagent_batch") {
@@ -1112,6 +1139,9 @@ impl Tools for Builtin<'_> {
     /// With no tool list configured, a name nothing declares is still asked
     /// about and then reported as unknown, as it was before the split.
     fn accepts(&self, name: &str) -> bool {
+        if self.config.disabled_tools.iter().any(|d| d == name) {
+            return false;
+        }
         self.allow_unknown
             && !matches!(
                 name,

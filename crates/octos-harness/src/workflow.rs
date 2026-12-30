@@ -16,6 +16,7 @@ use std::{
 };
 
 use async_trait::async_trait;
+#[cfg(test)]
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use eyre::{Result, bail, eyre};
 use futures::stream::{FuturesUnordered, StreamExt};
@@ -766,7 +767,7 @@ impl WorkflowRunner<'_> {
         let mut blocks = Vec::with_capacity(job.attachments.len() + 1);
         for rel in job.attachments.iter().take(MAX_ATTACHMENTS_PER_JOB) {
             match load_image_attachment(self.workspace, rel) {
-                Ok(block) => blocks.push(block),
+                Ok(img_blocks) => blocks.extend(img_blocks),
                 Err(err) => {
                     return json!({
                         "item": job.item,
@@ -946,7 +947,7 @@ fn detect_image_mime(bytes: &[u8]) -> Option<&'static str> {
     }
 }
 
-fn load_image_attachment(workspace: &Path, rel: &str) -> Result<Block> {
+fn load_image_attachment(workspace: &Path, rel: &str) -> Result<Vec<Block>> {
     if !is_safe_relative(rel) {
         bail!("attachment path must be a clean workspace-relative path");
     }
@@ -965,10 +966,12 @@ fn load_image_attachment(workspace: &Path, rel: &str) -> Result<Block> {
     }
     let bytes = std::fs::read(&canon)?;
     let media_type = detect_image_mime(&bytes).ok_or_else(|| eyre!("unsupported image format"))?;
-    Ok(Block::Image {
-        media_type: media_type.into(),
-        data: STANDARD.encode(bytes),
-    })
+    Ok(crate::image_norm::prepare_image_blocks(
+        &bytes,
+        media_type,
+        Some(rel),
+        crate::image_norm::DEFAULT_MAX_IMAGE_TILES,
+    ))
 }
 
 fn write_worker_output(workspace: &Path, rel: &str, text: &str) -> Result<()> {
@@ -1178,11 +1181,12 @@ mod tests {
         // Minimal valid PNG header for MIME detection check.
         let png = b"\x89PNG\r\n\x1a\nfake";
         std::fs::write(dir.join("img.png"), png).unwrap();
-        let block = load_image_attachment(&dir, "img.png").unwrap();
-        match block {
+        let blocks = load_image_attachment(&dir, "img.png").unwrap();
+        assert_eq!(blocks.len(), 1);
+        match &blocks[0] {
             Block::Image { media_type, data } => {
                 assert_eq!(media_type, "image/png");
-                assert_eq!(data, STANDARD.encode(png));
+                assert_eq!(data, &STANDARD.encode(png));
             }
             other => panic!("expected image block, got {other:?}"),
         }
