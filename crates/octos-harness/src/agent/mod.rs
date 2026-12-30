@@ -918,6 +918,7 @@ impl Agent {
         });
         let codemode_allowed = crate::codemode::CodeModeTool::resolve_allowed(
             active_tools,
+            &self.config.disabled_tools,
             active_board.is_some(),
             self.memory.is_some(),
             Some(active_mcp),
@@ -937,6 +938,7 @@ impl Agent {
             allowed_tools: codemode_allowed,
         });
         let mcp = McpTools {
+            disabled: &self.config.disabled_tools,
             mcp: active_mcp,
             workspace,
             allowed: active_tools,
@@ -1218,6 +1220,7 @@ impl Tools for Builtin<'_> {
 
 /// Connected MCP tools filtered by `AgentConfig::tools` when an allowlist is set.
 struct McpTools<'a> {
+    disabled: &'a [String],
     mcp: &'a McpManager,
     workspace: &'a Workspace,
     allowed: Option<&'a [String]>,
@@ -1227,6 +1230,7 @@ struct McpTools<'a> {
 impl Tools for McpTools<'_> {
     fn specs(&self) -> Vec<ToolSpec> {
         let mut specs = self.mcp.specs();
+        specs.retain(|spec| !crate::codemode::tool_disabled(self.disabled, &spec.name));
         if let Some(allowed) = self.allowed {
             specs.retain(|spec| allowed.contains(&spec.name));
         }
@@ -1238,8 +1242,10 @@ impl Tools for McpTools<'_> {
     }
 
     async fn run(&self, call: &ToolCall, cancel: &CancellationToken) -> Output {
-        if let Some(allowed) = self.allowed
-            && !allowed.contains(&call.name)
+        if crate::codemode::tool_disabled(self.disabled, &call.name)
+            || self
+                .allowed
+                .is_some_and(|allowed| !allowed.contains(&call.name))
         {
             return Output::error("tool is unavailable");
         }

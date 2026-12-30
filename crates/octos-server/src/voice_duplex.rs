@@ -14,7 +14,9 @@ use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
 use base64::Engine as _;
 use futures::{SinkExt as _, StreamExt as _};
-use octos_ui_protocol::{ApprovalDecision, McpTransport, PermissionProfile, events};
+use octos_ui_protocol::{
+    ApprovalDecision, McpTransport, PermissionProfile, RpcError, SessionSummary, events,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -56,7 +58,7 @@ pub(crate) fn unified_voice_session_id(user_id: &str) -> String {
 #[derive(Debug, Clone)]
 struct VoiceSessionConfig {
     session_id: String,
-    workspace_root: String,
+    workspace_root: Option<String>,
     voice: String,
     language: Option<String>,
     sample_rate: u32,
@@ -82,6 +84,120 @@ struct VoiceConfigPayload {
     permission_profile: Option<PermissionProfile>,
 }
 
+// Resolve again on every turn. A prior voice.ready is not a write grant.
+fn voice_workspace(
+    state: &AppState,
+    identity: &AuthIdentity,
+    requested: Option<&str>,
+) -> Result<(String, Option<String>), RpcError> {
+    if state.config.solo_mode || identity.is_admin() {
+        return Ok((
+            requested.map(str::to_owned).unwrap_or_else(|| {
+                state
+                    .config
+                    .default_workspace
+                    .to_string_lossy()
+                    .into_owned()
+            }),
+            None,
+        ));
+    }
+    let (root, team) =
+        crate::rpc::resolve_non_admin_workspace_root(state, identity, requested, true)?;
+    if let Some(id) = team.as_deref() {
+        let grant = state
+            .store
+            .effective_grant_for_user(identity.team_actor(), id)
+            .map_err(crate::rpc::map_team_err)?;
+        if !grant.is_some_and(|g| g.seat.can_write()) {
+            return Err(RpcError::permission_denied(
+                "workspace write access required",
+            ));
+        }
+    }
+    Ok((root, team))
+}
+
+fn authorize_voice_session(
+    state: &AppState,
+    identity: &AuthIdentity,
+    session: &mut SessionSummary,
+) -> Result<(), RpcError> {
+    crate::rpc::authorize_session_write(state, identity, session)?;
+    // Also check sessions created before voice enforced workspace scoping.
+    if !state.config.solo_mode && !identity.is_admin() {
+        let (root, team) = crate::rpc::resolve_non_admin_workspace_root(
+            state,
+            identity,
+            Some(&session.workspace_root),
+            false,
+        )?;
+        if team != session.team_workspace_id || session.workspace_root.trim().is_empty() {
+            return Err(RpcError::permission_denied("invalid session workspace"));
+        }
+        // Use the validated canonical path for this turn, without rewriting the record.
+        session.workspace_root = root;
+    }
+    Ok(())
+}
+
+// Older default notebooks could point at the server workspace. Keep them intact
+// and start a separate notebook for implicit requests only.
+fn initial_voice_session_id(state: &AppState, identity: &AuthIdentity) -> String {
+    let id = unified_voice_session_id(&identity.user.id);
+    if !state.config.solo_mode
+        && !identity.is_admin()
+        && let Ok(Some(mut old)) = state.store.get_session(&id)
+        && old.owner_user_id == identity.user.id
+        && old.team_workspace_id.is_none()
+        && std::path::Path::new(&old.workspace_root) == state.config.default_workspace
+        && authorize_voice_session(state, identity, &mut old).is_err()
+    {
+        return id.replacen("voice-notebook-", "voice-private-", 1);
+    }
+    id
+}
+
+fn voice_target(
+    state: &AppState,
+    identity: &AuthIdentity,
+    cfg: &VoiceSessionConfig,
+) -> Result<(String, Option<String>), RpcError> {
+    octos_store::validate_session_id(&cfg.session_id)
+        .map_err(|_| RpcError::invalid_params("invalid session id"))?;
+    if let Some(mut session) = state
+        .store
+        .get_session(&cfg.session_id)
+        .map_err(crate::rpc::map_store_err)?
+    {
+        authorize_voice_session(state, identity, &mut session)?;
+        return Ok((session.workspace_root, session.team_workspace_id));
+    }
+    voice_workspace(state, identity, cfg.workspace_root.as_deref())
+}
+
+fn open_voice_session(
+    state: &AppState,
+    identity: &AuthIdentity,
+    cfg: &VoiceSessionConfig,
+) -> Result<(SessionSummary, bool), RpcError> {
+    let (root, team) = voice_target(state, identity, cfg)?;
+    let (mut session, created) = state
+        .store
+        .open_or_create_session(
+            Some(&cfg.session_id),
+            &identity.user.id,
+            &identity.user.id,
+            &root,
+            team.as_deref(),
+            Some(UNIFIED_VOICE_SESSION_TITLE),
+        )
+        .map_err(crate::rpc::map_store_err)?;
+    // A concurrent open can return a different session than the preflight saw.
+    authorize_voice_session(state, identity, &mut session)?;
+    Ok((session, created))
+}
+
 /// Read-only web search/fetch tools permitted during a live voice call when the
 /// user enables the Web Search toggle. Never approves shell, file-write, or browser mutation tools.
 pub(crate) fn is_voice_web_read_tool(tool_name: &str) -> bool {
@@ -96,14 +212,9 @@ pub(crate) fn is_voice_web_read_tool(tool_name: &str) -> bool {
     false
 }
 
-fn is_web_search_connector_name(name: &str) -> bool {
-    let lower = name.trim().to_ascii_lowercase();
-    lower == "web-tools"
-        || lower == "web_tools"
-        || lower.contains("search")
-        || lower.contains("tavily")
-        || lower.contains("brave")
-        || lower.contains("exa")
+fn voice_mcp_allowed(web_search: bool, privileged: bool, transport: &McpTransport) -> bool {
+    // Connector names do not establish whether a tool can access the web.
+    web_search && (privileged || !matches!(transport, McpTransport::Stdio { .. }))
 }
 
 /// Incremental sentence splitter that strips Markdown formatting and flushes
@@ -292,8 +403,8 @@ async fn handle_voice_ws(socket: WebSocket, state: Arc<AppState>, identity: Auth
     });
 
     let mut cfg = VoiceSessionConfig {
-        session_id: unified_voice_session_id(&identity.user.id),
-        workspace_root: state.config.default_workspace.to_string_lossy().to_string(),
+        session_id: initial_voice_session_id(&state, &identity),
+        workspace_root: None,
         voice: "vivian".to_string(),
         language: Some("zh".to_string()),
         sample_rate: 16_000,
@@ -346,7 +457,11 @@ async fn handle_voice_ws(socket: WebSocket, state: Arc<AppState>, identity: Auth
                 let kind = val.get("type").and_then(Value::as_str).unwrap_or("");
                 match kind {
                     "voice.config" => {
-                        if let Ok(patch) = serde_json::from_value::<VoiceConfigPayload>(val) {
+                        let Ok(patch) = serde_json::from_value::<VoiceConfigPayload>(val) else {
+                            let _ = out_tx.send(json!({"type":"voice.error","error":"invalid voice configuration"})).await;
+                            break;
+                        };
+                        {
                             if let Some(sid) = patch
                                 .session_id
                                 .as_deref()
@@ -361,7 +476,7 @@ async fn handle_voice_ws(socket: WebSocket, state: Arc<AppState>, identity: Auth
                                 .map(str::trim)
                                 .filter(|s| !s.is_empty())
                             {
-                                cfg.workspace_root = ws_root.to_string();
+                                cfg.workspace_root = Some(ws_root.to_string());
                             }
                             if let Some(voice) = patch
                                 .voice
@@ -390,11 +505,15 @@ async fn handle_voice_ws(socket: WebSocket, state: Arc<AppState>, identity: Auth
                                 cfg.permission_profile = perm;
                             }
                         }
+                        let Ok((root, _)) = voice_target(&state, &identity, &cfg) else {
+                            let _ = out_tx.send(json!({"type":"voice.error","error":"voice session unavailable"})).await;
+                            break;
+                        };
                         let _ = out_tx
                             .send(json!({
                                 "type": "voice.ready",
                                 "session_id": cfg.session_id,
-                                "workspace_root": cfg.workspace_root,
+                                "workspace_root": root,
                                 "voice": cfg.voice,
                                 "language": cfg.language.as_deref().unwrap_or("auto"),
                                 "sample_rate": cfg.sample_rate,
@@ -500,21 +619,11 @@ async fn run_voice_turn(
 
     // 2. Ensure the unified voice Octos session exists BEFORE emitting `voice.transcript`
     // so immediate client Notebook sync never races session creation.
-    let (sess, created) = match state.store.open_or_create_session(
-        Some(&cfg.session_id),
-        &identity.user.id,
-        &identity.user.id,
-        &cfg.workspace_root,
-        None,
-        Some(UNIFIED_VOICE_SESSION_TITLE),
-    ) {
-        Ok(pair) => pair,
-        Err(err) => {
-            let _ = out_tx
-                .send(json!({ "type": "voice.error", "error": err.to_string() }))
-                .await;
-            return;
-        }
+    let Ok((sess, created)) = open_voice_session(&state, &identity, &cfg) else {
+        let _ = out_tx
+            .send(json!({"type":"voice.error","error":"voice session unavailable"}))
+            .await;
+        return;
     };
     if created && sess.permission_profile != cfg.permission_profile {
         let _ = state
@@ -563,7 +672,7 @@ async fn run_voice_turn(
         &state,
         &identity,
         &cfg,
-        &sess.session_id,
+        &sess,
         &turn_id,
         &slot_handle,
         &transcript,
@@ -602,13 +711,14 @@ async fn execute_voice_agent_turn(
     state: &Arc<AppState>,
     identity: &AuthIdentity,
     cfg: &VoiceSessionConfig,
-    session_id: &str,
+    sess: &SessionSummary,
     turn_id: &str,
     slot_handle: &TurnHandle,
     transcript: &str,
     cancel: CancellationToken,
     out_tx: &mpsc::Sender<Value>,
 ) -> Result<String, String> {
+    let session_id = sess.session_id.as_str();
     let history = state
         .store
         .list_active_branch_messages(session_id)
@@ -639,8 +749,7 @@ async fn execute_voice_agent_turn(
         .list_mcp_connectors(&identity.user.id)
         .unwrap_or_default()
         .into_iter()
-        .filter(|c| can_use_privileged || !matches!(c.transport, McpTransport::Stdio { .. }))
-        .filter(|c| cfg.web_search || !is_web_search_connector_name(&c.name))
+        .filter(|c| voice_mcp_allowed(cfg.web_search, can_use_privileged, &c.transport))
         .collect();
     let has_web_tools_mcp = mcp_connectors
         .iter()
@@ -667,13 +776,17 @@ async fn execute_voice_agent_turn(
     let req = TurnRequest {
         session_id: session_id.to_string(),
         turn_id: turn_id.to_string(),
-        workspace_root: cfg.workspace_root.clone(),
+        workspace_root: sess.workspace_root.clone(),
         input: spoken_input,
         media: Vec::new(),
         actor_user_id: Some(identity.user.id.clone()),
         actor_is_admin: identity.is_admin(),
         history,
-        permission_profile: cfg.permission_profile,
+        permission_profile: if sess.permission_profile == PermissionProfile::ReadOnly {
+            PermissionProfile::ReadOnly
+        } else {
+            cfg.permission_profile
+        },
         approval_scopes: Vec::new(),
         allow_saved_approval_scopes: false,
         allow_user_questions: false,
@@ -807,8 +920,7 @@ async fn execute_voice_agent_turn(
                 json!({ "turn_id": turn_id, "voice": true }),
             ),
             TurnEvent::DraftReset { text_bytes, .. } => {
-                let keep = acc.len().saturating_sub(text_bytes);
-                acc.truncate(keep);
+                crate::backend::discard_draft_tail(&mut acc, text_bytes);
             }
             TurnEvent::MessageDelta { delta } => {
                 acc.push_str(&delta);
@@ -985,6 +1097,155 @@ async fn execute_voice_agent_turn(
 mod tests {
     use super::*;
 
+    fn test_state(solo: bool) -> (tempfile::TempDir, Arc<AppState>, AuthIdentity) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("default");
+        std::fs::create_dir(&root).unwrap();
+        let store = Arc::new(octos_store::Store::open(dir.path()).unwrap());
+        let config = crate::ServerConfig::new("127.0.0.1:0".parse().unwrap(), solo, root);
+        let state = AppState::new(
+            config,
+            store,
+            Arc::new(crate::backend::StubTurnBackend::new()),
+        );
+        let caller = user(&state, "caller@example.com");
+        (dir, state, caller)
+    }
+
+    fn user(state: &AppState, email: &str) -> AuthIdentity {
+        AuthIdentity {
+            user: state
+                .store
+                .create_user(email, "Voice", octos_ui_protocol::UserRole::User)
+                .unwrap(),
+            is_admin_token: false,
+            raw_token: None,
+        }
+    }
+
+    fn config(id: &str) -> VoiceSessionConfig {
+        VoiceSessionConfig {
+            session_id: id.into(),
+            workspace_root: None,
+            voice: "test".into(),
+            language: None,
+            sample_rate: 16000,
+            web_search: false,
+            permission_profile: PermissionProfile::Sandbox,
+        }
+    }
+
+    #[tokio::test]
+    async fn voice_checks_owner_before_ready_and_again_before_turn() {
+        let (_dir, state, caller) = test_state(false);
+        let other = user(&state, "other@example.com");
+        let cfg = config("voice-private");
+        let (root, team) = voice_target(&state, &caller, &cfg).unwrap();
+        assert_eq!(
+            std::path::Path::new(&root),
+            state.store.personal_workspace_dir(&caller.user.id).unwrap()
+        );
+        assert!(team.is_none());
+        assert!(state.store.get_session(&cfg.session_id).unwrap().is_none());
+        let (session, created) = open_voice_session(&state, &other, &cfg).unwrap();
+        assert!(created);
+        assert!(voice_target(&state, &caller, &cfg).is_err());
+        assert!(open_voice_session(&state, &caller, &cfg).is_err());
+        assert!(
+            state
+                .store
+                .list_active_branch_messages(&session.session_id)
+                .unwrap()
+                .is_empty()
+        );
+        let mut different = config(&session.session_id);
+        different.workspace_root = Some(root);
+        let (reopened, created) = open_voice_session(&state, &other, &different).unwrap();
+        assert!(!created);
+        assert_eq!(reopened.workspace_root, session.workspace_root);
+    }
+
+    #[tokio::test]
+    async fn voice_confines_new_and_legacy_workspaces_and_preserves_privileged_defaults() {
+        let (_dir, state, mut caller) = test_state(false);
+        let mut cfg = config("voice-root");
+        let outside = state
+            .config
+            .default_workspace
+            .to_string_lossy()
+            .into_owned();
+        cfg.workspace_root = Some(outside.clone());
+        assert!(open_voice_session(&state, &caller, &cfg).is_err());
+        assert!(state.store.get_session(&cfg.session_id).unwrap().is_none());
+        caller.is_admin_token = true;
+        let (session, _) = open_voice_session(&state, &caller, &cfg).unwrap();
+        assert_eq!(session.workspace_root, outside);
+        caller.is_admin_token = false;
+        assert!(open_voice_session(&state, &caller, &cfg).is_err());
+        let (_dir, solo, caller) = test_state(true);
+        let (session, _) = open_voice_session(&solo, &caller, &config("voice-solo")).unwrap();
+        assert_eq!(
+            std::path::Path::new(&session.workspace_root),
+            solo.config.default_workspace
+        );
+    }
+
+    #[tokio::test]
+    async fn voice_rechecks_team_write_access_and_binds_new_sessions() {
+        use octos_ui_protocol::TeamSeat;
+        let (_dir, state, owner) = test_state(false);
+        let editor = user(&state, "editor@example.com");
+        state.store.set_team_owner(&owner.user.id).unwrap();
+        let team = state
+            .store
+            .create_team_workspace(&owner.user.id, "Test", None)
+            .unwrap();
+        let (_, invite) = state
+            .store
+            .create_invitation(
+                &owner.user.id,
+                &editor.user.email,
+                &team.workspace_id,
+                TeamSeat::Editor,
+            )
+            .unwrap();
+        state
+            .store
+            .accept_invitation(&invite, editor.team_actor(), &editor.user.email)
+            .unwrap();
+        let mut cfg = config("voice-team");
+        cfg.workspace_root = Some(team.root);
+        let (session, _) = open_voice_session(&state, &editor, &cfg).unwrap();
+        assert_eq!(session.team_workspace_id.as_ref(), Some(&team.workspace_id));
+        state
+            .store
+            .set_member_seat(
+                &owner.user.id,
+                &editor.user.id,
+                &team.workspace_id,
+                TeamSeat::Reviewer,
+                None,
+            )
+            .unwrap();
+        assert!(open_voice_session(&state, &editor, &cfg).is_err());
+        cfg.session_id = "voice-reviewer".into();
+        assert!(open_voice_session(&state, &editor, &cfg).is_err());
+        assert!(state.store.get_session(&cfg.session_id).unwrap().is_none());
+    }
+
+    #[test]
+    fn draft_reset_handles_partial_utf8_and_oversized_counts() {
+        let mut text = "a中🦀".to_string();
+        crate::backend::discard_draft_tail(&mut text, 0);
+        assert_eq!(text, "a中🦀");
+        crate::backend::discard_draft_tail(&mut text, 1);
+        assert_eq!(text, "a中");
+        crate::backend::discard_draft_tail(&mut text, 3);
+        assert_eq!(text, "a");
+        crate::backend::discard_draft_tail(&mut text, usize::MAX);
+        assert!(text.is_empty());
+    }
+
     #[test]
     fn sentence_chunker_splits_clauses_and_strips_markdown() {
         let mut ch = SentenceChunker::default();
@@ -1052,10 +1313,51 @@ mod tests {
         assert!(!is_voice_web_read_tool("edit_file"));
         assert!(!is_voice_web_read_tool("mcp__web-tools__browser_act"));
         assert!(!is_voice_web_read_tool("mcp__office__create_pptx"));
+    }
 
-        assert!(is_web_search_connector_name("web-tools"));
-        assert!(is_web_search_connector_name("Tavily-Search"));
-        assert!(!is_web_search_connector_name("office"));
+    #[test]
+    fn voice_mcp_requires_web_and_stdio_requires_privilege() {
+        let http = McpTransport::Http {
+            url: "https://example.invalid".into(),
+            headers: Default::default(),
+        };
+        let stdio = McpTransport::Stdio {
+            command: "example".into(),
+            args: vec![],
+            env: Default::default(),
+        };
+        for transport in [&http, &stdio] {
+            assert!(!voice_mcp_allowed(false, true, transport));
+            assert!(!voice_mcp_allowed(false, false, transport));
+            assert!(voice_mcp_allowed(true, true, transport));
+        }
+        assert!(voice_mcp_allowed(true, false, &http));
+        assert!(!voice_mcp_allowed(true, false, &stdio));
+    }
+
+    #[tokio::test]
+    async fn implicit_legacy_notebook_is_isolated_without_rebinding_history() {
+        let (_dir, state, mut caller) = test_state(false);
+        let original = initial_voice_session_id(&state, &caller);
+        caller.is_admin_token = true;
+        let (old, _) = open_voice_session(&state, &caller, &config(&original)).unwrap();
+        caller.is_admin_token = false;
+        let fresh = initial_voice_session_id(&state, &caller);
+        assert_ne!(fresh, original);
+        let (new, created) = open_voice_session(&state, &caller, &config(&fresh)).unwrap();
+        assert!(created);
+        assert_ne!(new.workspace_root, old.workspace_root);
+        assert_eq!(initial_voice_session_id(&state, &caller), fresh);
+        assert!(open_voice_session(&state, &caller, &config(&original)).is_err());
+        assert_eq!(
+            state
+                .store
+                .get_session(&original)
+                .unwrap()
+                .unwrap()
+                .workspace_root,
+            old.workspace_root
+        );
     }
 
     #[test]

@@ -535,8 +535,7 @@ async fn execute_im_turn(
                 json!({ "turn_id": turn_id, "im_channel_id": cfg.id }),
             ),
             TurnEvent::DraftReset { text_bytes, .. } => {
-                let keep = acc.len().saturating_sub(text_bytes);
-                acc.truncate(keep);
+                crate::backend::discard_draft_tail(&mut acc, text_bytes);
             }
             TurnEvent::MessageDelta { delta } => {
                 acc.push_str(&delta);
