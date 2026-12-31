@@ -510,7 +510,7 @@ pub(crate) fn is_job_poll(call: &ToolCall) -> bool {
 pub(crate) fn read_only(call: &ToolCall) -> bool {
     matches!(
         call.name.as_str(),
-        "read_file" | "search" | "web_fetch" | "web_search"
+        "read_file" | "search" | "web_fetch" | "web_search" | "goal_list"
     ) || is_job_poll(call)
 }
 

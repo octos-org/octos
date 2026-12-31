@@ -533,6 +533,8 @@ fn run_migrations(conn: &Connection) -> Result<()> {
     )?;
     ensure_column(conn, "messages", "parent_id", "TEXT")?;
     ensure_column(conn, "messages", "branch_summary", "TEXT")?;
+    ensure_column(conn, "goals", "delivery_channel_id", "TEXT")?;
+    ensure_column(conn, "goals", "delivery_chat_id", "TEXT")?;
     Ok(())
 }
 

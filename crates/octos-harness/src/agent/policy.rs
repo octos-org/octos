@@ -1141,6 +1141,10 @@ impl octos_kernel::Hook for Policy<'_> {
                     | "peer_respond"
                     | "peer_close"
                     | "peer_reopen"
+                    | "goal_create"
+                    | "goal_list"
+                    | "goal_update"
+                    | "goal_delete"
             )
         {
             return true;

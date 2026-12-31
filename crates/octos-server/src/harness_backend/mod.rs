@@ -145,6 +145,7 @@ pub struct HarnessTurnBackend {
     store: Option<Arc<octos_store::Store>>,
     memory: Option<Arc<crate::memory::MemoryManager>>,
     peer_runtime: Arc<StdMutex<Option<PeerRuntimeSlot>>>,
+    app_state: Arc<StdMutex<Option<std::sync::Weak<crate::AppState>>>>,
     provider_override: Option<Arc<dyn LlmProvider>>,
     allow_full_permission: bool,
     allow_private_mcp_urls: bool,
@@ -172,6 +173,7 @@ impl HarnessTurnBackend {
             store: None,
             memory: None,
             peer_runtime: Arc::new(StdMutex::new(None)),
+            app_state: Arc::new(StdMutex::new(None)),
             provider_override: None,
             allow_full_permission: false,
             allow_private_mcp_urls: false,
@@ -515,6 +517,11 @@ impl TurnBackend for HarnessTurnBackend {
         let data_dir = self.data_dir.clone();
         let store = self.store.clone();
         let peer_runtime = self.peer_runtime.clone();
+        let app_state_weak = self
+            .app_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         active_cancels
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -768,12 +775,32 @@ impl TurnBackend for HarnessTurnBackend {
                         manager: peers_mgr.clone(),
                         originator_session_id: req.session_id.clone(),
                         owner_user_id: owner.clone(),
-                        profile_id: owner,
+                        profile_id: owner.clone(),
                         actor_is_admin: req.actor_is_admin,
                         workspace_root: ws_path.clone(),
                         team_workspace_id,
                         board_id,
                     }));
+                    // Attach natural-language Goal / Cron scheduling tools to normal
+                    // interactive and IM sessions (not autonomous Goal sessions to avoid
+                    // recursive self-spawning schedules).
+                    if let Some(weak_state) = app_state_weak.as_ref()
+                        && let Some(st) = weak_state.upgrade()
+                    {
+                        let is_goal_session = st
+                            .store
+                            .list_goals(Some(&owner), None)
+                            .ok()
+                            .is_some_and(|gs| gs.iter().any(|g| g.session_id == req.session_id));
+                        if !is_goal_session {
+                            agent = agent.with_tools(Arc::new(crate::goal_tools::GoalTools {
+                                state: weak_state.clone(),
+                                session_id: req.session_id.clone(),
+                                actor_user_id: owner,
+                                workspace_root: ws_path.clone(),
+                            }));
+                        }
+                    }
                 } else if let Some((scope_key, peer_slug, tool_set, router)) = host_tool_set {
                     agent = agent.with_tools(Arc::new(crate::peers::HostRoutedTools {
                         scope_key,
@@ -1188,6 +1215,36 @@ impl TurnBackend for HarnessTurnBackend {
                 ),
                 enabled: true,
             },
+            ToolStatusItem {
+                name: "goal_create".into(),
+                source: "builtin".into(),
+                description: Some(
+                    "Create a scheduled cron/interval task with optional IM delivery".into(),
+                ),
+                enabled: true,
+            },
+            ToolStatusItem {
+                name: "goal_list".into(),
+                source: "builtin".into(),
+                description: Some(
+                    "List scheduled goals and available IM channels for delivery".into(),
+                ),
+                enabled: true,
+            },
+            ToolStatusItem {
+                name: "goal_update".into(),
+                source: "builtin".into(),
+                description: Some(
+                    "Pause, resume, reschedule, or update IM delivery for a goal".into(),
+                ),
+                enabled: true,
+            },
+            ToolStatusItem {
+                name: "goal_delete".into(),
+                source: "builtin".into(),
+                description: Some("Delete a scheduled goal".into()),
+                enabled: true,
+            },
         ]
     }
 
@@ -1199,6 +1256,10 @@ impl TurnBackend for HarnessTurnBackend {
     ) {
         *self.peer_runtime.lock().unwrap_or_else(|e| e.into_inner()) =
             Some(PeerRuntimeSlot { store, hub, peers });
+    }
+
+    fn attach_app_state(&self, state: std::sync::Weak<crate::AppState>) {
+        *self.app_state.lock().unwrap_or_else(|e| e.into_inner()) = Some(state);
     }
 
     fn session_oasp_state(&self, session_id: &str) -> Option<SessionOaspState> {

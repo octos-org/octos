@@ -281,6 +281,10 @@ pub trait TurnBackend: Send + Sync + 'static {
     ) {
     }
 
+    /// Attach a weak reference to [`crate::AppState`] so server-owned tools (e.g.
+    /// scheduled goal management) reuse canonical server RBAC and runtime state.
+    fn attach_app_state(&self, _state: std::sync::Weak<crate::AppState>) {}
+
     /// Return live OASP provider and semantic KV telemetry for `session_id`, if active.
     fn session_oasp_state(&self, _session_id: &str) -> Option<SessionOaspState> {
         None

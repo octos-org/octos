@@ -1,9 +1,14 @@
-//! Native IM channel management API and cryptographically verified webhook endpoints
-//! for Feishu (飞书), WeCom (企业微信), Slack, and Telegram.
+//! Native IM channel management API, WeChat QR scan login, long-connection transports
+//! (Feishu WebSocket, WeChat iLink, Telegram long-polling), and signed webhook endpoints.
 
 pub mod bridge;
 pub mod crypto;
+pub mod feishu;
+pub mod media;
+pub mod qr;
 pub mod store;
+pub mod telegram;
+pub mod wechat;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -21,10 +26,10 @@ use uuid::Uuid;
 use crate::AppState;
 use crate::auth::AuthIdentity;
 
-pub use bridge::{ImBridge, ImTurnDispatchResult, InboundImMessage};
+pub use bridge::{ImBridge, ImTurnDispatchResult, InboundImMessage, deliver_proactive_message};
 pub use store::{
     ImChannelConfig, ImChannelStats, ImChannelStore, ImChannelView, ImCredentials,
-    ImCredentialsSummary, ImProvider,
+    ImCredentialsSummary, ImProvider, ImRecentChat, ImRecentChatView,
 };
 
 #[derive(Debug)]
@@ -62,6 +67,13 @@ impl ImApiError {
         }
     }
 
+    fn bad_gateway(msg: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::BAD_GATEWAY,
+            message: msg.into(),
+        }
+    }
+
     fn internal(msg: impl Into<String>) -> Self {
         Self {
             status: StatusCode::INTERNAL_SERVER_ERROR,
@@ -76,7 +88,7 @@ impl IntoResponse for ImApiError {
     }
 }
 
-fn can_manage_channel(identity: &AuthIdentity, cfg: &ImChannelConfig) -> bool {
+pub(crate) fn can_manage_channel(identity: &AuthIdentity, cfg: &ImChannelConfig) -> bool {
     identity.is_admin() || cfg.owner_user_id == identity.user.id
 }
 
@@ -221,7 +233,7 @@ pub async fn create_channel(
     let now = store::now_unix_secs();
     let polling_enabled = req
         .polling_enabled
-        .unwrap_or(req.provider == ImProvider::Telegram);
+        .unwrap_or_else(|| req.provider.supports_long_connection());
     let mut credentials = ImCredentials::default();
     credentials.merge_patch(req.credentials);
     if let Some(ref raw_url) = credentials.api_base_url {
@@ -249,6 +261,8 @@ pub async fn create_channel(
             .filter(|s| !s.is_empty())
             .collect(),
         credentials,
+        recent_chats: Vec::new(),
+        generation: 1,
         webhook_secret_path: store::new_webhook_secret(),
         created_at: now,
         updated_at: now,
@@ -259,6 +273,7 @@ pub async fn create_channel(
         .store
         .insert(cfg)
         .map_err(|e| ImApiError::internal(e.to_string()))?;
+    state.im.notify();
     let view = saved.to_view(state.im.store.stats_for(&saved.id));
     Ok((StatusCode::CREATED, Json(json!({ "channel": view }))))
 }
@@ -384,6 +399,7 @@ pub async fn update_channel(
         .map_err(|e| ImApiError::internal(e.to_string()))?
         .ok_or_else(|| ImApiError::not_found(format!("IM channel not found: {id}")))?;
 
+    state.im.notify();
     let view = updated.to_view(state.im.store.stats_for(&updated.id));
     Ok(Json(json!({ "channel": view })))
 }
@@ -410,6 +426,7 @@ pub async fn delete_channel(
     if !deleted {
         return Err(ImApiError::not_found(format!("IM channel not found: {id}")));
     }
+    state.im.notify();
     Ok(Json(json!({ "ok": true, "id": id })))
 }
 
@@ -450,15 +467,25 @@ pub async fn test_channel(
         ));
     }
 
+    let resolved_chat = req
+        .chat_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            if req.send_outbound {
+                cfg.recent_chats.first().map(|c| c.chat_id.clone())
+            } else {
+                None
+            }
+        })
+        .unwrap_or_else(|| "test-chat".to_string());
+    let ctx_token = state.im.store.latest_context_token(&cfg.id, &resolved_chat);
+
     let inbound = InboundImMessage {
         event_id: format!("test_{}", Uuid::now_v7().simple()),
-        chat_id: req
-            .chat_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("test-chat")
-            .to_string(),
+        chat_id: resolved_chat,
         chat_title: Some(format!("{} Test", cfg.name)),
         sender_id: identity.user.id.clone(),
         sender_name: req.sender_name.or_else(|| Some(identity.user.name.clone())),
@@ -467,6 +494,8 @@ pub async fn test_channel(
         mentioned_bot: true,
         reply_to_message_id: None,
         thread_ts: None,
+        context_token: ctx_token,
+        pending_media: Vec::new(),
     };
 
     let res = bridge::dispatch_inbound_message(&state, &id, inbound, req.send_outbound)
@@ -475,6 +504,151 @@ pub async fn test_channel(
         .ok_or_else(|| ImApiError::bad_request("message was filtered by channel rules"))?;
 
     Ok(Json(json!({ "ok": true, "result": res })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct DirectSendRequest {
+    pub message: String,
+    #[serde(default)]
+    pub chat_id: Option<String>,
+}
+
+/// `POST /api/im/channels/{id}/send` — send a direct outbound message to a chat (or the
+/// most recently active chat on the channel) to verify outbound delivery immediately.
+pub async fn send_direct(
+    State(state): State<Arc<AppState>>,
+    axum::Extension(identity): axum::Extension<AuthIdentity>,
+    Path(id): Path<String>,
+    Json(req): Json<DirectSendRequest>,
+) -> Result<Json<Value>, ImApiError> {
+    let Some(cfg) = state.im.store.get(&id) else {
+        return Err(ImApiError::not_found(format!("IM channel not found: {id}")));
+    };
+    if !can_manage_channel(&identity, &cfg) {
+        return Err(ImApiError::forbidden(
+            "cannot send via another user's IM channel",
+        ));
+    }
+    let text = req.message.trim();
+    if text.is_empty() {
+        return Err(ImApiError::bad_request("`message` is required"));
+    }
+    let delivered_chat =
+        bridge::deliver_proactive_message(&state, &id, req.chat_id.as_deref(), text, &[])
+            .await
+            .map_err(|e| ImApiError::bad_gateway(e.to_string()))?;
+    Ok(Json(json!({ "ok": true, "chat_id": delivered_chat })))
+}
+
+/// `POST /api/im/channels/{id}/wechat/qr-start` — initiate a WeChat iLink QR login flow
+/// for a WeChat channel and return a locally encoded SVG vector QR payload.
+pub async fn wechat_qr_start(
+    State(state): State<Arc<AppState>>,
+    axum::Extension(identity): axum::Extension<AuthIdentity>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ImApiError> {
+    let Some(cfg) = state.im.store.get(&id) else {
+        return Err(ImApiError::not_found(format!("IM channel not found: {id}")));
+    };
+    if !can_manage_channel(&identity, &cfg) {
+        return Err(ImApiError::forbidden(
+            "cannot start WeChat login for another user's IM channel",
+        ));
+    }
+    if cfg.provider != ImProvider::Wechat {
+        return Err(ImApiError::bad_request(
+            "QR login is only available for WeChat channels",
+        ));
+    }
+    let base = wechat::wechat_api_base(&cfg);
+    let allow_private = crate::mcp::allow_private_urls(state.config.solo_mode);
+    let qr = wechat::qr_start(&base, allow_private)
+        .await
+        .map_err(|e| ImApiError::bad_gateway(e.to_string()))?;
+    Ok(Json(json!({
+        "session_key": qr.session_key,
+        "qrcode_url": qr.qrcode_url,
+        "qr": qr.qr,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct WechatQrPollRequest {
+    pub session_key: String,
+}
+
+/// `POST /api/im/channels/{id}/wechat/qr-poll` — poll WeChat QR scan status. When confirmed,
+/// stores `bot_token` securely in `im_channels.json` (`0600`), starts the long-poller, and
+/// returns the redacted channel view without exposing the secret token.
+pub async fn wechat_qr_poll(
+    State(state): State<Arc<AppState>>,
+    axum::Extension(identity): axum::Extension<AuthIdentity>,
+    Path(id): Path<String>,
+    Json(req): Json<WechatQrPollRequest>,
+) -> Result<Json<Value>, ImApiError> {
+    let Some(cfg) = state.im.store.get(&id) else {
+        return Err(ImApiError::not_found(format!("IM channel not found: {id}")));
+    };
+    if !can_manage_channel(&identity, &cfg) {
+        return Err(ImApiError::forbidden(
+            "cannot poll WeChat login for another user's IM channel",
+        ));
+    }
+    if cfg.provider != ImProvider::Wechat {
+        return Err(ImApiError::bad_request(
+            "QR login is only available for WeChat channels",
+        ));
+    }
+    let session_key = req.session_key.trim();
+    if session_key.is_empty() {
+        return Err(ImApiError::bad_request("`session_key` is required"));
+    }
+
+    let base = wechat::wechat_api_base(&cfg);
+    let allow_private = crate::mcp::allow_private_urls(state.config.solo_mode);
+    let outcome = wechat::qr_poll(&base, session_key, allow_private)
+        .await
+        .map_err(|e| ImApiError::bad_gateway(e.to_string()))?;
+
+    if outcome.status == "confirmed" {
+        let Some(token) = outcome.bot_token else {
+            return Err(ImApiError::bad_gateway(
+                "WeChat confirmed login but omitted bot_token",
+            ));
+        };
+        let validated_next_base = outcome
+            .base_url
+            .as_deref()
+            .and_then(|u| validate_im_api_base_url(u, allow_private).ok());
+        let updated = state
+            .im
+            .store
+            .update(&id, |c| {
+                c.enabled = true;
+                c.polling_enabled = true;
+                c.credentials.bot_token = Some(token);
+                if let Some(ref bot_id) = outcome.bot_id {
+                    c.credentials.app_id = Some(bot_id.clone());
+                }
+                if let Some(ref next_base) = validated_next_base
+                    && c.credentials.api_base_url.is_none()
+                {
+                    c.credentials.api_base_url = Some(next_base.clone());
+                }
+            })
+            .map_err(|e| ImApiError::internal(e.to_string()))?
+            .ok_or_else(|| ImApiError::not_found(format!("IM channel not found: {id}")))?;
+        state.im.store.clear_error(&id);
+        state.im.notify();
+        let view = updated.to_view(state.im.store.stats_for(&id));
+        return Ok(Json(json!({
+            "status": "confirmed",
+            "bot_id": outcome.bot_id,
+            "channel": view,
+        })));
+    }
+
+    Ok(Json(json!({ "status": outcome.status })))
 }
 
 /// `GET /api/im/webhook/{id}/{secret}` — WeCom callback URL verification (`echostr`).
@@ -516,8 +690,7 @@ pub async fn webhook_verify(
 }
 
 /// `POST /api/im/webhook/{id}/{secret}` — signed public webhook entrypoint for Feishu,
-/// Slack, Telegram, and WeCom. Returns `200 OK` immediately after verification and runs
-/// the Octos turn asynchronously so IM platforms never time out waiting for LLM decoding.
+/// Slack, Telegram, and WeCom.
 pub async fn webhook_inbound(
     State(state): State<Arc<AppState>>,
     Path((id, secret)): Path<(String, String)>,
@@ -537,6 +710,9 @@ pub async fn webhook_inbound(
         ImProvider::Slack => handle_slack_webhook(state, cfg, headers, raw_body).await,
         ImProvider::Telegram => handle_telegram_webhook(state, cfg, headers, raw_body).await,
         ImProvider::Wecom => handle_wecom_webhook(state, cfg, q, raw_body).await,
+        ImProvider::Wechat => Err(ImApiError::bad_request(
+            "WeChat channels use native iLink long-polling, not webhooks",
+        )),
     }
 }
 
@@ -599,7 +775,6 @@ async fn handle_feishu_webhook(
         }
     }
 
-    // Feishu URL verification challenge
     if payload.get("type").and_then(Value::as_str) == Some("url_verification") {
         let challenge = payload
             .get("challenge")
@@ -612,88 +787,11 @@ async fn handle_feishu_webhook(
         return Ok(Json(json!({ "ok": true, "ignored": "disabled" })).into_response());
     }
 
-    if payload
-        .pointer("/header/event_type")
-        .and_then(Value::as_str)
-        == Some("im.message.receive_v1")
-        && let Some(msg) = parse_feishu_message(&payload)
-    {
+    if let Some(msg) = feishu::parse_feishu_event(&payload) {
         spawn_inbound(state, cfg.id, msg);
     }
 
     Ok(Json(json!({ "ok": true })).into_response())
-}
-
-fn parse_feishu_message(payload: &Value) -> Option<InboundImMessage> {
-    if payload
-        .pointer("/event/sender/sender_type")
-        .and_then(Value::as_str)
-        == Some("app")
-    {
-        return None;
-    }
-    let event_id = payload
-        .pointer("/header/event_id")
-        .or_else(|| payload.pointer("/event/message/message_id"))
-        .and_then(Value::as_str)?
-        .to_string();
-    let msg_obj = payload.pointer("/event/message")?;
-    if msg_obj.get("message_type").and_then(Value::as_str) != Some("text") {
-        return None;
-    }
-    let raw_content = msg_obj.get("content").and_then(Value::as_str)?;
-    let parsed_content: Value = serde_json::from_str(raw_content).ok()?;
-    let mut text = parsed_content
-        .get("text")
-        .and_then(Value::as_str)?
-        .trim()
-        .to_string();
-    // Strip Feishu `@_user_1` placeholders cleanly
-    if let Some(mentions) = msg_obj.get("mentions").and_then(Value::as_array) {
-        for m in mentions {
-            if let Some(key) = m.get("key").and_then(Value::as_str) {
-                text = text.replace(key, "").trim().to_string();
-            }
-        }
-    }
-    if text.is_empty() {
-        return None;
-    }
-
-    let chat_id = msg_obj.get("chat_id").and_then(Value::as_str)?.to_string();
-    let chat_type = msg_obj
-        .get("chat_type")
-        .and_then(Value::as_str)
-        .unwrap_or("p2p");
-    let is_group = chat_type != "p2p";
-    let mentioned_bot = !is_group
-        || msg_obj
-            .get("mentions")
-            .and_then(Value::as_array)
-            .is_some_and(|m| !m.is_empty());
-    let sender_id = payload
-        .pointer("/event/sender/sender_id/open_id")
-        .or_else(|| payload.pointer("/event/sender/sender_id/user_id"))
-        .and_then(Value::as_str)
-        .unwrap_or("feishu_user")
-        .to_string();
-    let message_id = msg_obj
-        .get("message_id")
-        .and_then(Value::as_str)
-        .map(ToOwned::to_owned);
-
-    Some(InboundImMessage {
-        event_id,
-        chat_id,
-        chat_title: None,
-        sender_id,
-        sender_name: None,
-        text,
-        is_group,
-        mentioned_bot,
-        reply_to_message_id: message_id,
-        thread_ts: None,
-    })
 }
 
 async fn handle_slack_webhook(
@@ -756,7 +854,6 @@ fn parse_slack_event(payload: &Value) -> Option<InboundImMessage> {
         return None;
     }
     let raw_text = event.get("text").and_then(Value::as_str)?.trim();
-    // Strip leading Slack `<@U...>` mention token cleanly
     let text = strip_slack_mention(raw_text);
     if text.is_empty() {
         return None;
@@ -800,6 +897,8 @@ fn parse_slack_event(payload: &Value) -> Option<InboundImMessage> {
         mentioned_bot,
         reply_to_message_id: ts,
         thread_ts,
+        context_token: None,
+        pending_media: Vec::new(),
     })
 }
 
@@ -842,7 +941,7 @@ async fn handle_telegram_webhook(
         .map_err(|_| ImApiError::bad_request("invalid Telegram JSON body"))?;
 
     if cfg.enabled
-        && let Some(msg) = bridge::parse_telegram_update(&payload)
+        && let Some(msg) = telegram::parse_telegram_update(&payload)
     {
         spawn_inbound(state, cfg.id, msg);
     }
@@ -878,7 +977,6 @@ async fn handle_wecom_webhook(
         return Ok(Json(json!({ "ok": true, "ignored": "disabled" })).into_response());
     }
 
-    // Support both JSON bridge payloads (enterprise relay) and plaintext XML callbacks.
     let parsed = if let Ok(v) = serde_json::from_slice::<Value>(&raw_body) {
         let text = v
             .pointer("/text/content")
@@ -915,6 +1013,8 @@ async fn handle_wecom_webhook(
             mentioned_bot: true,
             reply_to_message_id: None,
             thread_ts: None,
+            context_token: None,
+            pending_media: Vec::new(),
         })
     } else {
         let xml = String::from_utf8_lossy(&raw_body);
@@ -934,6 +1034,8 @@ async fn handle_wecom_webhook(
                 mentioned_bot: true,
                 reply_to_message_id: None,
                 thread_ts: None,
+                context_token: None,
+                pending_media: Vec::new(),
             }
         })
     };
@@ -1023,7 +1125,7 @@ mod tests {
             .unwrap();
         assert_eq!(res.status(), StatusCode::FORBIDDEN);
 
-        // Admin creates a Feishu channel with verification token
+        // Admin creates a Feishu channel; defaults to polling_enabled=true (WS long connection)
         let res = app
             .clone()
             .oneshot(
@@ -1058,6 +1160,7 @@ mod tests {
             .as_str()
             .unwrap()
             .to_string();
+        assert_eq!(created["channel"]["polling_enabled"], true);
         // Secret must never be echoed back
         assert_eq!(created["channel"]["credentials"]["has_app_secret"], true);
         assert!(
@@ -1066,7 +1169,7 @@ mod tests {
                 .is_none()
         );
 
-        // Non-owner cannot delete admin's channel
+        // Non-owner cannot delete admin's channel or start WeChat QR login on it
         let res = app
             .clone()
             .oneshot(
@@ -1075,6 +1178,21 @@ mod tests {
                     .uri(format!("/api/im/channels/{cid}"))
                     .header("cookie", &member_cookie)
                     .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/im/channels/{cid}/send"))
+                    .header("cookie", &member_cookie)
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "message": "hi" }).to_string()))
                     .unwrap(),
             )
             .await
@@ -1167,11 +1285,206 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn wechat_qr_endpoints_enforce_rbac_and_never_echo_bot_token() {
+        let (_dir, state, app) = test_app(false);
+        let admin_cookie = auth_cookie(&state, "wx_admin", UserRole::Admin);
+        let member_cookie = auth_cookie(&state, "wx_member", UserRole::User);
+
+        // Local mock iLink QR server
+        let mock_app = axum::Router::new()
+            .route(
+                "/ilink/bot/get_bot_qrcode",
+                axum::routing::get(|| async {
+                    Json(json!({
+                        "qrcode": "qr_key_abc",
+                        "qrcode_img_content": "https://liteapp.weixin.qq.com/q/test_qr"
+                    }))
+                }),
+            )
+            .route(
+                "/ilink/bot/get_qrcode_status",
+                axum::routing::get(|| async {
+                    Json(json!({
+                        "status": "confirmed",
+                        "bot_token": "super_secret_wx_token",
+                        "ilink_bot_id": "wx_bot_99"
+                    }))
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_app).await;
+        });
+
+        // Non-solo SSRF check: loopback api_base_url must be rejected with 400
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/im/channels")
+                    .header("cookie", &admin_cookie)
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "provider": "wechat",
+                            "name": "SSRF WeChat",
+                            "credentials": { "api_base_url": format!("http://{addr}") }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+
+        // Multi-user RBAC check on a standard WeChat channel
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/im/channels")
+                    .header("cookie", &admin_cookie)
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "provider": "wechat",
+                            "name": "Admin WeChat"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::CREATED);
+        let created_multi: Value = serde_json::from_slice(
+            &axum::body::to_bytes(res.into_body(), 1024 * 64)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let multi_cid = created_multi["channel"]["id"].as_str().unwrap().to_string();
+
+        // Non-owner cannot start QR login or poll on admin's WeChat channel
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/im/channels/{multi_cid}/wechat/qr-start"))
+                    .header("cookie", &member_cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+
+        // Live loopback QR start + poll + secret-redaction check (solo mode permits loopback)
+        let (_solo_dir, solo_state, solo_app) = test_app(true);
+        let solo_cookie = auth_cookie(&solo_state, "solo_admin", UserRole::Admin);
+        let res = solo_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/im/channels")
+                    .header("cookie", &solo_cookie)
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "provider": "wechat",
+                            "name": "我的微信",
+                            "credentials": { "api_base_url": format!("http://{addr}") }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::CREATED);
+        let created: Value = serde_json::from_slice(
+            &axum::body::to_bytes(res.into_body(), 1024 * 64)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let cid = created["channel"]["id"].as_str().unwrap().to_string();
+
+        // Owner starts QR login and gets a locally generated SVG QR payload
+        let res = solo_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/im/channels/{cid}/wechat/qr-start"))
+                    .header("cookie", &solo_cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let start_val: Value = serde_json::from_slice(
+            &axum::body::to_bytes(res.into_body(), 1024 * 64)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(start_val["session_key"], "qr_key_abc");
+        assert!(start_val["qr"]["view_box_size"].as_u64().unwrap() >= 29);
+
+        // Poll confirms login, persists secret encrypted server-side, never leaks bot_token
+        let res = solo_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/im/channels/{cid}/wechat/qr-poll"))
+                    .header("cookie", &solo_cookie)
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({ "session_key": "qr_key_abc" }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let raw_poll = axum::body::to_bytes(res.into_body(), 1024 * 64)
+            .await
+            .unwrap();
+        let raw_str = String::from_utf8_lossy(&raw_poll);
+        assert!(
+            !raw_str.contains("super_secret_wx_token"),
+            "bot_token must never be echoed to client"
+        );
+        let poll_val: Value = serde_json::from_slice(&raw_poll).unwrap();
+        assert_eq!(poll_val["status"], "confirmed");
+        assert_eq!(poll_val["channel"]["credentials"]["has_bot_token"], true);
+        assert_eq!(poll_val["channel"]["credentials"]["app_id"], "wx_bot_99");
+
+        // Verify persisted & decrypted server-side (and encrypted on disk)
+        let saved = solo_state.im.store.get(&cid).unwrap();
+        assert_eq!(
+            saved.credentials.bot_token.as_deref(),
+            Some("super_secret_wx_token")
+        );
+        let on_disk = std::fs::read_to_string(_solo_dir.path().join("im_channels.json")).unwrap();
+        assert!(!on_disk.contains("super_secret_wx_token"));
+        srv.abort();
+    }
+
+    #[tokio::test]
     async fn slack_and_wecom_webhook_signature_gates() {
         let (_dir, state, app) = test_app(true);
         let admin_cookie = auth_cookie(&state, "solo_admin", UserRole::Admin);
 
-        // Slack channel with signing_secret
         let res = app
             .clone()
             .oneshot(
@@ -1208,7 +1521,6 @@ mod tests {
             crypto::hex_lower(&crypto::hmac_sha256(b"slack_sec_abc", base.as_bytes()))
         );
 
-        // Missing signature rejected
         let res = app
             .clone()
             .oneshot(
@@ -1223,7 +1535,6 @@ mod tests {
             .unwrap();
         assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
 
-        // Valid HMAC-SHA256 signature accepted
         let res = app
             .clone()
             .oneshot(
@@ -1490,6 +1801,8 @@ mod tests {
                 mentioned_bot: true,
                 reply_to_message_id: None,
                 thread_ts: None,
+                context_token: None,
+                pending_media: Vec::new(),
             },
             false,
         )
@@ -1506,6 +1819,7 @@ mod tests {
         ssrf_cfg.credentials.bot_token = Some("tg_secret_token_do_not_leak".to_string());
         ssrf_cfg.credentials.api_base_url = Some("http://127.0.0.1:9".to_string());
         let reply_err = bridge::send_platform_reply(
+            &state,
             &ssrf_cfg,
             &InboundImMessage {
                 event_id: "evt_ssrf".to_string(),
@@ -1518,8 +1832,11 @@ mod tests {
                 mentioned_bot: true,
                 reply_to_message_id: None,
                 thread_ts: None,
+                context_token: None,
+                pending_media: Vec::new(),
             },
             "hello",
+            &[],
             false,
         )
         .await
@@ -1556,6 +1873,8 @@ mod tests {
                 mentioned_bot: true,
                 reply_to_message_id: None,
                 thread_ts: None,
+                context_token: None,
+                pending_media: Vec::new(),
             },
             false,
         )
@@ -1594,6 +1913,8 @@ mod tests {
                 mentioned_bot: true,
                 reply_to_message_id: None,
                 thread_ts: None,
+                context_token: None,
+                pending_media: Vec::new(),
             },
             false,
         )

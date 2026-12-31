@@ -1006,3 +1006,136 @@ async fn demoted_admin_goal_strips_stdio_mcp_and_blocks_full_permission() {
         "rejected full-permission goal must not append messages before failing"
     );
 }
+
+#[tokio::test]
+async fn goal_im_delivery_enforces_channel_ownership_and_delivers_on_completion() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(octos_store::Store::open(dir.path()).unwrap());
+    let backend = Arc::new(crate::backend::StubTurnBackend::new());
+    let st = crate::AppState::new(
+        crate::ServerConfig::new(
+            "127.0.0.1:0".parse().unwrap(),
+            false,
+            dir.path().to_path_buf(),
+        ),
+        store,
+        backend,
+    );
+
+    let alice = st
+        .store
+        .create_user("alice@octos.test", "Alice", UserRole::User)
+        .unwrap();
+    let bob = st
+        .store
+        .create_user("bob@octos.test", "Bob", UserRole::User)
+        .unwrap();
+    let alice_id = AuthIdentity {
+        user: alice.clone(),
+        is_admin_token: false,
+        raw_token: None,
+    };
+    let bob_id = AuthIdentity {
+        user: bob.clone(),
+        is_admin_token: false,
+        raw_token: None,
+    };
+
+    // Mock local Telegram endpoint to capture delivered goal output.
+    let delivered = Arc::new(tokio::sync::Mutex::new(Vec::<Value>::new()));
+    let delivered_c = delivered.clone();
+    let app = axum::Router::new().route(
+        "/botgoal_tok/sendMessage",
+        axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+            let d = delivered_c.clone();
+            async move {
+                d.lock().await.push(body);
+                axum::Json(json!({ "ok": true }))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let alice_ch = st
+        .im
+        .store
+        .insert(crate::im::ImChannelConfig {
+            id: "im_alice_tg".into(),
+            owner_user_id: alice.id.clone(),
+            profile_id: alice.id.clone(),
+            provider: crate::im::ImProvider::Telegram,
+            name: "Alice TG".into(),
+            enabled: true,
+            workspace_root: dir.path().to_string_lossy().to_string(),
+            permission_profile: PermissionProfile::Sandbox,
+            require_mention_in_groups: true,
+            polling_enabled: false,
+            allowed_senders: vec![],
+            credentials: crate::im::ImCredentials {
+                bot_token: Some("goal_tok".into()),
+                api_base_url: Some(format!("http://{addr}")),
+                ..Default::default()
+            },
+            recent_chats: vec![],
+            generation: 1,
+            webhook_secret_path: "sec".into(),
+            created_at: 0,
+            updated_at: 0,
+        })
+        .unwrap();
+
+    // Negative RBAC: Bob cannot bind Alice's IM channel to his goal.
+    let err = dispatch(
+        &st,
+        &bob_id,
+        methods::GOAL_CREATE,
+        json!({
+            "title": "Unauthorized push",
+            "prompt": "Hi",
+            "delivery_channel_id": alice_ch.id,
+            "delivery_chat_id": "12345"
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code, -32003);
+
+    // Positive: Alice creates a goal targeting her Telegram channel and runs it
+    // (solo mode permits loopback mock delivery endpoint).
+    let solo_st = crate::AppState::new(
+        crate::ServerConfig::new(
+            "127.0.0.1:0".parse().unwrap(),
+            true,
+            dir.path().to_path_buf(),
+        ),
+        st.store.clone(),
+        Arc::new(crate::backend::StubTurnBackend::new()),
+    );
+    let created = dispatch(
+        &solo_st,
+        &alice_id,
+        methods::GOAL_CREATE,
+        json!({
+            "title": "Morning Digest",
+            "prompt": "Summarize today's notes",
+            "delivery_channel_id": alice_ch.id,
+            "delivery_chat_id": "88888"
+        }),
+    )
+    .await
+    .unwrap();
+    let goal: GoalRecord = serde_json::from_value(created["goal"].clone()).unwrap();
+    assert_eq!(goal.delivery_channel_id.as_deref(), Some("im_alice_tg"));
+    assert_eq!(goal.delivery_chat_id.as_deref(), Some("88888"));
+
+    let _ = run_goal_once(&solo_st, &goal.id, None).await.unwrap();
+    let msgs = delivered.lock().await.clone();
+    assert_eq!(msgs.len(), 1);
+    assert_eq!(msgs[0]["chat_id"], "88888");
+    assert!(msgs[0]["text"].as_str().unwrap().contains("Morning Digest"));
+    srv.abort();
+}
