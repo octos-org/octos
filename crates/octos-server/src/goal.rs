@@ -1012,7 +1012,14 @@ pub async fn handle_goal_update(
     p: GoalUpdateParams,
 ) -> Result<Value, RpcError> {
     let existing = load_goal(state, identity, &p.goal_id, true)?;
-    authorize_delivery_channel(state, identity, existing.delivery_channel_id.as_deref())?;
+    if let Some(existing_cid) = existing.delivery_channel_id.as_deref()
+        && let Some(existing_ch) = state.im.store.get(existing_cid)
+        && !crate::im::can_manage_channel(identity, &existing_ch)
+    {
+        return Err(RpcError::permission_denied(
+            "cannot modify goal bound to another user's IM channel",
+        ));
+    }
     let effective_delivery_channel = match &p.delivery_channel_id {
         Some(next_opt) => next_opt.as_deref(),
         None => existing.delivery_channel_id.as_deref(),
