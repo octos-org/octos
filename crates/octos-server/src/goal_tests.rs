@@ -70,6 +70,41 @@ fn mk_id(user: octos_ui_protocol::UserRecord) -> AuthIdentity {
 }
 
 #[tokio::test]
+async fn assistant_write_failure_does_not_advance_goal() {
+    let (dir, st) = mk_state();
+    let id = mk_id(
+        st.store
+            .create_user("owner@example.com", "Owner", UserRole::Admin)
+            .unwrap(),
+    );
+    let created = dispatch(
+        &st,
+        &id,
+        methods::GOAL_CREATE,
+        json!({"title":"Plan", "prompt":"Write a plan", "max_turns":1}),
+    )
+    .await
+    .unwrap();
+    let goal: GoalRecord = serde_json::from_value(created["goal"].clone()).unwrap();
+    crate::reject_assistant_inserts(dir.path());
+    let mut events = st.hub.subscribe_events();
+    let failed = run_goal_once(&st, &goal.id, None).await.unwrap();
+    assert_eq!(failed.status, GoalStatus::Failed);
+    assert_eq!(failed.turns_run, 0);
+    assert!(failed.last_error.unwrap().contains("save"));
+    let mut errors = 0;
+    while let Ok(event) = events.try_recv() {
+        match event.notification.method.as_str() {
+            events::TURN_COMPLETED => panic!("unsaved turn reported success"),
+            events::TURN_ERROR => errors += 1,
+            _ => {}
+        }
+    }
+    assert_eq!(errors, 1);
+    assert!(!st.hub.turn_state(&goal.session_id).await.running);
+}
+
+#[tokio::test]
 async fn goal_rpc_lifecycle_pause_resume_and_reaches_max_turns() {
     let (_dir, st) = mk_state();
     let id = mk_id(

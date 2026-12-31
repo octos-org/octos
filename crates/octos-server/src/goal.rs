@@ -596,16 +596,25 @@ async fn run_registered_goal_turn(
                 ..
             } => {
                 let text = if content.is_empty() { acc.clone() } else { content };
-                let _ = state.store.append_message(
-                    &sess.session_id,
-                    Some(turn_id),
-                    "assistant",
-                    &text,
-                    reasoning.as_deref(),
-                    &tool_calls,
-                    &[],
-                    usage.as_ref(),
-                );
+                if state
+                    .store
+                    .append_message(
+                        &sess.session_id,
+                        Some(turn_id),
+                        "assistant",
+                        &text,
+                        reasoning.as_deref(),
+                        &tool_calls,
+                        &[],
+                        usage.as_ref(),
+                    )
+                    .is_err()
+                {
+                    let message =
+                        state.report_unsaved_reply(&sess.session_id, turn_id, usage.as_ref());
+                    outcome = Some(Err(message.into()));
+                    break;
+                }
                 state.hub.emit_session_event(
                     &sess.session_id,
                     Some(turn_id),
