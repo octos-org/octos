@@ -509,6 +509,11 @@ pub fn parse_protocol(provider: &str) -> (Protocol, &'static str, &'static [&'st
             "https://api.scrokroad.com/v1",
             &["SCROKROAD_API_KEY"],
         ),
+        "anubisrouter" => (
+            Protocol::OpenAi,
+            "https://api.anubisrouter.com/v1",
+            &["ANUBIS_ROUTER_API_KEY"],
+        ),
         _ => (
             Protocol::OpenAi,
             "https://api.openai.com/v1",
@@ -533,6 +538,7 @@ pub fn is_dedicated_env_provider(provider: &str) -> bool {
             | "martllm"
             | "trustedrouter"
             | "scrokroad"
+            | "anubisrouter"
     )
 }
 
@@ -583,6 +589,7 @@ pub fn is_provider_default_url(provider: &str, base_url: &str) -> bool {
         "martllm" => trimmed.eq_ignore_ascii_case("https://api.martllm.com/v1"),
         "trustedrouter" => trimmed.eq_ignore_ascii_case("https://api.trustedrouter.com/v1"),
         "scrokroad" => trimmed.eq_ignore_ascii_case("https://api.scrokroad.com/v1"),
+        "anubisrouter" => trimmed.eq_ignore_ascii_case("https://api.anubisrouter.com/v1"),
         _ => false,
     }
 }
@@ -2669,6 +2676,12 @@ mod tests {
                 octos_llm::Protocol::OpenAi,
                 "https://api.scrokroad.com/v1",
                 "SCROKROAD_API_KEY",
+            ),
+            (
+                "anubisrouter",
+                octos_llm::Protocol::OpenAi,
+                "https://api.anubisrouter.com/v1",
+                "ANUBIS_ROUTER_API_KEY",
             ),
         ] {
             let (proto, url, keys) = parse_protocol(prov);
