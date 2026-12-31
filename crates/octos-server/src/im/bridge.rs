@@ -159,7 +159,7 @@ async fn run_telegram_poller(
             .bot_token
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .filter(|s| is_safe_telegram_token(s))
             .map(ToOwned::to_owned)
         else {
             break;
@@ -375,7 +375,7 @@ pub async fn dispatch_inbound_message(
         .await
         .map_err(|_| eyre!("IM bridge semaphore closed"))?;
 
-    let session_id = im_session_id(&cfg, &msg.chat_id);
+    let base_session_id = im_session_id(&cfg, &msg.chat_id);
     let session_title = format!(
         "[{}] {}",
         cfg.provider.display_label(),
@@ -386,16 +386,43 @@ pub async fn dispatch_inbound_message(
             .unwrap_or(&cfg.name)
     );
 
-    let (sess, created) = state.store.open_or_create_session(
-        Some(&session_id),
+    let (mut sess, mut created) = state.store.open_or_create_session(
+        Some(&base_session_id),
         &cfg.owner_user_id,
         &cfg.profile_id,
         &workspace_root,
         team_ws_id.as_deref(),
         Some(&session_title),
     )?;
-    if sess.owner_user_id != cfg.owner_user_id {
-        let reason = "IM session ownership mismatch";
+    if !created
+        && (sess.owner_user_id != cfg.owner_user_id
+            || !same_workspace_path(&sess.workspace_root, &workspace_root)
+            || sess.team_workspace_id != team_ws_id)
+    {
+        // Channel workspace or team-workspace scope changed since the original session was
+        // created (e.g. legacy default workspace or revoked team workspace). Never reuse the
+        // stale session or broadcast new turns under the old `team_workspace_id`.
+        let scoped_session_id = workspace_scoped_im_session_id(
+            &base_session_id,
+            &workspace_root,
+            team_ws_id.as_deref(),
+        );
+        let opened = state.store.open_or_create_session(
+            Some(&scoped_session_id),
+            &cfg.owner_user_id,
+            &cfg.profile_id,
+            &workspace_root,
+            team_ws_id.as_deref(),
+            Some(&session_title),
+        )?;
+        sess = opened.0;
+        created = opened.1;
+    }
+    if sess.owner_user_id != cfg.owner_user_id
+        || !same_workspace_path(&sess.workspace_root, &workspace_root)
+        || sess.team_workspace_id != team_ws_id
+    {
+        let reason = "IM session ownership or workspace scope mismatch";
         state.im.store.record_error(&cfg.id, reason.to_string());
         bail!("{reason}");
     }
@@ -707,6 +734,46 @@ async fn execute_im_turn(
     Ok(final_text.unwrap_or(acc))
 }
 
+fn same_workspace_path(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
+fn workspace_scoped_im_session_id(
+    base_session_id: &str,
+    workspace_root: &str,
+    team_workspace_id: Option<&str>,
+) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(workspace_root.as_bytes());
+    hasher.update([0u8]);
+    if let Some(tws) = team_workspace_id {
+        hasher.update(tws.as_bytes());
+    }
+    let hex = super::crypto::hex_lower(&hasher.finalize());
+    format!("{base_session_id}-{}", &hex[..10])
+}
+
+fn is_safe_path_segment(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
+fn is_safe_telegram_token(s: &str) -> bool {
+    !s.is_empty()
+        && !s
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || matches!(b, b'/' | b'\\' | b'?' | b'#'))
+}
+
 async fn build_safe_im_client(
     raw_base: &str,
     allow_private: bool,
@@ -903,7 +970,10 @@ async fn send_feishu_reply(
     for (idx, part) in chunk_text(reply, 3600).into_iter().enumerate() {
         let content_json = serde_json::to_string(&json!({ "text": part }))?;
         let resp = if idx == 0
-            && let Some(mid) = inbound.reply_to_message_id.as_deref()
+            && let Some(mid) = inbound
+                .reply_to_message_id
+                .as_deref()
+                .filter(|m| is_safe_path_segment(m))
         {
             client
                 .post(format!("{base}/open-apis/im/v1/messages/{mid}/reply"))
@@ -930,10 +1000,12 @@ async fn send_feishu_reply(
                 .map_err(|e| eyre!("Feishu reply request failed: {}", e.without_url()))?
         };
         let status = resp.status();
-        let val = read_json_bounded(resp).await.unwrap_or_default();
-        let code = val.get("code").and_then(Value::as_i64).unwrap_or(0);
-        if !status.is_success() || code != 0 {
-            bail!("Feishu reply failed (HTTP {status}, code={code})");
+        let val = read_json_bounded(resp)
+            .await
+            .map_err(|_| eyre!("Feishu reply failed with invalid response (HTTP {status})"))?;
+        let code = val.get("code").and_then(Value::as_i64);
+        if !status.is_success() || code != Some(0) {
+            bail!("Feishu reply failed (HTTP {status}, code={code:?})");
         }
     }
     Ok(())
@@ -998,8 +1070,9 @@ async fn send_telegram_reply(
         .credentials
         .bot_token
         .as_deref()
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| eyre!("Telegram `bot_token` is not configured"))?;
+        .map(str::trim)
+        .filter(|s| is_safe_telegram_token(s))
+        .ok_or_else(|| eyre!("Telegram `bot_token` is not configured or invalid"))?;
     let raw_base = telegram_api_base(cfg);
     let (client, base) = build_safe_im_client(&raw_base, allow_private, OUTBOUND_TIMEOUT).await?;
 
@@ -1104,10 +1177,12 @@ async fn send_wecom_reply(
             .await
             .map_err(|e| eyre!("WeCom message/send request failed: {}", e.without_url()))?;
         let status = resp.status();
-        let val = read_json_bounded(resp).await.unwrap_or_default();
-        let errcode = val.get("errcode").and_then(Value::as_i64).unwrap_or(0);
-        if !status.is_success() || errcode != 0 {
-            bail!("WeCom message/send failed (HTTP {status}, errcode={errcode})");
+        let val = read_json_bounded(resp).await.map_err(|_| {
+            eyre!("WeCom message/send failed with invalid response (HTTP {status})")
+        })?;
+        let errcode = val.get("errcode").and_then(Value::as_i64);
+        if !status.is_success() || errcode != Some(0) {
+            bail!("WeCom message/send failed (HTTP {status}, errcode={errcode:?})");
         }
     }
     Ok(())

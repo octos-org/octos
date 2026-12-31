@@ -300,8 +300,27 @@ pub async fn update_channel(
             "cannot modify another user's IM channel",
         ));
     }
+    let owner_identity = if existing.owner_user_id == identity.user.id {
+        identity.clone()
+    } else {
+        let Some(owner) = state
+            .store
+            .get_user(&existing.owner_user_id)
+            .map_err(|e| ImApiError::internal(e.to_string()))?
+        else {
+            return Err(ImApiError::forbidden(
+                "IM channel owner account no longer exists",
+            ));
+        };
+        AuthIdentity {
+            user: owner,
+            is_admin_token: false,
+            raw_token: None,
+        }
+    };
     if let Some(perm) = req.permission_profile {
         validate_permission(&state, &identity, perm)?;
+        validate_permission(&state, &owner_identity, perm)?;
     }
 
     let resolved_workspace_root = if let Some(ws) = req
@@ -310,24 +329,6 @@ pub async fn update_channel(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        let owner_identity = if existing.owner_user_id == identity.user.id {
-            identity.clone()
-        } else {
-            let Some(owner) = state
-                .store
-                .get_user(&existing.owner_user_id)
-                .map_err(|e| ImApiError::internal(e.to_string()))?
-            else {
-                return Err(ImApiError::forbidden(
-                    "IM channel owner account no longer exists",
-                ));
-            };
-            AuthIdentity {
-                user: owner,
-                is_admin_token: false,
-                raw_token: None,
-            }
-        };
         Some(resolve_im_workspace_root(&state, &owner_identity, Some(ws), false)?.0)
     } else {
         None
@@ -1401,9 +1402,13 @@ mod tests {
             .unwrap();
         assert_eq!(res.status(), StatusCode::OK);
 
-        // 4. SSRF api_base_url rejected on POST and PATCH in multi-user mode.
+        // 4. SSRF api_base_url rejected on POST and PATCH in multi-user mode (including
+        // obfuscated / multi-trailing-dot IPv4 forms).
         for bad_url in [
             "http://169.254.169.254/latest/meta-data",
+            "http://2852039166../",
+            "http://127.1../",
+            "http://0x7f000001../",
             "http://127.0.0.1:8080",
             "http://localhost:9000",
             "https://user:pass@open.feishu.cn",
@@ -1525,5 +1530,88 @@ mod tests {
             "unexpected SSRF error: {err_msg}"
         );
         assert!(!err_msg.contains("tg_secret_token_do_not_leak"));
+
+        // 7. Changing a channel's workspace_root never reuses a stale session bound to the old
+        // workspace (preventing revoked team workspace reuse and cross-tenant event leaks).
+        let alt_ws = alice_personal.join("project-b");
+        std::fs::create_dir_all(&alt_ws).unwrap();
+        state
+            .im
+            .store
+            .update(&cid, |cfg| {
+                cfg.workspace_root = alice_personal.to_string_lossy().to_string();
+            })
+            .unwrap();
+        let first = bridge::dispatch_inbound_message(
+            &state,
+            &cid,
+            InboundImMessage {
+                event_id: "evt_ws_1".to_string(),
+                chat_id: "shared-chat".to_string(),
+                chat_title: None,
+                sender_id: alice.id.clone(),
+                sender_name: Some("alice".to_string()),
+                text: "turn in ws 1".to_string(),
+                is_group: false,
+                mentioned_bot: true,
+                reply_to_message_id: None,
+                thread_ts: None,
+            },
+            false,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PATCH")
+                    .uri(format!("/api/im/channels/{cid}"))
+                    .header("cookie", &member_cookie)
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({ "workspace_root": alt_ws.to_string_lossy() }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+
+        let second = bridge::dispatch_inbound_message(
+            &state,
+            &cid,
+            InboundImMessage {
+                event_id: "evt_ws_2".to_string(),
+                chat_id: "shared-chat".to_string(),
+                chat_title: None,
+                sender_id: alice.id.clone(),
+                sender_name: Some("alice".to_string()),
+                text: "turn in ws 2".to_string(),
+                is_group: false,
+                mentioned_bot: true,
+                reply_to_message_id: None,
+                thread_ts: None,
+            },
+            false,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_ne!(
+            first.session_id, second.session_id,
+            "workspace change must open a scoped session instead of reusing stale workspace"
+        );
+        let second_sess = state
+            .store
+            .get_session(&second.session_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            std::fs::canonicalize(&second_sess.workspace_root).unwrap(),
+            std::fs::canonicalize(&alt_ws).unwrap()
+        );
     }
 }

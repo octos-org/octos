@@ -60,7 +60,7 @@ pub fn verify_slack_signature(
     let Ok(ts) = timestamp_header.trim().parse::<i64>() else {
         return false;
     };
-    if (now_unix_secs - ts).abs() > 300 {
+    if now_unix_secs.abs_diff(ts) > 300 {
         return false;
     }
     let mut base = Vec::with_capacity(timestamp_header.len() + raw_body.len() + 4);
