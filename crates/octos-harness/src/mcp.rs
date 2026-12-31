@@ -320,7 +320,7 @@ impl McpManager {
     }
 
     /// True if `local_name` is a connected MCP tool marked read-only (never destructive).
-    pub(crate) fn is_read_only(&self, local_name: &str) -> bool {
+    pub fn is_read_only(&self, local_name: &str) -> bool {
         self.tools
             .get(local_name)
             .is_some_and(|tool| tool.read_only && tool.remote_name != "workflow_driver")

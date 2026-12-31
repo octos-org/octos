@@ -3,7 +3,7 @@
 //! Bridges browser pure-Rust WASM AEC3 (`sonora_wasm.wasm`) microphone streams directly
 //! to OASP WebSocket `qwen3-asr` -> live Octos Agent turn (with tools & session history)
 //! -> sentence-by-sentence streaming OASP WebSocket `qwen3-tts` (including cloned voices),
-//! with instant barge-in cancellation (`task.cancel`) and interrupted-turn truncation.
+//! with a serial input queue and the same turn lifetime as ordinary OUP conversations.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -14,9 +14,7 @@ use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
 use base64::Engine as _;
 use futures::{SinkExt as _, StreamExt as _};
-use octos_ui_protocol::{
-    ApprovalDecision, McpTransport, PermissionProfile, RpcError, SessionSummary, events,
-};
+use octos_ui_protocol::{ApprovalDecision, GroundingMode, TurnStartParams, events};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -33,15 +31,14 @@ use crate::media_proxy::{
 use crate::media_store::{encode_wav, wav_duration_sec};
 
 const MAX_VOICE_WS_FRAME_BYTES: usize = 16 * 1024 * 1024;
-const MAX_UTTERANCE_PCM_BYTES: usize = 16_000 * 2 * 60; // 60s @ 16 kHz PCM16 mono
+const MAX_UTTERANCE_SECONDS: usize = 60;
 const VOICE_WS_PING_INTERVAL: Duration = Duration::from_secs(25);
 const FIRST_CLAUSE_MIN_CHARS: usize = 14;
 const REGULAR_CLAUSE_MIN_CHARS: usize = 24;
 const UNIFIED_VOICE_SESSION_TITLE: &str = "Octo 实时语音笔记";
 
-/// Deterministic unified session ID per user so all live voice calls accumulate
-/// in a single Notebook session instead of spawning one session per call.
-pub(crate) fn unified_voice_session_id(user_id: &str) -> String {
+/// Only used to find pre-migration conversations within their original workspace.
+pub(crate) fn legacy_voice_session_id(user_id: &str) -> String {
     let sanitized: String = user_id
         .trim()
         .chars()
@@ -58,12 +55,11 @@ pub(crate) fn unified_voice_session_id(user_id: &str) -> String {
 #[derive(Debug, Clone)]
 struct VoiceSessionConfig {
     session_id: String,
-    workspace_root: Option<String>,
+    workspace_root: String,
     voice: String,
     language: Option<String>,
     sample_rate: u32,
     web_search: bool,
-    permission_profile: PermissionProfile,
 }
 
 #[derive(Debug, Deserialize)]
@@ -80,141 +76,33 @@ struct VoiceConfigPayload {
     sample_rate: Option<u32>,
     #[serde(default)]
     web_search: Option<bool>,
-    #[serde(default)]
-    permission_profile: Option<PermissionProfile>,
 }
 
-// Resolve again on every turn. A prior voice.ready is not a write grant.
-fn voice_workspace(
-    state: &AppState,
-    identity: &AuthIdentity,
-    requested: Option<&str>,
-) -> Result<(String, Option<String>), RpcError> {
-    if state.config.solo_mode || identity.is_admin() {
-        return Ok((
-            requested.map(str::to_owned).unwrap_or_else(|| {
-                state
-                    .config
-                    .default_workspace
-                    .to_string_lossy()
-                    .into_owned()
-            }),
-            None,
-        ));
-    }
-    let (root, team) =
-        crate::rpc::resolve_non_admin_workspace_root(state, identity, requested, true)?;
-    if let Some(id) = team.as_deref() {
-        let grant = state
-            .store
-            .effective_grant_for_user(identity.team_actor(), id)
-            .map_err(crate::rpc::map_team_err)?;
-        if !grant.is_some_and(|g| g.seat.can_write()) {
-            return Err(RpcError::permission_denied(
-                "workspace write access required",
-            ));
-        }
-    }
-    Ok((root, team))
-}
+// Restrict discovery and execution together. A broad suffix match would
+// also accept, for example, an office action named "export__web_fetch".
+const WEB_READS: &[&str] = &["web_search", "web_fetch"];
+const MCP_WEB_READS: &[&str] = &["web_search", "web_fetch", "deep_search"];
 
-fn authorize_voice_session(
-    state: &AppState,
-    identity: &AuthIdentity,
-    session: &mut SessionSummary,
-) -> Result<(), RpcError> {
-    crate::rpc::authorize_session_write(state, identity, session)?;
-    // Also check sessions created before voice enforced workspace scoping.
-    if !state.config.solo_mode && !identity.is_admin() {
-        let (root, team) = crate::rpc::resolve_non_admin_workspace_root(
-            state,
-            identity,
-            Some(&session.workspace_root),
-            false,
-        )?;
-        if team != session.team_workspace_id || session.workspace_root.trim().is_empty() {
-            return Err(RpcError::permission_denied("invalid session workspace"));
-        }
-        // Use the validated canonical path for this turn, without rewriting the record.
-        session.workspace_root = root;
-    }
-    Ok(())
-}
-
-// Older default notebooks could point at the server workspace. Keep them intact
-// and start a separate notebook for implicit requests only.
-fn initial_voice_session_id(state: &AppState, identity: &AuthIdentity) -> String {
-    let id = unified_voice_session_id(&identity.user.id);
-    if !state.config.solo_mode
-        && !identity.is_admin()
-        && let Ok(Some(mut old)) = state.store.get_session(&id)
-        && old.owner_user_id == identity.user.id
-        && old.team_workspace_id.is_none()
-        && std::path::Path::new(&old.workspace_root) == state.config.default_workspace
-        && authorize_voice_session(state, identity, &mut old).is_err()
-    {
-        return id.replacen("voice-notebook-", "voice-private-", 1);
-    }
-    id
-}
-
-fn voice_target(
-    state: &AppState,
-    identity: &AuthIdentity,
-    cfg: &VoiceSessionConfig,
-) -> Result<(String, Option<String>), RpcError> {
-    octos_store::validate_session_id(&cfg.session_id)
-        .map_err(|_| RpcError::invalid_params("invalid session id"))?;
-    if let Some(mut session) = state
-        .store
-        .get_session(&cfg.session_id)
-        .map_err(crate::rpc::map_store_err)?
-    {
-        authorize_voice_session(state, identity, &mut session)?;
-        return Ok((session.workspace_root, session.team_workspace_id));
-    }
-    voice_workspace(state, identity, cfg.workspace_root.as_deref())
-}
-
-fn open_voice_session(
-    state: &AppState,
-    identity: &AuthIdentity,
-    cfg: &VoiceSessionConfig,
-) -> Result<(SessionSummary, bool), RpcError> {
-    let (root, team) = voice_target(state, identity, cfg)?;
-    let (mut session, created) = state
-        .store
-        .open_or_create_session(
-            Some(&cfg.session_id),
-            &identity.user.id,
-            &identity.user.id,
-            &root,
-            team.as_deref(),
-            Some(UNIFIED_VOICE_SESSION_TITLE),
+fn is_web_search_connector_name(name: &str) -> bool {
+    name.split(['-', '_']).any(|part| {
+        matches!(
+            part.to_ascii_lowercase().as_str(),
+            "search" | "tavily" | "brave" | "exa"
         )
-        .map_err(crate::rpc::map_store_err)?;
-    // A concurrent open can return a different session than the preflight saw.
-    authorize_voice_session(state, identity, &mut session)?;
-    Ok((session, created))
+    }) || matches!(
+        name.to_ascii_lowercase().as_str(),
+        "web-tools" | "web_tools"
+    )
 }
 
-/// Read-only web search/fetch tools permitted during a live voice call when the
-/// user enables the Web Search toggle. Never approves shell, file-write, or browser mutation tools.
-pub(crate) fn is_voice_web_read_tool(tool_name: &str) -> bool {
-    if matches!(tool_name, "web_search" | "web_fetch") {
-        return true;
-    }
-    if let Some(rest) = tool_name.strip_prefix("mcp__") {
-        return rest.ends_with("__web_search")
-            || rest.ends_with("__web_fetch")
-            || rest.ends_with("__deep_search");
-    }
-    false
-}
-
-fn voice_mcp_allowed(web_search: bool, privileged: bool, transport: &McpTransport) -> bool {
-    // Connector names do not establish whether a tool can access the web.
-    web_search && (privileged || !matches!(transport, McpTransport::Stdio { .. }))
+fn is_voice_web_read_tool(name: &str) -> bool {
+    WEB_READS.contains(&name)
+        || name
+            .strip_prefix("mcp__")
+            .and_then(|s| s.split_once("__"))
+            .is_some_and(|(server, op)| {
+                is_web_search_connector_name(server) && MCP_WEB_READS.contains(&op)
+            })
 }
 
 /// Incremental sentence splitter that strips Markdown formatting and flushes
@@ -377,6 +265,190 @@ pub async fn voice_ws(
     ws.on_upgrade(move |socket| handle_voice_ws(socket, state, identity))
 }
 
+/// The ordinary turn pump owns message persistence, approvals, and the session slot.
+/// Only the speech-specific projection is forwarded to the websocket.
+pub(crate) struct VoiceTurn {
+    pub handle: TurnHandle,
+    web_search: bool,
+    heard: Option<usize>,
+    tx: mpsc::Sender<SpeechEvent>,
+}
+
+enum SpeechEvent {
+    Text(String),
+    Rewind(usize),
+    Tool(String, &'static str),
+    Generated(String),
+    Failed(String),
+}
+
+impl VoiceTurn {
+    pub fn configure(&self, req: &mut TurnRequest, handle: &mut TurnHandle) {
+        req.allow_user_questions = false;
+        req.allow_saved_approval_scopes = false;
+        req.approval_scopes.clear();
+        req.allow_web_tools = self.web_search;
+        req.effort = Some("off".into());
+        let allow_mcp = self.web_search
+            && req.permission_profile != octos_ui_protocol::PermissionProfile::ReadOnly;
+        req.mcp_connectors
+            .retain(|c| allow_mcp && c.enabled && is_web_search_connector_name(&c.name));
+        let mut tools = vec!["memory_search".to_owned(), "memory_load".to_owned()];
+        if self.web_search {
+            tools.extend(WEB_READS.iter().map(|name| (*name).to_owned()));
+            for connector in &req.mcp_connectors {
+                tools.extend(
+                    MCP_WEB_READS
+                        .iter()
+                        .map(|op| format!("mcp__{}__{op}", connector.name)),
+                );
+            }
+        }
+        handle.tool_allowlist = Some(tools.into());
+        let transcript = &req.input;
+        // Concise voice guidance keeps replies natural, spoken, and punchy without polluting stored transcript.
+        let retrieval = if self.web_search {
+            "如需实时信息，使用可用的只读搜索或网页读取工具。取得足够信息后直接回答。如果搜索不可用，说明限制。"
+        } else {
+            "联网搜索已关闭，请根据已有知识和记忆回答。如需实时信息，请提醒用户开启联网搜索。"
+        };
+        let spoken_input = format!(
+            "[实时语音通话。用简洁自然的口语回答，避免表格和 Markdown 格式。{retrieval}]\n\n{transcript}"
+        );
+
+        req.input = match self.heard {
+            Some(n) => format!(
+                "[用户打断了上一次语音回复，只完整播放了前 {n} 个语音片段。不要假定用户已经听完整段文字。]\n{spoken_input}"
+            ),
+            None => spoken_input,
+        };
+    }
+
+    pub fn approval(&self, name: &str) -> ApprovalDecision {
+        if self.web_search && is_voice_web_read_tool(name) {
+            ApprovalDecision::AllowOnce
+        } else {
+            ApprovalDecision::Deny
+        }
+    }
+
+    async fn send(&self, ev: SpeechEvent) {
+        tokio::select! {
+            _ = self.handle.cancelled() => {}
+            sent = self.tx.send(ev) => if sent.is_err() { self.handle.cancel(); }
+        }
+    }
+
+    pub async fn forward(&self, event: &TurnEvent) {
+        let ev = match event {
+            TurnEvent::MessageDelta { delta } => SpeechEvent::Text(delta.clone()),
+            TurnEvent::DraftReset { text_bytes, .. } => SpeechEvent::Rewind(*text_bytes),
+            TurnEvent::ToolStarted { name, .. } => SpeechEvent::Tool(name.clone(), "running"),
+            TurnEvent::ToolCompleted { name, is_error, .. } => {
+                SpeechEvent::Tool(name.clone(), if *is_error { "error" } else { "done" })
+            }
+            TurnEvent::Error { message, .. } => SpeechEvent::Failed(message.clone()),
+            _ => return,
+        };
+        self.send(ev).await;
+    }
+
+    pub async fn generated(&self, text: &str, saved: eyre::Result<()>) {
+        self.send(match saved {
+            Ok(()) => SpeechEvent::Generated(text.to_owned()),
+            Err(err) => SpeechEvent::Failed(err.to_string()),
+        })
+        .await;
+    }
+}
+
+impl VoiceSessionConfig {
+    fn update(
+        &mut self,
+        state: &AppState,
+        identity: &AuthIdentity,
+        patch: VoiceConfigPayload,
+    ) -> Result<(), String> {
+        if self.session_id.is_empty() {
+            let (root, team) = crate::rpc::resolve_session_workspace(
+                state,
+                identity,
+                patch.workspace_root.as_deref(),
+                None,
+            )
+            .map_err(|e| e.message)?;
+            // Check team write seat before creating any voice session row.
+            if !state.config.solo_mode
+                && !identity.is_admin()
+                && let Some(id) = team.as_deref()
+            {
+                let grant = state
+                    .store
+                    .effective_grant_for_user(identity.team_actor(), id)
+                    .map_err(|e| crate::rpc::map_team_err(e).message)?;
+                if !grant.is_some_and(|g| g.seat.can_write()) {
+                    return Err("workspace write access required".into());
+                }
+            }
+            let user = &identity.user.id;
+            let session = state
+                .store
+                .open_voice_session(
+                    user,
+                    &root,
+                    team.as_deref(),
+                    &legacy_voice_session_id(user),
+                    UNIFIED_VOICE_SESSION_TITLE,
+                )
+                .map_err(|e| e.to_string())?;
+            crate::rpc::authorize_session_write(state, identity, &session)
+                .map_err(|e| e.message)?;
+            self.session_id = session.session_id;
+            self.workspace_root = session.workspace_root;
+        } else if patch
+            .workspace_root
+            .as_deref()
+            .is_some_and(|root| root != self.workspace_root)
+        {
+            return Err("Switching workspaces requires a new voice call".into());
+        }
+        if patch
+            .session_id
+            .as_deref()
+            .is_some_and(|sid| sid != self.session_id)
+        {
+            return Err("The voice session belongs to a different workspace".into());
+        }
+        if let Some(voice) = patch.voice.filter(|v| !v.trim().is_empty()) {
+            self.voice = voice.trim().to_owned();
+        }
+        if let Some(lang) = patch.language {
+            self.language = Some(lang.trim().to_owned()).filter(|l| !l.is_empty() && l != "auto");
+        }
+        if let Some(sr) = patch.sample_rate {
+            self.sample_rate = sr.clamp(8_000, 48_000);
+        }
+        if let Some(enabled) = patch.web_search {
+            self.web_search = enabled;
+        }
+        Ok(())
+    }
+}
+
+struct VoiceInput {
+    handle: TurnHandle,
+    request_id: Option<u64>,
+    cfg: VoiceSessionConfig,
+    pcm: Vec<u8>,
+    text: Option<String>,
+    heard: Option<usize>,
+}
+
+enum Command {
+    Speak(Box<VoiceInput>),
+    Interrupted(Option<u64>),
+}
+
 async fn handle_voice_ws(socket: WebSocket, state: Arc<AppState>, identity: AuthIdentity) {
     let (mut ws_tx, mut ws_rx) = socket.split();
     let (out_tx, mut out_rx) = mpsc::channel::<Value>(64);
@@ -403,22 +475,61 @@ async fn handle_voice_ws(socket: WebSocket, state: Arc<AppState>, identity: Auth
     });
 
     let mut cfg = VoiceSessionConfig {
-        session_id: initial_voice_session_id(&state, &identity),
-        workspace_root: None,
-        voice: "vivian".to_string(),
-        language: Some("zh".to_string()),
+        session_id: String::new(),
+        workspace_root: String::new(),
+        voice: "vivian".into(),
+        language: Some("zh".into()),
         sample_rate: 16_000,
         web_search: true,
-        permission_profile: PermissionProfile::Sandbox,
     };
-
-    let mut utterance_pcm: Vec<u8> = Vec::with_capacity(16_000 * 2 * 4);
-    let mut active_turn_cancel: Option<CancellationToken> = None;
+    // One consumer per socket. The reader keeps accepting PCM while the current
+    // turn is being cancelled. An interrupt acknowledgment is ordered after it.
+    let (jobs, mut queue) = mpsc::channel::<Command>(4);
+    let worker_tx = out_tx.clone();
     let mut shutdown_rx = state.shutdown_tx.as_ref().map(|tx| tx.subscribe());
+    let worker_state = state.clone();
+    let worker_identity = identity.clone();
+    let worker = tokio::spawn(async move {
+        let mut interrupted = false;
+        while let Some(cmd) = queue.recv().await {
+            let id = match cmd {
+                Command::Speak(input) => {
+                    let id = input.request_id;
+                    let cancel = input.handle.cancel_token();
+                    if !cancel.is_cancelled() {
+                        run_voice_turn(&worker_state, &worker_identity, *input, &worker_tx).await;
+                    }
+                    // A Notebook interrupt cancels the shared handle directly.
+                    // Report it even if no barge-in arrived on this socket.
+                    interrupted = cancel.is_cancelled();
+                    if !interrupted {
+                        continue;
+                    }
+                    id
+                }
+                // Playback may outlive generation. In that case the request
+                // already returned normally, but its audio still needs an ack.
+                Command::Interrupted(id) if !interrupted => id,
+                Command::Interrupted(_) => continue,
+            };
+            if worker_tx
+                .send(json!({"type":"voice.interrupted", "request_id": id}))
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
 
+    let mut pcm = Vec::new();
+    let mut overflow = false;
+    let mut active: Option<(Option<u64>, TurnHandle)> = None;
+    let mut heard = None;
     loop {
         let next_frame = tokio::select! {
             frame = ws_rx.next() => frame,
+            _ = out_tx.closed() => break,
             changed = async {
                 match shutdown_rx.as_mut() {
                     Some(rx) => rx.changed().await,
@@ -441,122 +552,102 @@ async fn handle_voice_ws(socket: WebSocket, state: Arc<AppState>, identity: Auth
 
         match msg {
             AxumWsMessage::Binary(bytes) => {
-                let remaining = MAX_UTTERANCE_PCM_BYTES.saturating_sub(utterance_pcm.len());
-                if remaining > 0 {
-                    let take = bytes.len().min(remaining);
-                    utterance_pcm.extend_from_slice(&bytes[..take]);
+                let capacity = cfg.sample_rate as usize * 2 * MAX_UTTERANCE_SECONDS;
+                if pcm.len() + bytes.len() > capacity {
+                    overflow = true;
+                    pcm.clear();
+                } else if !overflow {
+                    pcm.extend_from_slice(&bytes);
                 }
             }
             AxumWsMessage::Text(raw) => {
-                let Ok(val) = serde_json::from_str::<Value>(raw.as_ref()) else {
+                let Ok(val) = serde_json::from_str::<Value>(&raw) else {
                     let _ = out_tx
-                        .send(json!({ "type": "voice.error", "error": "invalid JSON frame" }))
+                        .send(json!({"type":"voice.error","error":"invalid JSON frame"}))
                         .await;
                     continue;
                 };
-                let kind = val.get("type").and_then(Value::as_str).unwrap_or("");
-                match kind {
+                let id = val.get("request_id").and_then(Value::as_u64);
+                match val.get("type").and_then(Value::as_str).unwrap_or("") {
                     "voice.config" => {
-                        let Ok(patch) = serde_json::from_value::<VoiceConfigPayload>(val) else {
-                            let _ = out_tx.send(json!({"type":"voice.error","error":"invalid voice configuration"})).await;
+                        let result = serde_json::from_value::<VoiceConfigPayload>(val)
+                            .map_err(|err| err.to_string())
+                            .and_then(|patch| cfg.update(&state, &identity, patch));
+                        if let Err(error) = result {
+                            let _ = out_tx
+                                .send(json!({"type":"voice.error", "error":error, "fatal":true}))
+                                .await;
                             break;
-                        };
-                        {
-                            if let Some(sid) = patch
-                                .session_id
-                                .as_deref()
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                            {
-                                cfg.session_id = sid.to_string();
-                            }
-                            if let Some(ws_root) = patch
-                                .workspace_root
-                                .as_deref()
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                            {
-                                cfg.workspace_root = Some(ws_root.to_string());
-                            }
-                            if let Some(voice) = patch
-                                .voice
-                                .as_deref()
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                            {
-                                cfg.voice = voice.to_string();
-                            }
-                            if let Some(lang) = patch.language {
-                                let trimmed = lang.trim();
-                                cfg.language = (!trimmed.is_empty() && trimmed != "auto")
-                                    .then(|| trimmed.to_string());
-                            }
-                            if let Some(sr) = patch.sample_rate {
-                                cfg.sample_rate = sr.clamp(8_000, 48_000);
-                            }
-                            if let Some(ws_enabled) = patch.web_search {
-                                cfg.web_search = ws_enabled;
-                            }
-                            if let Some(perm) = patch.permission_profile
-                                && (perm != PermissionProfile::Full
-                                    || state.config.solo_mode
-                                    || identity.is_admin())
-                            {
-                                cfg.permission_profile = perm;
-                            }
                         }
-                        let Ok((root, _)) = voice_target(&state, &identity, &cfg) else {
-                            let _ = out_tx.send(json!({"type":"voice.error","error":"voice session unavailable"})).await;
-                            break;
-                        };
                         let _ = out_tx
                             .send(json!({
-                                "type": "voice.ready",
-                                "session_id": cfg.session_id,
-                                "workspace_root": root,
-                                "voice": cfg.voice,
-                                "language": cfg.language.as_deref().unwrap_or("auto"),
-                                "sample_rate": cfg.sample_rate,
-                                "web_search": cfg.web_search,
+                                "type":"voice.ready", "session_id":cfg.session_id,
+                                "workspace_root":cfg.workspace_root, "voice":cfg.voice,
+                                "language":cfg.language.as_deref().unwrap_or("auto"),
+                                "sample_rate":cfg.sample_rate, "web_search":cfg.web_search,
                             }))
                             .await;
                     }
                     "voice.barge_in" => {
-                        if let Some(cancel) = active_turn_cancel.take() {
-                            cancel.cancel();
+                        // A late interrupt for a previous request must never
+                        // cancel the current turn on this socket.
+                        if active.as_ref().is_none_or(|(current, _)| *current != id) {
+                            continue;
                         }
-                        let _ = out_tx.send(json!({ "type": "voice.interrupted" })).await;
+                        if let Some((_, turn)) = active.take() {
+                            turn.cancel();
+                            heard = val
+                                .get("played_chunks")
+                                .and_then(Value::as_u64)
+                                .map(|n| n as usize);
+                        }
+                        if jobs.send(Command::Interrupted(id)).await.is_err() {
+                            break;
+                        }
                     }
                     "voice.reset_audio" => {
-                        utterance_pcm.clear();
+                        pcm.clear();
+                        overflow = false;
                     }
                     "voice.commit" => {
-                        let direct_text = val
+                        let text = val
                             .get("text")
                             .and_then(Value::as_str)
                             .map(str::trim)
                             .filter(|s| !s.is_empty())
-                            .map(str::to_string);
-                        let pcm = std::mem::take(&mut utterance_pcm);
-                        if direct_text.is_none() && pcm.len() < 1600 {
+                            .map(str::to_owned);
+                        let audio = std::mem::take(&mut pcm);
+                        let too_long = std::mem::take(&mut overflow);
+                        if cfg.session_id.is_empty() || (too_long && text.is_none()) {
+                            let error = if cfg.session_id.is_empty() {
+                                "Configure a voice session first"
+                            } else {
+                                "Speech exceeded the utterance limit. Please send a shorter segment."
+                            };
                             let _ = out_tx
-                                .send(json!({ "type": "voice.state", "state": "listening" }))
+                                .send(json!({"type":"voice.error","request_id":id,"error":error}))
                                 .await;
                             continue;
                         }
-                        if let Some(prev) = active_turn_cancel.take() {
-                            prev.cancel();
+                        if text.is_none() && audio.len() < 1600 {
+                            let _ = out_tx.send(json!({"type":"voice.state","request_id":id,"state":"listening"})).await;
+                            continue;
                         }
-                        let turn_cancel = CancellationToken::new();
-                        active_turn_cancel = Some(turn_cancel.clone());
-                        let st = state.clone();
-                        let id = identity.clone();
-                        let turn_cfg = cfg.clone();
-                        let tx = out_tx.clone();
-                        tokio::spawn(async move {
-                            run_voice_turn(st, id, turn_cfg, pcm, direct_text, turn_cancel, tx)
-                                .await;
-                        });
+                        let handle = TurnHandle::new(format!("trn_{}", Uuid::now_v7().simple()));
+                        if let Some((_, old)) = active.replace((id, handle.clone())) {
+                            old.cancel();
+                        }
+                        let input = VoiceInput {
+                            handle,
+                            request_id: id,
+                            cfg: cfg.clone(),
+                            pcm: audio,
+                            text,
+                            heard: heard.take(),
+                        };
+                        if jobs.send(Command::Speak(Box::new(input))).await.is_err() {
+                            break;
+                        }
                     }
                     _ => {}
                 }
@@ -566,531 +657,312 @@ async fn handle_voice_ws(socket: WebSocket, state: Arc<AppState>, identity: Auth
         }
     }
 
-    if let Some(cancel) = active_turn_cancel.take() {
-        cancel.cancel();
+    if let Some((_, turn)) = active {
+        turn.cancel();
     }
+    drop(jobs);
     drop(out_tx);
+    let _ = worker.await;
     let _ = writer.await;
 }
 
-async fn run_voice_turn(
-    state: Arc<AppState>,
-    identity: AuthIdentity,
-    cfg: VoiceSessionConfig,
-    pcm16_bytes: Vec<u8>,
-    direct_text: Option<String>,
+#[derive(Clone)]
+struct VoiceOutput {
+    tx: mpsc::Sender<Value>,
+    turn_id: String,
+    request_id: Option<u64>,
+}
+
+impl VoiceOutput {
+    async fn send(&self, mut frame: Value) {
+        frame["request_id"] = json!(self.request_id);
+        frame["turn_id"] = json!(self.turn_id);
+        let _ = self.tx.send(frame).await;
+    }
+
+    async fn error(&self, error: &str) {
+        self.send(json!({"type":"voice.error", "error":error}))
+            .await;
+    }
+}
+
+struct SpeechQueue {
+    sentences: mpsc::Sender<String>,
     cancel: CancellationToken,
-    out_tx: mpsc::Sender<Value>,
+    task: tokio::task::JoinHandle<Result<(), String>>,
+}
+
+impl SpeechQueue {
+    fn start(
+        state: &AppState,
+        cfg: &VoiceSessionConfig,
+        output: VoiceOutput,
+        handle: &TurnHandle,
+    ) -> Self {
+        let (sentences, mut rx) = mpsc::channel::<String>(32);
+        let cancel = handle.cancel_token().child_token();
+        let stop = cancel.clone();
+        let data = state.store.data_dir().to_path_buf();
+        let voice = cfg.voice.clone();
+        let language = cfg.language.clone();
+        // Open while the model is generating the first clause.
+        let task = tokio::spawn(async move {
+            let ep = MediaEndpoints::from_env();
+            let base = ep.tts_url.ok_or("Speech synthesis is not configured")?;
+            let mut conn = tokio::select! {
+                _ = stop.cancelled() => return Ok(()),
+                opened = OaspWsSession::connect(&base, ep.api_key.as_deref()) =>
+                    opened.map_err(|err| err.message)?,
+            };
+            let mut seq = 0;
+            loop {
+                let sentence = tokio::select! {
+                    _ = stop.cancelled() => break,
+                    next = rx.recv() => match next {
+                        Some(sentence) => sentence,
+                        None => break,
+                    },
+                };
+                let result = synthesize_turn_wav_on_ws(
+                    &mut conn,
+                    &data,
+                    &voice,
+                    &sentence,
+                    language.as_deref(),
+                    stop.clone(),
+                )
+                .await;
+                if stop.is_cancelled() {
+                    break;
+                }
+                let wav = result.map_err(|err| err.message)?;
+                let duration = wav_duration_sec(&wav).unwrap_or(0.0);
+                let audio = base64::engine::general_purpose::STANDARD.encode(wav);
+                let frame = json!({
+                    "type":"voice.audio", "seq":seq, "text":sentence,
+                    "duration_sec":duration, "sample_rate":24000, "audio_base64":audio,
+                });
+                tokio::select! {
+                    _ = stop.cancelled() => break,
+                    _ = output.send(frame) => seq += 1,
+                }
+            }
+            conn.close().await;
+            Ok(())
+        });
+        Self {
+            sentences,
+            cancel,
+            task,
+        }
+    }
+
+    async fn enqueue(&self, sentences: Vec<String>) {
+        for sentence in sentences {
+            tokio::select! {
+                _ = self.cancel.cancelled() => return,
+                sent = self.sentences.send(sentence) => if sent.is_err() { return; },
+            }
+        }
+    }
+
+    async fn finish(self) -> Result<(), String> {
+        drop(self.sentences);
+        self.task.await.map_err(|err| err.to_string())?
+    }
+}
+
+async fn run_voice_turn(
+    state: &Arc<AppState>,
+    identity: &AuthIdentity,
+    input: VoiceInput,
+    out_tx: &mpsc::Sender<Value>,
 ) {
-    // 1. Transcribe captured PCM16 via OASP WS qwen3-asr (or use direct text).
-    let (transcript, asr_ms, duration_sec) = if let Some(text) = direct_text {
+    let VoiceInput {
+        handle,
+        request_id,
+        cfg,
+        pcm,
+        text,
+        heard,
+    } = input;
+    let output = VoiceOutput {
+        tx: out_tx.clone(),
+        turn_id: handle.turn_id.clone(),
+        request_id,
+    };
+    let (transcript, asr_ms, duration) = if let Some(text) = text {
         (text, 0.0, None)
     } else {
-        let _ = out_tx
-            .send(json!({ "type": "voice.state", "state": "transcribing" }))
+        output
+            .send(json!({"type":"voice.state","state":"transcribing"}))
             .await;
-        let wav = encode_wav(&pcm16_bytes, cfg.sample_rate, 1, 16);
-        match transcribe_wav_on_oasp(&wav, cfg.language.as_deref(), cancel.clone()).await {
+        let wav = encode_wav(&pcm, cfg.sample_rate, 1, 16);
+        match transcribe_wav_on_oasp(&wav, cfg.language.as_deref(), handle.cancel_token()).await {
             Ok(tr) => (
                 tr.text.trim().to_string(),
                 tr.wall_ms.unwrap_or(0.0),
                 Some(tr.duration_sec),
             ),
             Err(err) => {
-                if !cancel.is_cancelled() {
-                    let _ = out_tx
-                        .send(json!({ "type": "voice.error", "error": err.message }))
-                        .await;
+                if !handle.is_cancelled() {
+                    output.error(&err.message).await;
                 }
                 return;
             }
         }
     };
-
-    if cancel.is_cancelled() {
+    if handle.is_cancelled() {
         return;
     }
     if transcript.is_empty() {
-        let _ = out_tx
-            .send(json!({ "type": "voice.state", "state": "listening" }))
+        output
+            .send(json!({"type":"voice.state","state":"listening"}))
             .await;
         return;
     }
 
-    // 2. Ensure the unified voice Octos session exists BEFORE emitting `voice.transcript`
-    // so immediate client Notebook sync never races session creation.
-    let Ok((sess, created)) = open_voice_session(&state, &identity, &cfg) else {
-        let _ = out_tx
-            .send(json!({"type":"voice.error","error":"voice session unavailable"}))
-            .await;
-        return;
+    let (tx, mut stream) = mpsc::channel(128);
+    let params = TurnStartParams {
+        session_id: cfg.session_id.clone(),
+        input: transcript.clone(),
+        media: Vec::new(),
+        permission_profile: None,
+        model: None,
+        effort: None,
+        grounding_mode: Some(GroundingMode::Open),
+        source_ids: None,
     };
-    if created && sess.permission_profile != cfg.permission_profile {
-        let _ = state
-            .store
-            .update_session_permission(&sess.session_id, cfg.permission_profile);
-    }
-
-    let _ = out_tx
-        .send(json!({
-            "type": "voice.transcript",
-            "text": transcript,
-            "asr_ms": asr_ms,
-            "duration_sec": duration_sec,
-            "session_id": sess.session_id,
-        }))
-        .await;
-
-    let turn_id = format!("trn_{}", Uuid::now_v7().simple());
-    let slot_handle = TurnHandle::new(turn_id.clone());
-    if let Err(conflict) = state
-        .hub
-        .register_turn(
-            &sess.session_id,
-            &sess.owner_user_id,
-            sess.team_workspace_id.clone(),
-            slot_handle.clone(),
-        )
-        .await
-    {
-        let _ = out_tx
-            .send(json!({ "type": "voice.error", "error": conflict }))
-            .await;
+    let voice = VoiceTurn {
+        handle: handle.clone(),
+        web_search: cfg.web_search,
+        heard,
+        tx,
+    };
+    if let Err(err) = crate::rpc::turn::start_turn(state, identity, params, Some(voice)).await {
+        if !handle.is_cancelled() {
+            output.error(&err.message).await;
+        }
         return;
     }
-
-    let _ = out_tx
+    // Only admitted turns enter the transcript. Session history is written by the shared pump.
+    output
         .send(json!({
-            "type": "voice.state",
-            "state": "thinking",
-            "session_id": sess.session_id,
-            "turn_id": turn_id,
+            "type":"voice.transcript","session_id":cfg.session_id,"text":transcript,
+            "asr_ms":asr_ms,"duration_sec":duration,
         }))
         .await;
-
-    let res = execute_voice_agent_turn(
-        &state,
-        &identity,
-        &cfg,
-        &sess,
-        &turn_id,
-        &slot_handle,
-        &transcript,
-        cancel.clone(),
-        &out_tx,
-    )
-    .await;
-
-    state.hub.finish_turn(&sess.session_id, &turn_id).await;
-
-    match res {
-        Ok(reply) => {
-            if !cancel.is_cancelled() {
-                let _ = out_tx
-                    .send(json!({
-                        "type": "voice.turn_done",
-                        "turn_id": turn_id,
-                        "session_id": sess.session_id,
-                        "text": reply,
-                    }))
+    output
+        .send(json!({"type":"voice.state","state":"thinking","session_id":cfg.session_id}))
+        .await;
+    let mut speech = SpeechQueue::start(state, &cfg, output.clone(), &handle);
+    let mut chunker = SentenceChunker::default();
+    let mut reply = String::new();
+    let mut generated = false;
+    let mut failure = None;
+    let mut tools = Vec::new();
+    // Drain through channel close, including on cancellation. The sender belongs
+    // to the shared pump and is dropped only after it has released the turn.
+    while let Some(event) = stream.recv().await {
+        if handle.is_cancelled() {
+            continue;
+        }
+        match event {
+            SpeechEvent::Text(delta) => {
+                reply.push_str(&delta);
+                output
+                    .send(json!({"type":"voice.assistant_delta","delta":delta}))
+                    .await;
+                speech.enqueue(chunker.push(&delta)).await;
+            }
+            SpeechEvent::Rewind(bytes) => {
+                if bytes == 0 {
+                    continue;
+                }
+                crate::backend::discard_draft_tail(&mut reply, bytes);
+                speech.cancel.cancel();
+                let _ = speech.finish().await;
+                output
+                    .send(json!({"type":"voice.draft_reset","text":reply}))
+                    .await;
+                chunker = SentenceChunker::default();
+                speech = SpeechQueue::start(state, &cfg, output.clone(), &handle);
+            }
+            SpeechEvent::Tool(name, status) => {
+                if status == "running" && !tools.contains(&name) {
+                    tools.push(name.clone());
+                }
+                output
+                    .send(json!({"type":"voice.tool","name":name,"status":status}))
                     .await;
             }
+            SpeechEvent::Generated(text) => {
+                if let Some(tail) = text.strip_prefix(&reply) {
+                    speech.enqueue(chunker.push(tail)).await;
+                }
+                speech.enqueue(chunker.finish()).await;
+                reply = text;
+                generated = true;
+            }
+            SpeechEvent::Failed(message) => {
+                speech.cancel.cancel();
+                failure = Some(message);
+            }
+        }
+    }
+
+    let audio = speech.finish().await;
+    let interrupted = handle.is_cancelled();
+    let status = if interrupted {
+        " · 已打断"
+    } else if failure.is_some() || !generated {
+        " · 回复未完成"
+    } else if audio.is_err() {
+        " · 合成失败"
+    } else {
+        ""
+    };
+    let when = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S UTC");
+    let mut entry = format!("## {when}{status}\n\n**你**\n\n{transcript}");
+    if !reply.is_empty() {
+        entry.push_str(&format!("\n\n**Octo** · {}\n\n{reply}", cfg.voice));
+    }
+    if !tools.is_empty() {
+        entry.push_str(&format!("\n\n> 调用工具：{}", tools.join("、")));
+    }
+    match state
+        .store
+        .append_voice_note(&cfg.session_id, UNIFIED_VOICE_SESSION_TITLE, &entry)
+    {
+        Ok(note) => {
+            state.hub.emit_session_event(
+                &cfg.session_id,
+                None,
+                events::NOTEBOOK_NOTE_UPDATED,
+                json!({"action":"upserted","note":note}),
+            );
+            output.send(json!({
+                "type":"voice.archived","session_id":cfg.session_id,"messages":if reply.is_empty() {1} else {2}
+            })).await;
         }
         Err(err) => {
-            if !cancel.is_cancelled() {
-                let _ = out_tx
-                    .send(json!({ "type": "voice.error", "error": err }))
-                    .await;
-            }
+            output
+                .send(json!({"type":"voice.archive_error","error":err.to_string()}))
+                .await
         }
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn execute_voice_agent_turn(
-    state: &Arc<AppState>,
-    identity: &AuthIdentity,
-    cfg: &VoiceSessionConfig,
-    sess: &SessionSummary,
-    turn_id: &str,
-    slot_handle: &TurnHandle,
-    transcript: &str,
-    cancel: CancellationToken,
-    out_tx: &mpsc::Sender<Value>,
-) -> Result<String, String> {
-    let session_id = sess.session_id.as_str();
-    let history = state
-        .store
-        .list_active_branch_messages(session_id)
-        .map_err(|e| e.to_string())?;
-    state
-        .store
-        .append_message(
-            session_id,
-            Some(turn_id),
-            "user",
-            transcript,
-            None,
-            &[],
-            &[],
-            None,
-        )
-        .map_err(|e| e.to_string())?;
-
-    let (profile, routes) = state
-        .store
-        .profile_llm_settings(&identity.user.id)
-        .map_err(|e| e.to_string())?;
-    let mut routes = routes.into_iter();
-    let llm_route = routes.next();
-    let can_use_privileged = state.config.solo_mode || identity.is_admin();
-    let mcp_connectors: Vec<_> = state
-        .store
-        .list_mcp_connectors(&identity.user.id)
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|c| voice_mcp_allowed(cfg.web_search, can_use_privileged, &c.transport))
-        .collect();
-    let has_web_tools_mcp = mcp_connectors
-        .iter()
-        .any(|c| c.name.eq_ignore_ascii_case("web-tools"));
-
-    // Concise voice guidance keeps replies natural, spoken, and punchy without polluting stored transcript.
-    let spoken_input = if cfg.web_search {
-        if has_web_tools_mcp {
-            format!(
-                "[实时语音通话模式 · 联网搜索已开启：请用自然口语直接回答，尽量简洁清晰、避免冗长表格和 Markdown 符号；查询实时信息（天气、餐馆、新闻、营业状态、股价等）时，请优先调用 mcp__web-tools__web_search 或 mcp__web-tools__web_fetch，但语音通话要求低延迟：最多做 1 轮快速检索（1-2 个查询），拿到结果或遇到限流/空结果时立刻结合结果或已有知识口语化回复，不要反复多轮重试搜索]\n\n{transcript}"
-            )
-        } else {
-            format!(
-                "[实时语音通话模式 · 联网搜索已开启：请用自然口语直接回答，尽量简洁清晰、避免冗长表格和 Markdown 符号；如需查实时信息请调用 web_search / web_fetch，最多做 1 轮快速检索后立刻口语化播报要点，不要反复重试]\n\n{transcript}"
-            )
-        }
+    if interrupted {
+        return;
+    }
+    if let Some(err) = failure.or_else(|| audio.err()) {
+        output.error(&err).await;
+    } else if !generated {
+        output.error("Voice turn ended without a reply").await;
     } else {
-        format!(
-            "[实时语音通话模式 · 联网搜索已关闭：禁止调用任何网络搜索或网页抓取工具，请直接基于已有知识和本地记忆自然口语简洁回答；若用户询问必须联网的实时信息，请简短提醒对方点击右上角开启「联网搜索」开关]\n\n{transcript}"
-        )
-    };
-
-    let (ev_tx, mut ev_rx) = mpsc::channel::<TurnEvent>(128);
-    let req = TurnRequest {
-        session_id: session_id.to_string(),
-        turn_id: turn_id.to_string(),
-        workspace_root: sess.workspace_root.clone(),
-        input: spoken_input,
-        media: Vec::new(),
-        actor_user_id: Some(identity.user.id.clone()),
-        actor_is_admin: identity.is_admin(),
-        history,
-        permission_profile: if sess.permission_profile == PermissionProfile::ReadOnly {
-            PermissionProfile::ReadOnly
-        } else {
-            cfg.permission_profile
-        },
-        approval_scopes: Vec::new(),
-        allow_saved_approval_scopes: false,
-        allow_user_questions: false,
-        allow_web_tools: cfg.web_search,
-        model: profile.as_ref().and_then(|p| p.default_model.clone()),
-        // Live voice prioritizes sub-2s spoken latency over long hidden reasoning.
-        effort: Some("off".to_string()),
-        llm_route,
-        fallback_routes: routes.collect(),
-        mcp_connectors,
-        notebook: None,
-    };
-
-    let backend_handle = state
-        .backend
-        .start_turn(req, ev_tx)
-        .await
-        .map_err(|e| e.to_string())?;
-
-    // Sentence-by-sentence streaming OASP WS TTS pipeline sharing ONE warm connection.
-    let (tts_tx, mut tts_rx) = mpsc::channel::<String>(32);
-    let tts_data_dir = state.store.data_dir().to_path_buf();
-    let tts_voice = cfg.voice.clone();
-    let tts_lang = cfg.language.clone();
-    let tts_cancel = cancel.clone();
-    let tts_out_tx = out_tx.clone();
-    let tts_turn_id = turn_id.to_string();
-    let tts_task = tokio::spawn(async move {
-        let ep = MediaEndpoints::from_env();
-        let Some(base) = ep.tts_url else {
-            return;
-        };
-        let mut oasp: Option<OaspWsSession> = None;
-        let mut seq: usize = 0;
-
-        while let Some(sentence) = tokio::select! {
-            _ = tts_cancel.cancelled() => None,
-            item = tts_rx.recv() => item,
-        } {
-            if tts_cancel.is_cancelled() {
-                break;
-            }
-            if oasp.is_none() {
-                match OaspWsSession::connect(&base, ep.api_key.as_deref()).await {
-                    Ok(conn) => oasp = Some(conn),
-                    Err(err) => {
-                        let _ = tts_out_tx
-                            .send(json!({ "type": "voice.error", "error": err.message }))
-                            .await;
-                        break;
-                    }
-                }
-            }
-            let Some(conn) = oasp.as_mut() else {
-                break;
-            };
-            match synthesize_turn_wav_on_ws(
-                conn,
-                &tts_data_dir,
-                &tts_voice,
-                &sentence,
-                tts_lang.as_deref(),
-                tts_cancel.clone(),
-            )
-            .await
-            {
-                Ok(wav) => {
-                    if tts_cancel.is_cancelled() {
-                        break;
-                    }
-                    let dur = wav_duration_sec(&wav).unwrap_or(0.0);
-                    let audio_b64 = base64::engine::general_purpose::STANDARD.encode(&wav);
-                    let _ = tts_out_tx
-                        .send(json!({
-                            "type": "voice.audio",
-                            "turn_id": tts_turn_id,
-                            "seq": seq,
-                            "text": sentence,
-                            "duration_sec": (dur * 1000.0).round() / 1000.0,
-                            "sample_rate": 24000,
-                            "audio_base64": audio_b64,
-                        }))
-                        .await;
-                    seq += 1;
-                }
-                Err(err) => {
-                    if !tts_cancel.is_cancelled() {
-                        let _ = tts_out_tx
-                            .send(json!({ "type": "voice.error", "error": err.message }))
-                            .await;
-                    }
-                    break;
-                }
-            }
-        }
-        if let Some(conn) = oasp {
-            conn.close().await;
-        }
-    });
-
-    let mut chunker = SentenceChunker::default();
-    let mut acc = String::new();
-    let mut final_text: Option<String> = None;
-    let mut final_err: Option<String> = None;
-    let mut cancelled = false;
-    let mut tts_sender = Some(tts_tx);
-
-    loop {
-        let ev = tokio::select! {
-            _ = cancel.cancelled() => {
-                cancelled = true;
-                backend_handle.cancel();
-                break;
-            }
-            _ = slot_handle.cancelled() => {
-                cancelled = true;
-                cancel.cancel();
-                backend_handle.cancel();
-                break;
-            }
-            ev = ev_rx.recv() => ev,
-        };
-        let Some(ev) = ev else {
-            break;
-        };
-        match ev {
-            TurnEvent::Started => state.hub.emit_session_event(
-                session_id,
-                Some(turn_id),
-                events::TURN_STARTED,
-                json!({ "turn_id": turn_id, "voice": true }),
-            ),
-            TurnEvent::DraftReset { text_bytes, .. } => {
-                crate::backend::discard_draft_tail(&mut acc, text_bytes);
-            }
-            TurnEvent::MessageDelta { delta } => {
-                acc.push_str(&delta);
-                state.hub.emit_session_event(
-                    session_id,
-                    Some(turn_id),
-                    events::MESSAGE_DELTA,
-                    json!({ "delta": delta }),
-                );
-                let _ = out_tx
-                    .send(json!({
-                        "type": "voice.assistant_delta",
-                        "turn_id": turn_id,
-                        "delta": delta,
-                    }))
-                    .await;
-                if let Some(ref tx) = tts_sender {
-                    for sentence in chunker.push(&delta) {
-                        let _ = tx.send(sentence).await;
-                    }
-                }
-            }
-            TurnEvent::ToolStarted {
-                tool_call_id,
-                name,
-                arguments,
-            } => {
-                state.hub.emit_session_event(
-                    session_id,
-                    Some(turn_id),
-                    events::TOOL_STARTED,
-                    json!({ "tool_call_id": tool_call_id, "name": name, "arguments": arguments }),
-                );
-                let _ = out_tx
-                    .send(json!({
-                        "type": "voice.tool",
-                        "turn_id": turn_id,
-                        "name": name,
-                        "status": "running",
-                    }))
-                    .await;
-            }
-            TurnEvent::ToolCompleted {
-                tool_call_id,
-                name,
-                output,
-                is_error,
-            } => {
-                state.hub.emit_session_event(
-                    session_id,
-                    Some(turn_id),
-                    events::TOOL_COMPLETED,
-                    json!({
-                        "tool_call_id": tool_call_id,
-                        "name": name,
-                        "output": output,
-                        "is_error": is_error,
-                    }),
-                );
-                let _ = out_tx
-                    .send(json!({
-                        "type": "voice.tool",
-                        "turn_id": turn_id,
-                        "name": name,
-                        "status": if is_error { "error" } else { "done" },
-                    }))
-                    .await;
-            }
-            TurnEvent::ApprovalRequested(req) => {
-                let decision = if cfg.web_search && is_voice_web_read_tool(&req.tool_name) {
-                    ApprovalDecision::AllowOnce
-                } else {
-                    ApprovalDecision::Deny
-                };
-                let _ = state
-                    .backend
-                    .respond_approval(session_id, &req.request_id, decision)
-                    .await;
-            }
-            TurnEvent::Completed {
-                content,
-                reasoning,
-                tool_calls,
-                citations,
-                usage,
-            } => {
-                let reply = if content.trim().is_empty() {
-                    acc.clone()
-                } else {
-                    content
-                };
-                if let Some(ref tx) = tts_sender {
-                    for sentence in chunker.finish() {
-                        let _ = tx.send(sentence).await;
-                    }
-                }
-                let _ = state
-                    .store
-                    .append_message_with_citations(octos_store::NewMessage {
-                        session_id,
-                        turn_id: Some(turn_id),
-                        role: "assistant",
-                        content: &reply,
-                        reasoning: reasoning.as_deref(),
-                        tool_calls: &tool_calls,
-                        media: &[],
-                        usage: usage.as_ref(),
-                        citations: &citations,
-                    });
-                state.hub.emit_session_event(
-                    session_id,
-                    Some(turn_id),
-                    events::TURN_COMPLETED,
-                    json!({ "turn_id": turn_id, "voice": true, "usage": usage }),
-                );
-                final_text = Some(reply);
-                break;
-            }
-            TurnEvent::Error {
-                message,
-                tool_calls,
-                usage,
-            } => {
-                if !acc.trim().is_empty() || !tool_calls.is_empty() {
-                    let _ = state.store.append_message(
-                        session_id,
-                        Some(turn_id),
-                        "assistant",
-                        &acc,
-                        None,
-                        &tool_calls,
-                        &[],
-                        usage.as_ref(),
-                    );
-                }
-                state.hub.emit_session_event(
-                    session_id,
-                    Some(turn_id),
-                    events::TURN_ERROR,
-                    json!({ "turn_id": turn_id, "message": message, "usage": usage }),
-                );
-                final_err = Some(message);
-                break;
-            }
-            _ => {}
-        }
+        output
+            .send(json!({"type":"voice.turn_done","session_id":cfg.session_id,"text":reply}))
+            .await;
     }
-
-    if cancelled && !acc.trim().is_empty() {
-        let truncated = format!("{} [用户打断]", acc.trim());
-        let _ = state.store.append_message(
-            session_id,
-            Some(turn_id),
-            "assistant",
-            &truncated,
-            None,
-            &[],
-            &[],
-            None,
-        );
-    }
-
-    // Close sentence channel so TTS finishes cleanly (or aborts immediately if cancelled).
-    tts_sender.take();
-    let _ = tts_task.await;
-
-    if let Some(err) = final_err {
-        return Err(err);
-    }
-    Ok(final_text.unwrap_or(acc))
 }
 
 #[cfg(test)]
@@ -1108,11 +980,11 @@ mod tests {
             store,
             Arc::new(crate::backend::StubTurnBackend::new()),
         );
-        let caller = user(&state, "caller@example.com");
+        let caller = test_user(&state, "caller@example.com");
         (dir, state, caller)
     }
 
-    fn user(state: &AppState, email: &str) -> AuthIdentity {
+    fn test_user(state: &AppState, email: &str) -> AuthIdentity {
         AuthIdentity {
             user: state
                 .store
@@ -1123,78 +995,100 @@ mod tests {
         }
     }
 
-    fn config(id: &str) -> VoiceSessionConfig {
+    fn empty_voice_cfg() -> VoiceSessionConfig {
         VoiceSessionConfig {
-            session_id: id.into(),
-            workspace_root: None,
+            session_id: String::new(),
+            workspace_root: String::new(),
             voice: "test".into(),
             language: None,
-            sample_rate: 16000,
+            sample_rate: 16_000,
             web_search: false,
-            permission_profile: PermissionProfile::Sandbox,
         }
     }
 
-    #[tokio::test]
-    async fn voice_checks_owner_before_ready_and_again_before_turn() {
-        let (_dir, state, caller) = test_state(false);
-        let other = user(&state, "other@example.com");
-        let cfg = config("voice-private");
-        let (root, team) = voice_target(&state, &caller, &cfg).unwrap();
-        assert_eq!(
-            std::path::Path::new(&root),
-            state.store.personal_workspace_dir(&caller.user.id).unwrap()
-        );
-        assert!(team.is_none());
-        assert!(state.store.get_session(&cfg.session_id).unwrap().is_none());
-        let (session, created) = open_voice_session(&state, &other, &cfg).unwrap();
-        assert!(created);
-        assert!(voice_target(&state, &caller, &cfg).is_err());
-        assert!(open_voice_session(&state, &caller, &cfg).is_err());
-        assert!(
-            state
-                .store
-                .list_active_branch_messages(&session.session_id)
-                .unwrap()
-                .is_empty()
-        );
-        let mut different = config(&session.session_id);
-        different.workspace_root = Some(root);
-        let (reopened, created) = open_voice_session(&state, &other, &different).unwrap();
-        assert!(!created);
-        assert_eq!(reopened.workspace_root, session.workspace_root);
+    fn config_patch(workspace_root: Option<String>) -> VoiceConfigPayload {
+        VoiceConfigPayload {
+            session_id: None,
+            workspace_root,
+            voice: None,
+            language: None,
+            sample_rate: None,
+            web_search: None,
+        }
+    }
+
+    #[test]
+    fn draft_reset_handles_partial_utf8_and_oversized_counts() {
+        let mut text = "a中🦀".to_string();
+        crate::backend::discard_draft_tail(&mut text, 0);
+        assert_eq!(text, "a中🦀");
+        crate::backend::discard_draft_tail(&mut text, 1);
+        assert_eq!(text, "a中");
+        crate::backend::discard_draft_tail(&mut text, 3);
+        assert_eq!(text, "a");
+        crate::backend::discard_draft_tail(&mut text, usize::MAX);
+        assert!(text.is_empty());
     }
 
     #[tokio::test]
-    async fn voice_confines_new_and_legacy_workspaces_and_preserves_privileged_defaults() {
+    async fn voice_config_confines_workspaces_and_rechecks_team_write_access() {
+        use octos_ui_protocol::TeamSeat;
+
         let (_dir, state, mut caller) = test_state(false);
-        let mut cfg = config("voice-root");
         let outside = state
             .config
             .default_workspace
             .to_string_lossy()
             .into_owned();
-        cfg.workspace_root = Some(outside.clone());
-        assert!(open_voice_session(&state, &caller, &cfg).is_err());
-        assert!(state.store.get_session(&cfg.session_id).unwrap().is_none());
-        caller.is_admin_token = true;
-        let (session, _) = open_voice_session(&state, &caller, &cfg).unwrap();
-        assert_eq!(session.workspace_root, outside);
-        caller.is_admin_token = false;
-        assert!(open_voice_session(&state, &caller, &cfg).is_err());
-        let (_dir, solo, caller) = test_state(true);
-        let (session, _) = open_voice_session(&solo, &caller, &config("voice-solo")).unwrap();
-        assert_eq!(
-            std::path::Path::new(&session.workspace_root),
-            solo.config.default_workspace
-        );
-    }
 
-    #[tokio::test]
-    async fn voice_rechecks_team_write_access_and_binds_new_sessions() {
-        use octos_ui_protocol::TeamSeat;
-        let (_dir, state, owner) = test_state(false);
-        let editor = user(&state, "editor@example.com");
+        // Non-admin cannot open a voice session in the server default workspace.
+        let mut cfg = empty_voice_cfg();
+        assert!(
+            cfg.update(&state, &caller, config_patch(Some(outside.clone())))
+                .is_err()
+        );
+        assert!(
+            state
+                .store
+                .list_sessions(None, None, None, 100, 0)
+                .unwrap()
+                .is_empty()
+        );
+
+        // Admin can open in the server default workspace, but once admin is revoked,
+        // starting a voice turn on that session is rejected.
+        caller.is_admin_token = true;
+        cfg.update(&state, &caller, config_patch(Some(outside.clone())))
+            .unwrap();
+        assert_eq!(cfg.workspace_root, outside);
+        caller.is_admin_token = false;
+        let (tx, _rx) = mpsc::channel(8);
+        let voice = VoiceTurn {
+            handle: TurnHandle::new("trn_revoked_admin"),
+            web_search: false,
+            heard: None,
+            tx,
+        };
+        let params = TurnStartParams {
+            session_id: cfg.session_id.clone(),
+            input: "hello".into(),
+            media: Vec::new(),
+            permission_profile: None,
+            model: None,
+            effort: None,
+            grounding_mode: Some(GroundingMode::Open),
+            source_ids: None,
+        };
+        assert!(
+            crate::rpc::turn::start_turn(&state, &caller, params, Some(voice))
+                .await
+                .is_err()
+        );
+
+        // Team Editor can open a voice session; once demoted to Reviewer, opening
+        // fails without inserting a new session row.
+        let owner = test_user(&state, "owner@example.com");
+        let editor = test_user(&state, "editor@example.com");
         state.store.set_team_owner(&owner.user.id).unwrap();
         let team = state
             .store
@@ -1213,10 +1107,21 @@ mod tests {
             .store
             .accept_invitation(&invite, editor.team_actor(), &editor.user.email)
             .unwrap();
-        let mut cfg = config("voice-team");
-        cfg.workspace_root = Some(team.root);
-        let (session, _) = open_voice_session(&state, &editor, &cfg).unwrap();
-        assert_eq!(session.team_workspace_id.as_ref(), Some(&team.workspace_id));
+
+        let mut team_cfg = empty_voice_cfg();
+        team_cfg
+            .update(&state, &editor, config_patch(Some(team.root.clone())))
+            .unwrap();
+        let team_session = state
+            .store
+            .get_session(&team_cfg.session_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            team_session.team_workspace_id.as_deref(),
+            Some(team.workspace_id.as_str())
+        );
+
         state
             .store
             .set_member_seat(
@@ -1227,23 +1132,64 @@ mod tests {
                 None,
             )
             .unwrap();
-        assert!(open_voice_session(&state, &editor, &cfg).is_err());
-        cfg.session_id = "voice-reviewer".into();
-        assert!(open_voice_session(&state, &editor, &cfg).is_err());
-        assert!(state.store.get_session(&cfg.session_id).unwrap().is_none());
+        let sessions_before = state
+            .store
+            .list_sessions(None, None, None, 100, 0)
+            .unwrap()
+            .len();
+        let mut reviewer_cfg = empty_voice_cfg();
+        assert!(
+            reviewer_cfg
+                .update(&state, &editor, config_patch(Some(team.root)))
+                .is_err()
+        );
+        assert_eq!(
+            state
+                .store
+                .list_sessions(None, None, None, 100, 0)
+                .unwrap()
+                .len(),
+            sessions_before
+        );
     }
 
-    #[test]
-    fn draft_reset_handles_partial_utf8_and_oversized_counts() {
-        let mut text = "a中🦀".to_string();
-        crate::backend::discard_draft_tail(&mut text, 0);
-        assert_eq!(text, "a中🦀");
-        crate::backend::discard_draft_tail(&mut text, 1);
-        assert_eq!(text, "a中");
-        crate::backend::discard_draft_tail(&mut text, 3);
-        assert_eq!(text, "a");
-        crate::backend::discard_draft_tail(&mut text, usize::MAX);
-        assert!(text.is_empty());
+    #[tokio::test]
+    async fn voice_config_isolates_legacy_default_workspace_session_for_non_admin() {
+        let (_dir, state, mut caller) = test_state(false);
+        let legacy_id = legacy_voice_session_id(&caller.user.id);
+        let default_ws = state
+            .config
+            .default_workspace
+            .to_string_lossy()
+            .into_owned();
+        let (old, _) = state
+            .store
+            .open_or_create_session(
+                Some(&legacy_id),
+                &caller.user.id,
+                &caller.user.id,
+                &default_ws,
+                None,
+                Some("Legacy Voice"),
+            )
+            .unwrap();
+
+        // Non-admin opening an implicit voice call gets a personal-workspace session
+        // and leaves the pre-migration default-workspace record untouched.
+        caller.is_admin_token = false;
+        let mut cfg = empty_voice_cfg();
+        cfg.update(&state, &caller, config_patch(None)).unwrap();
+        assert_ne!(cfg.session_id, old.session_id);
+        assert_ne!(cfg.workspace_root, old.workspace_root);
+        assert_eq!(
+            state
+                .store
+                .get_session(&legacy_id)
+                .unwrap()
+                .unwrap()
+                .workspace_root,
+            old.workspace_root
+        );
     }
 
     #[test]
@@ -1313,66 +1259,27 @@ mod tests {
         assert!(!is_voice_web_read_tool("edit_file"));
         assert!(!is_voice_web_read_tool("mcp__web-tools__browser_act"));
         assert!(!is_voice_web_read_tool("mcp__office__create_pptx"));
+        assert!(!is_voice_web_read_tool("mcp__office__web_fetch"));
+        assert!(!is_voice_web_read_tool("mcp__web-tools__export__web_fetch"));
+
+        assert!(is_web_search_connector_name("web-tools"));
+        assert!(is_web_search_connector_name("Tavily-Search"));
+        assert!(!is_web_search_connector_name("office"));
     }
 
     #[test]
-    fn voice_mcp_requires_web_and_stdio_requires_privilege() {
-        let http = McpTransport::Http {
-            url: "https://example.invalid".into(),
-            headers: Default::default(),
-        };
-        let stdio = McpTransport::Stdio {
-            command: "example".into(),
-            args: vec![],
-            env: Default::default(),
-        };
-        for transport in [&http, &stdio] {
-            assert!(!voice_mcp_allowed(false, true, transport));
-            assert!(!voice_mcp_allowed(false, false, transport));
-            assert!(voice_mcp_allowed(true, true, transport));
-        }
-        assert!(voice_mcp_allowed(true, false, &http));
-        assert!(!voice_mcp_allowed(true, false, &stdio));
-    }
-
-    #[tokio::test]
-    async fn implicit_legacy_notebook_is_isolated_without_rebinding_history() {
-        let (_dir, state, mut caller) = test_state(false);
-        let original = initial_voice_session_id(&state, &caller);
-        caller.is_admin_token = true;
-        let (old, _) = open_voice_session(&state, &caller, &config(&original)).unwrap();
-        caller.is_admin_token = false;
-        let fresh = initial_voice_session_id(&state, &caller);
-        assert_ne!(fresh, original);
-        let (new, created) = open_voice_session(&state, &caller, &config(&fresh)).unwrap();
-        assert!(created);
-        assert_ne!(new.workspace_root, old.workspace_root);
-        assert_eq!(initial_voice_session_id(&state, &caller), fresh);
-        assert!(open_voice_session(&state, &caller, &config(&original)).is_err());
-        assert_eq!(
-            state
-                .store
-                .get_session(&original)
-                .unwrap()
-                .unwrap()
-                .workspace_root,
-            old.workspace_root
-        );
-    }
-
-    #[test]
-    fn unified_voice_session_id_is_deterministic_and_valid() {
-        let a = unified_voice_session_id("local");
-        let b = unified_voice_session_id("local");
+    fn legacy_voice_session_id_is_deterministic_and_valid() {
+        let a = legacy_voice_session_id("local");
+        let b = legacy_voice_session_id("local");
         assert_eq!(a, b);
         assert_eq!(a, "voice-notebook-local");
         assert!(octos_store::validate_session_id(&a).is_ok());
 
-        let sanitized = unified_voice_session_id("usr:alice/dev@home");
+        let sanitized = legacy_voice_session_id("usr:alice/dev@home");
         assert_eq!(sanitized, "voice-notebook-usralicedevhome");
         assert!(octos_store::validate_session_id(&sanitized).is_ok());
 
-        let fallback = unified_voice_session_id("   ");
+        let fallback = legacy_voice_session_id("   ");
         assert_eq!(fallback, "voice-notebook-default");
         assert!(octos_store::validate_session_id(&fallback).is_ok());
     }

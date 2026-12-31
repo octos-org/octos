@@ -51,6 +51,52 @@ async fn memory_change_keeps_the_same_workspace_session() {
 }
 
 #[test]
+fn resumed_history_omits_unanswered_input_without_erasing_the_transcript() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = octos_store::Store::open(dir.path()).unwrap();
+    let (session, _) = store
+        .open_or_create_session(None, "alice", "alice", "/lake", None, None)
+        .unwrap();
+    let sid = &session.session_id;
+    for (turn, role, text) in [
+        (Some("a"), "user", "describe the lake"),
+        (Some("a"), "assistant", "blue water"),
+        (Some("a"), "user", "now the sky"),
+        (Some("a"), "error", "cancelled"),
+        (Some("b"), "user", "tell a story"),
+        (None, "user", "keep this note"),
+        (Some("b"), "assistant", ""),
+        (Some("b"), "error", "interrupted"),
+        (Some("c"), "user", "new question"),
+    ] {
+        store
+            .append_message(sid, turn, role, text, None, &[], &[], None)
+            .unwrap();
+    }
+    let records = store.list_active_branch_messages(sid).unwrap();
+    assert_eq!(records.len(), 9);
+    let restored = convert_history(&records);
+    assert_eq!(restored.len(), 3);
+    let text: Vec<_> = restored
+        .iter()
+        .flat_map(|message| &message.blocks)
+        .map(|block| match block {
+            Block::Text { text } => text.as_str(),
+            _ => panic!("expected text"),
+        })
+        .collect();
+    assert_eq!(
+        text,
+        [
+            "describe the lake",
+            "blue water",
+            "keep this note",
+            "\n\nnew question"
+        ]
+    );
+}
+
+#[test]
 fn strict_notebook_history_only_survives_compatible_selections() {
     let dir = tempfile::tempdir().unwrap();
     let transcript: Vec<MessageRecord> = serde_json::from_value(json!([{
