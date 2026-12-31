@@ -58,6 +58,7 @@ pub mod features {
     pub const MCP_CONNECTOR_MANAGE_V1: &str = "mcp.connector.manage.v1";
     pub const GOALS_V1: &str = "goals.v1";
     pub const NOTEBOOK_V1: &str = "notebook.v1";
+    pub const NOTEBOOK_NOTE_IF_UNCHANGED_V1: &str = "notebook.note_if_unchanged.v1";
     pub const MEMORY_V1: &str = "memory.v1";
     pub const PEERS_V1: &str = "peers.v1";
     pub const PEERS_APP_BINDING_V1: &str = "peers.app_binding.v1";
@@ -85,6 +86,7 @@ pub mod features {
         MCP_CONNECTOR_MANAGE_V1,
         GOALS_V1,
         NOTEBOOK_V1,
+        NOTEBOOK_NOTE_IF_UNCHANGED_V1,
         MEMORY_V1,
         PEERS_V1,
         PEERS_APP_BINDING_V1,

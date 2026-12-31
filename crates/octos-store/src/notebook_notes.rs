@@ -66,57 +66,98 @@ impl Store {
         content_markdown: &str,
         citations: &[CitationRef],
     ) -> Result<NotebookNoteRecord> {
-        let clean_title = title.trim();
-        let final_title = if clean_title.is_empty() {
-            "Untitled Note"
-        } else {
-            clean_title
+        self.save_notebook_note(
+            session_id,
+            note_id,
+            title,
+            content_markdown,
+            citations,
+            None,
+        )?
+        .ok_or_else(|| eyre!("note not found in session `{session_id}`"))
+    }
+
+    /// Return None when the requested note or edit version no longer exists.
+    pub fn save_notebook_note(
+        &self,
+        session_id: &str,
+        note_id: Option<&str>,
+        title: &str,
+        content_markdown: &str,
+        citations: &[CitationRef],
+        if_updated_at: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> Result<Option<NotebookNoteRecord>> {
+        let title = match title.trim() {
+            "" => "Untitled Note",
+            title => title,
         };
-        let citations_json = serde_json::to_string(citations)?;
-        let now = now_ms();
-        let id = match note_id.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(existing_id) => {
-                let conn = self.lock_conn();
-                let updated = conn.execute(
+        let citations = serde_json::to_string(citations)?;
+        let conn = self.lock_conn();
+        if let Some(id) = note_id.map(str::trim).filter(|s| !s.is_empty()) {
+            // Successive writes in the same millisecond need distinct versions.
+            return Ok(conn
+                .query_row(
                     "UPDATE notebook_notes
-                     SET title = ?3, content_markdown = ?4, citations_json = ?5, updated_at_ms = ?6
-                     WHERE session_id = ?1 AND id = ?2",
+                     SET title = ?3, content_markdown = ?4, citations_json = ?5,
+                         updated_at_ms = MAX(updated_at_ms + 1, ?6)
+                     WHERE session_id = ?1 AND id = ?2
+                       AND (?7 IS NULL OR updated_at_ms = ?7)
+                     RETURNING id, session_id, title, content_markdown, citations_json, promoted_source_id,
+                               created_at_ms, updated_at_ms",
                     params![
                         session_id,
-                        existing_id,
-                        final_title,
+                        id,
+                        title,
                         content_markdown,
-                        citations_json,
-                        now
+                        citations,
+                        now_ms(),
+                        if_updated_at.map(|at| at.timestamp_millis())
                     ],
-                )?;
-                if updated == 0 {
-                    eyre::bail!("note `{existing_id}` not found in session `{session_id}`");
-                }
-                existing_id.to_string()
-            }
-            None => {
-                let new_id = format!("note_{}", Uuid::now_v7().simple());
-                let conn = self.lock_conn();
-                conn.execute(
-                    "INSERT INTO notebook_notes (
-                        id, session_id, title, content_markdown, citations_json,
-                        promoted_source_id, created_at_ms, updated_at_ms
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6, ?6)",
-                    params![
-                        new_id,
-                        session_id,
-                        final_title,
-                        content_markdown,
-                        citations_json,
-                        now
-                    ],
-                )?;
-                new_id
-            }
-        };
-        self.get_notebook_note(session_id, &id)?
-            .ok_or_else(|| eyre!("saved notebook note vanished"))
+                    row_to_note,
+                )
+                .optional()?);
+        }
+        if if_updated_at.is_some() {
+            return Ok(None);
+        }
+        let id = format!("note_{}", Uuid::now_v7().simple());
+        let note = conn.query_row(
+            "INSERT INTO notebook_notes (
+                id, session_id, title, content_markdown, citations_json,
+                promoted_source_id, created_at_ms, updated_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6, ?6)
+             RETURNING id, session_id, title, content_markdown, citations_json, promoted_source_id,
+                       created_at_ms, updated_at_ms",
+            params![id, session_id, title, content_markdown, citations, now_ms()],
+            row_to_note,
+        )?;
+        Ok(Some(note))
+    }
+
+    /// Only the server-created note ID is reserved for automatic voice entries.
+    /// Append against the current row, preserving edits, the title and citations.
+    pub fn append_voice_note(
+        &self,
+        session_id: &str,
+        title: &str,
+        section: &str,
+    ) -> Result<NotebookNoteRecord> {
+        let id = format!("note_voice_{session_id}");
+        let conn = self.lock_conn();
+        let note = conn.query_row(
+            "INSERT INTO notebook_notes
+                (id, session_id, title, content_markdown, created_at_ms, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?5)
+             ON CONFLICT(id) DO UPDATE SET
+                content_markdown = notebook_notes.content_markdown || ?6 || excluded.content_markdown,
+                updated_at_ms = MAX(notebook_notes.updated_at_ms + 1, excluded.updated_at_ms)
+             WHERE notebook_notes.session_id = excluded.session_id
+             RETURNING id, session_id, title, content_markdown, citations_json, promoted_source_id,
+                       created_at_ms, updated_at_ms",
+            params![id, session_id, title, section, now_ms(), "\n\n---\n\n"],
+            row_to_note,
+        )?;
+        Ok(note)
     }
 
     pub fn delete_notebook_note(&self, session_id: &str, note_id: &str) -> Result<bool> {
@@ -143,5 +184,61 @@ impl Store {
         )?;
         drop(conn);
         self.get_notebook_note(session_id, note_id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn voice_archive_appends_to_current_note_and_leaves_matching_titles_alone() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(dir.path())?;
+        let (session, _) =
+            store.open_or_create_session(None, "alice", "alice", "/lake", None, Some("Voice"))?;
+        let sid = &session.session_id;
+        let user_note = store.upsert_notebook_note(sid, None, "Voice", "my notebook", &[])?;
+        let voice = store.append_voice_note(sid, "Voice", "first turn")?;
+        assert_ne!(user_note.id, voice.id);
+        let citations = [CitationRef {
+            index: 1,
+            source_id: "src".into(),
+            source_title: "Night".into(),
+            chunk_id: "page".into(),
+            page: Some(1),
+            line_start: None,
+            line_end: None,
+            quote: "stars".into(),
+        }];
+        let edited =
+            store.upsert_notebook_note(sid, Some(&voice.id), "Ideas", "my edit", &citations)?;
+        let updated = store.append_voice_note(sid, "Voice", "second turn")?;
+        assert!(updated.updated_at > edited.updated_at);
+        let stale = store.save_notebook_note(
+            sid,
+            Some(&voice.id),
+            "Ideas",
+            "draft without the second turn",
+            &[],
+            Some(edited.updated_at),
+        )?;
+        assert!(stale.is_none());
+        assert_eq!(
+            store
+                .get_notebook_note(sid, &voice.id)?
+                .unwrap()
+                .content_markdown,
+            updated.content_markdown
+        );
+        assert_eq!(updated.title, "Ideas");
+        assert_eq!(updated.content_markdown, "my edit\n\n---\n\nsecond turn");
+        assert_eq!(updated.citations, citations);
+        assert_eq!(
+            store.get_notebook_note(sid, &user_note.id)?,
+            Some(user_note)
+        );
+        assert_eq!(store.list_notebook_notes(sid)?.len(), 2);
+        Ok(())
     }
 }

@@ -357,6 +357,9 @@ pub struct NotebookNoteUpsertParams {
     pub session_id: String,
     #[serde(default)]
     pub note_id: Option<String>,
+    /// Edit the version observed by the caller, including any merged voice entries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub if_updated_at: Option<DateTime<Utc>>,
     pub title: String,
     pub content_markdown: String,
     #[serde(default)]

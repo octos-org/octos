@@ -213,14 +213,22 @@ pub async fn dispatch(
             let _ = load_session_for_write(state, identity, &p.session_id)?;
             let note = state
                 .store
-                .upsert_notebook_note(
+                .save_notebook_note(
                     &p.session_id,
                     p.note_id.as_deref(),
                     &p.title,
                     &p.content_markdown,
                     &p.citations,
+                    p.if_updated_at,
                 )
-                .map_err(|e| RpcError::invalid_params(e.to_string()))?;
+                .map_err(map_store_err)?
+                .ok_or_else(|| {
+                    if p.if_updated_at.is_some() {
+                        RpcError::conflict("This note changed or was deleted. Review the latest version before saving your draft.")
+                    } else {
+                        RpcError::invalid_params("Note not found in this session")
+                    }
+                })?;
             state.hub.emit_session_event(
                 &p.session_id,
                 None,
@@ -602,6 +610,27 @@ mod tests {
         .await
         .unwrap();
         let note_id = note_res["note"]["id"].as_str().unwrap().to_string();
+        let edit = json!({
+            "session_id": sid,
+            "note_id": note_id,
+            "if_updated_at": note_res["note"]["updated_at"],
+            "title": "Q3 ARR",
+            "content_markdown": note_res["note"]["content_markdown"],
+            "citations": note_res["note"]["citations"]
+        });
+        let edited = rpc::dispatch(
+            &state,
+            &owner_id,
+            methods::NOTEBOOK_NOTE_UPSERT,
+            edit.clone(),
+        )
+        .await
+        .unwrap();
+        assert_ne!(edited["note"]["updated_at"], note_res["note"]["updated_at"]);
+        let stale = rpc::dispatch(&state, &owner_id, methods::NOTEBOOK_NOTE_UPSERT, edit)
+            .await
+            .unwrap_err();
+        assert_eq!(stale.code, RpcError::conflict("").code);
         let promoted = rpc::dispatch(
             &state,
             &owner_id,
