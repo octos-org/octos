@@ -506,6 +506,12 @@ fn run_migrations(conn: &Connection) -> Result<()> {
         ",
     )?;
     ensure_column(conn, "sessions", "work_mode", "TEXT")?;
+    ensure_column(conn, "sessions", "channel", "TEXT")?;
+    conn.execute_batch(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_workspace_channel
+         ON sessions(owner_user_id, profile_id, workspace_root, IFNULL(team_workspace_id, ''), channel)
+         WHERE channel IS NOT NULL;",
+    )?;
     ensure_column(conn, "sessions", "active_leaf_id", "TEXT")?;
     ensure_column(conn, "sessions", "pending_branch_summary", "TEXT")?;
     ensure_column(

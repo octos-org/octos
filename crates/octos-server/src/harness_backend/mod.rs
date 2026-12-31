@@ -509,6 +509,7 @@ impl TurnBackend for HarnessTurnBackend {
         // The session slot is reserved before admission. Open it for input
         // only once this backend owns the turn and will emit its terminal.
         let input = handle.input.clone();
+        let tool_allowlist = handle.tool_allowlist.clone();
         input.get_or_init(Default::default);
         tokio::spawn(async move {
             let _ = raw_tx.send(TurnEvent::Started);
@@ -671,6 +672,17 @@ impl TurnBackend for HarnessTurnBackend {
                 )
                 .await
             };
+            if let Some(names) = tool_allowlist {
+                let allowed = config.tools.as_deref();
+                config.tools = Some(
+                    names
+                        .iter()
+                        .filter(|name| allowed.is_none_or(|list| list.contains(name)))
+                        .filter(|name| !name.starts_with("mcp__") || mcp.is_read_only(name))
+                        .cloned()
+                        .collect(),
+                );
+            }
             let subagent_resolver = build_subagent_model_resolver(
                 provider.clone(),
                 req.model.as_deref(),

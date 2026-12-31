@@ -23,6 +23,8 @@ pub struct TurnHandle {
     pub turn_id: String,
     cancel: CancellationToken,
     pub(crate) input: Arc<std::sync::OnceLock<octos_harness::PendingInput>>,
+    /// Per-turn restrictions can narrow, never expand, the profile's tools.
+    pub(crate) tool_allowlist: Option<Arc<[String]>>,
 }
 
 impl TurnHandle {
@@ -31,6 +33,7 @@ impl TurnHandle {
             turn_id: turn_id.into(),
             cancel: CancellationToken::new(),
             input: Arc::default(),
+            tool_allowlist: None,
         }
     }
 

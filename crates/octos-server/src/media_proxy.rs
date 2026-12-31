@@ -241,6 +241,11 @@ impl OaspWsSession {
         cancel: CancellationToken,
         mut on_event: impl FnMut(&str, &Value),
     ) -> Result<Value, MediaProxyError> {
+        if cancel.is_cancelled() {
+            return Err(MediaProxyError::bad_request(format!(
+                "{modality} generation cancelled"
+            )));
+        }
         let req_id = self.next_id;
         self.next_id += 1;
         let submit = json!({
@@ -464,6 +469,7 @@ impl IntoResponse for MediaProxyError {
 pub struct MediaCapabilitiesResponse {
     pub asr: bool,
     pub tts: bool,
+    pub voice_duplex: bool,
     pub voice_clone: bool,
     pub podcast: bool,
     pub image: bool,
@@ -559,7 +565,10 @@ pub(crate) async fn transcribe_wav_on_oasp(
         input["language"] = json!(lang);
     }
 
-    let mut session = OaspWsSession::connect(&base, endpoints.api_key.as_deref()).await?;
+    let mut session = tokio::select! {
+        _ = cancel.cancelled() => return Err(MediaProxyError::bad_request("transcription cancelled")),
+        connected = OaspWsSession::connect(&base, endpoints.api_key.as_deref()) => connected?,
+    };
     let mut delta_text = String::new();
     let completed = session
         .submit_task(
@@ -696,6 +705,7 @@ pub async fn media_capabilities() -> Json<MediaCapabilitiesResponse> {
     Json(MediaCapabilitiesResponse {
         asr: ep.asr_url.is_some(),
         tts,
+        voice_duplex: tts && ep.asr_url.is_some(),
         voice_clone: tts,
         podcast: tts,
         image: ep.image_url.is_some(),

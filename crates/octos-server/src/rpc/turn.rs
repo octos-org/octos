@@ -15,6 +15,7 @@ use crate::AppState;
 use crate::auth::AuthIdentity;
 use crate::backend::{TurnEvent, TurnRequest};
 use crate::mcp::{allow_private_urls, validate_http_url_static};
+use crate::voice_duplex::VoiceTurn;
 
 struct TurnSlotClear {
     state: Arc<AppState>,
@@ -184,15 +185,49 @@ pub(super) async fn handle_turn_start(
     identity: &AuthIdentity,
     p: TurnStartParams,
 ) -> Result<TurnStartResult, RpcError> {
-    let sess = load_session_for_write(state, identity, &p.session_id)?;
-    let perm = p.permission_profile.unwrap_or(sess.permission_profile);
+    start_turn(state, identity, p, None).await
+}
+
+/// Voice and OUP reserve the same turn slot and use one event/persistence pump.
+pub(crate) async fn start_turn(
+    state: &Arc<AppState>,
+    identity: &AuthIdentity,
+    p: TurnStartParams,
+    voice: Option<VoiceTurn>,
+) -> Result<TurnStartResult, RpcError> {
+    let mut sess = load_session_for_write(state, identity, &p.session_id)?;
+    if voice.is_some() && !state.config.solo_mode && !identity.is_admin() {
+        let (root, team) = super::resolve_non_admin_workspace_root(
+            state,
+            identity,
+            Some(&sess.workspace_root),
+            false,
+        )?;
+        if team != sess.team_workspace_id || sess.workspace_root.trim().is_empty() {
+            return Err(RpcError::permission_denied("invalid session workspace"));
+        }
+        sess.workspace_root = root;
+    }
+    let perm = match (
+        voice.is_some(),
+        p.permission_profile.unwrap_or(sess.permission_profile),
+    ) {
+        // A full-access Notebook may be open in another tab. Voice never
+        // inherits its unrestricted shell or file access.
+        (true, PermissionProfile::Full) => PermissionProfile::Sandbox,
+        (_, permission) => permission,
+    };
     if perm == PermissionProfile::Full && !state.config.solo_mode && !identity.is_admin() {
         return Err(RpcError::permission_denied(
             "full permission profile requires solo mode or admin authority",
         ));
     }
 
-    let turn_id = format!("trn_{}", Uuid::now_v7().simple());
+    let mut slot_handle = match &voice {
+        Some(call) => call.handle.clone(),
+        None => crate::backend::TurnHandle::new(format!("trn_{}", Uuid::now_v7().simple())),
+    };
+    let turn_id = slot_handle.turn_id.clone();
     for att in &p.media {
         match crate::files::resolve_upload_handle(
             &state.store.uploads_dir(),
@@ -225,7 +260,6 @@ pub(super) async fn handle_turn_start(
     // Reserve the active turn slot BEFORE mutating session config/history or starting the
     // backend so concurrent turn conflicts fail cleanly with zero SQLite pollution or
     // active_cancels race. `slot_guard` ensures cancel-safety if this future is dropped or panics.
-    let slot_handle = crate::backend::TurnHandle::new(turn_id.clone());
     if let Err(msg) = state
         .hub
         .register_turn(
@@ -272,7 +306,8 @@ pub(super) async fn handle_turn_start(
     let is_strict_sources = notebook
         .as_ref()
         .is_some_and(|nb| nb.grounding_mode == octos_ui_protocol::GroundingMode::StrictSources);
-    let capture_checkpoint = perm != PermissionProfile::ReadOnly && !is_strict_sources;
+    let capture_checkpoint =
+        voice.is_none() && perm != PermissionProfile::ReadOnly && !is_strict_sources;
     if capture_checkpoint {
         let state_chk = state.clone();
         let sid_chk = sess.session_id.clone();
@@ -439,7 +474,7 @@ pub(super) async fn handle_turn_start(
     let followup_route = llm_route.clone();
     let followup_model = model.clone();
     let (ev_tx, mut ev_rx) = mpsc::channel::<TurnEvent>(128);
-    let req = TurnRequest {
+    let mut req = TurnRequest {
         session_id: sess.session_id.clone(),
         turn_id: turn_id.clone(),
         workspace_root: sess.workspace_root.clone(),
@@ -460,6 +495,10 @@ pub(super) async fn handle_turn_start(
         mcp_connectors,
         notebook,
     };
+
+    if let Some(call) = &voice {
+        call.configure(&mut req, &mut slot_handle);
+    }
 
     let turn_started_at = std::time::SystemTime::now();
     let backend_handle = match state
@@ -522,6 +561,17 @@ pub(super) async fn handle_turn_start(
                     continue;
                 }
             };
+            if let Some(call) = &voice {
+                if let TurnEvent::ApprovalRequested(request) = &ev {
+                    let decision = call.approval(&request.tool_name);
+                    let _ = st
+                        .backend
+                        .respond_approval(&sid, &request.request_id, decision)
+                        .await;
+                    continue;
+                }
+                call.forward(&ev).await;
+            }
             match ev {
                 TurnEvent::Started => {
                     st.hub
@@ -878,7 +928,7 @@ pub(super) async fn handle_turn_start(
                         turn_started_at,
                         &mut turn_deliverables,
                     );
-                    let _ = st
+                    let saved = st
                         .store
                         .append_message_with_citations(octos_store::NewMessage {
                             session_id: &sid,
@@ -891,6 +941,9 @@ pub(super) async fn handle_turn_start(
                             usage: usage.as_ref(),
                             citations: &citations,
                         });
+                    if let Some(call) = &voice {
+                        call.generated(&final_text, saved.map(|_| ())).await;
+                    }
                     let deliverable_handles: Vec<String> = turn_deliverables
                         .iter()
                         .map(|item| item.handle.clone())
@@ -909,7 +962,8 @@ pub(super) async fn handle_turn_start(
                     // fast ephemeral LLM call so titles accurately reflect the topic rather
                     // than opening caveats or truncated prompts, while never overwriting a
                     // title the user manually renamed.
-                    if let Some(expected_title) = auto_title_provisional.clone()
+                    if voice.is_none()
+                        && let Some(expected_title) = auto_title_provisional.clone()
                         && followup_route.is_some()
                         && final_text.trim().chars().count() >= 20
                     {
@@ -953,7 +1007,10 @@ pub(super) async fn handle_turn_start(
                             }
                         });
                     }
-                    if followup_route.is_some() && final_text.trim().chars().count() >= 40 {
+                    if voice.is_none()
+                        && followup_route.is_some()
+                        && final_text.trim().chars().count() >= 40
+                    {
                         let st_f = st.clone();
                         let sid_f = sid.clone();
                         let tid_f = tid.clone();
@@ -1105,6 +1162,8 @@ pub(super) async fn handle_turn_start(
         }
         st.hub.finish_turn(&sid, &tid).await;
         slot_guard.disarm();
+        // Closing the voice event stream also signals that the slot is free.
+        drop(voice);
     });
 
     Ok(TurnStartResult {

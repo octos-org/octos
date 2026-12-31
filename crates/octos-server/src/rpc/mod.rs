@@ -145,6 +145,33 @@ pub(crate) fn load_session_for_read(
     Ok(sess)
 }
 
+pub(crate) fn resolve_session_workspace(
+    state: &AppState,
+    identity: &AuthIdentity,
+    requested: Option<&str>,
+    team_workspace_id: Option<&str>,
+) -> Result<(String, Option<String>), RpcError> {
+    if let Some(tws_id) = team_workspace_id.filter(|s| !s.is_empty()) {
+        let grant = state
+            .store
+            .effective_grant_for_user(identity.team_actor(), tws_id)
+            .map_err(map_team_err)?
+            .ok_or_else(|| RpcError::permission_denied("no access to team workspace"))?;
+        Ok((
+            grant.workspace_root.to_string_lossy().to_string(),
+            Some(tws_id.to_string()),
+        ))
+    } else if state.config.solo_mode || identity.is_admin() {
+        let ws = requested
+            .map(str::to_owned)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| state.config.default_workspace.to_string_lossy().to_string());
+        Ok((ws, None))
+    } else {
+        resolve_non_admin_workspace_root(state, identity, requested, true)
+    }
+}
+
 pub(crate) fn load_session_for_write(
     state: &AppState,
     identity: &AuthIdentity,
@@ -285,34 +312,12 @@ pub async fn dispatch_with_connection(
                 }
             }
             let profile_id = resolve_scoped_profile_id(identity, p.profile_id.as_deref())?;
-            let (workspace_root, team_ws_id) = if let Some(tws_id) =
-                p.team_workspace_id.as_deref().filter(|s| !s.is_empty())
-            {
-                let grant = state
-                    .store
-                    .effective_grant_for_user(identity.team_actor(), tws_id)
-                    .map_err(map_team_err)?
-                    .ok_or_else(|| RpcError::permission_denied("no access to team workspace"))?;
-                (
-                    grant.workspace_root.to_string_lossy().to_string(),
-                    Some(tws_id.to_string()),
-                )
-            } else if state.config.solo_mode || identity.is_admin() {
-                let ws = p
-                    .workspace_root
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or_else(|| {
-                        state.config.default_workspace.to_string_lossy().to_string()
-                    });
-                (ws, None)
-            } else {
-                resolve_non_admin_workspace_root(
-                    state,
-                    identity,
-                    p.workspace_root.as_deref(),
-                    true,
-                )?
-            };
+            let (workspace_root, team_ws_id) = resolve_session_workspace(
+                state,
+                identity,
+                p.workspace_root.as_deref(),
+                p.team_workspace_id.as_deref(),
+            )?;
 
             let (mut session, created) = state
                 .store
@@ -1443,7 +1448,7 @@ pub async fn dispatch_with_connection(
 }
 
 mod llm_probe;
-mod turn;
+pub(crate) mod turn;
 
 use llm_probe::{
     authorize_mcp_transport, default_base_url_for_provider, llm_catalog, test_or_fetch_llm_models,

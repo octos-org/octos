@@ -208,6 +208,64 @@ impl Store {
         Ok((sess, true))
     }
 
+    /// A voice conversation has one history per owner and authorized workspace.
+    /// Reuse a pre-migration session only in the workspace that already owns it.
+    pub fn open_voice_session(
+        &self,
+        user_id: &str,
+        workspace: &str,
+        team_workspace: Option<&str>,
+        legacy_id: &str,
+        title: &str,
+    ) -> Result<SessionSummary> {
+        let id: String = {
+            let mut conn = self.lock_conn();
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let existing = tx
+                .query_row(
+                    "SELECT id FROM sessions
+                 WHERE owner_user_id = ?1 AND profile_id = ?1 AND workspace_root = ?2
+                   AND team_workspace_id IS ?3
+                   AND (channel = 'voice' OR (channel IS NULL AND id = ?4))
+                 ORDER BY channel IS NULL LIMIT 1",
+                    params![user_id, workspace, team_workspace, legacy_id],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?;
+            let id = if let Some(id) = existing {
+                if id == legacy_id {
+                    tx.execute(
+                        "UPDATE sessions SET channel = 'voice' WHERE id = ?1 AND channel IS NULL",
+                        [&id],
+                    )?;
+                }
+                id
+            } else {
+                let id = format!("ses_{}", Uuid::now_v7().simple());
+                tx.execute(
+                    "INSERT INTO sessions
+                        (id, owner_user_id, profile_id, workspace_root, team_workspace_id, title,
+                         permission_profile, created_at_ms, updated_at_ms, channel)
+                     VALUES (?1, ?2, ?2, ?3, ?4, ?5, ?6, ?7, ?7, 'voice')",
+                    params![
+                        id,
+                        user_id,
+                        workspace,
+                        team_workspace,
+                        title,
+                        PermissionProfile::Sandbox.as_str(),
+                        now_ms()
+                    ],
+                )?;
+                id
+            };
+            tx.commit()?;
+            id
+        };
+        self.get_session(&id)?
+            .ok_or_else(|| eyre!("voice session no longer exists"))
+    }
+
     pub fn get_session(&self, session_id: &str) -> Result<Option<SessionSummary>> {
         let conn = self.read_conn();
         let sess = conn
@@ -843,6 +901,35 @@ fn highlight_snippet(text: &str, query: &str, radius: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn voice_session_is_scoped_to_user_and_workspace_across_restarts() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(dir.path())?;
+        let (old, _) = store.open_or_create_session(
+            Some("legacy"),
+            "alice",
+            "alice",
+            "/willow",
+            None,
+            Some("Personal title"),
+        )?;
+        let lake = store.open_voice_session("alice", "/lake", None, "legacy", "Voice")?;
+        assert_ne!(old.session_id, lake.session_id);
+        let willow = store.open_voice_session("alice", "/willow", None, "legacy", "Voice")?;
+        assert_eq!(old.session_id, willow.session_id);
+        assert_eq!(willow.title, "Personal title");
+        let team =
+            store.open_voice_session("alice", "/willow", Some("shared"), "legacy", "Voice")?;
+        let bob = store.open_voice_session("bob", "/willow", None, "legacy", "Voice")?;
+        assert_ne!(willow.session_id, team.session_id);
+        assert_ne!(willow.session_id, bob.session_id);
+        drop(store);
+        let store = Store::open(dir.path())?;
+        let reopened = store.open_voice_session("alice", "/lake", None, "legacy", "Voice")?;
+        assert_eq!(reopened.session_id, lake.session_id);
+        Ok(())
+    }
 
     #[test]
     fn validate_session_id_prevents_jsonl_filename_collisions() {

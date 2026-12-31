@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::{Arc, Mutex as StdMutex};
 
@@ -23,8 +24,33 @@ use crate::backend::TurnEvent;
 
 /// The history a session resumes with, from the messages stored for it.
 pub fn convert_history(records: &[MessageRecord]) -> Vec<HarnessMessage> {
+    // A live harness drops unanswered input on failure. Do the same on resume,
+    // up to the last visible reply or tool round. Standalone appends have no
+    // turn ID and may be interleaved with an interrupted turn.
+    let mut failed = HashSet::new();
+    let mut unanswered = HashSet::new();
+    for m in records.iter().rev() {
+        let Some(turn) = m.turn_id.as_deref() else {
+            continue;
+        };
+        match m.role.as_str() {
+            "error" => {
+                failed.insert(turn);
+            }
+            "assistant" if !m.content.trim().is_empty() || !m.tool_calls.is_empty() => {
+                failed.remove(turn);
+            }
+            "user" if failed.contains(turn) => {
+                unanswered.insert(m.seq);
+            }
+            _ => {}
+        }
+    }
     let mut out: Vec<HarnessMessage> = Vec::new();
     for m in records {
+        if unanswered.contains(&m.seq) {
+            continue;
+        }
         match m.role.as_str() {
             "user" => {
                 if !m.content.trim().is_empty() {
