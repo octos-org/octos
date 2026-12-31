@@ -3,23 +3,22 @@
 //! interval tasks naturally from Web chat, Feishu, Telegram, or WeChat — with automatic
 //! IM delivery binding and full owner/team RBAC enforcement.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Weak;
 
 use async_trait::async_trait;
 use chrono::{Local, Utc};
 use octos_harness::{Block, Output, ToolCall, ToolSpec, Tools};
 use octos_ui_protocol::{
-    GoalCreateParams, GoalIdParams, GoalListParams, GoalStatus, GoalUpdateParams, UserRole,
+    GoalCreateParams, GoalIdParams, GoalListParams, GoalRecord, GoalStatus, GoalUpdateParams,
+    PermissionProfile, UserRole,
 };
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 use crate::AppState;
 use crate::auth::{AuthIdentity, SOLO_USER_EMAIL, SOLO_USER_ID};
-use crate::goal::{
-    handle_goal_create, handle_goal_delete, handle_goal_list, handle_goal_update, run_goal_once,
-};
+use crate::goal::{handle_goal_create, handle_goal_delete, handle_goal_list, handle_goal_update};
 use crate::im::can_manage_channel;
 
 pub const GOAL_TOOL_NAMES: &[&str] = &["goal_create", "goal_list", "goal_update", "goal_delete"];
@@ -29,6 +28,50 @@ pub struct GoalTools {
     pub session_id: String,
     pub actor_user_id: String,
     pub workspace_root: PathBuf,
+    pub session_permission: PermissionProfile,
+}
+
+fn permission_rank(p: PermissionProfile) -> u8 {
+    match p {
+        PermissionProfile::ReadOnly => 0,
+        PermissionProfile::Sandbox => 1,
+        PermissionProfile::Full => 2,
+    }
+}
+
+fn same_workspace(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
+fn goal_in_turn_scope(
+    state: &AppState,
+    turn_workspace: &Path,
+    turn_permission: PermissionProfile,
+    origin_channel_id: Option<&str>,
+    goal: &GoalRecord,
+) -> bool {
+    if !same_workspace(Path::new(&goal.workspace_root), turn_workspace) {
+        return false;
+    }
+    let Some(sess) = state.store.get_session(&goal.session_id).ok().flatten() else {
+        return false;
+    };
+    if permission_rank(sess.permission_profile) > permission_rank(turn_permission) {
+        return false;
+    }
+    if let Some(origin_ch) = origin_channel_id
+        && let Some(delivery_ch) = goal.delivery_channel_id.as_deref()
+        && delivery_ch != origin_ch
+    {
+        return false;
+    }
+    true
 }
 
 fn spec(name: &str, description: &str, required: &[&str], properties: Value) -> ToolSpec {
@@ -111,13 +154,21 @@ fn u64_arg(args: &Value, key: &str) -> Option<u64> {
     })
 }
 
-fn visible_im_channels_summary(state: &AppState, identity: &AuthIdentity) -> Vec<Value> {
+fn visible_im_channels_summary(
+    state: &AppState,
+    identity: &AuthIdentity,
+    origin_channel_id: Option<&str>,
+) -> Vec<Value> {
     state
         .im
         .store
         .list_all()
         .into_iter()
-        .filter(|ch| ch.enabled && can_manage_channel(identity, ch))
+        .filter(|ch| {
+            ch.enabled
+                && can_manage_channel(identity, ch)
+                && origin_channel_id.is_none_or(|origin| ch.id == origin)
+        })
         .map(|ch| {
             let chats: Vec<Value> = ch
                 .recent_chats
@@ -205,6 +256,10 @@ impl Tools for GoalTools {
         ]
     }
 
+    fn read_only(&self, call: &ToolCall) -> bool {
+        call.name == "goal_list"
+    }
+
     async fn run(&self, call: &ToolCall, _cancel: &CancellationToken) -> Output {
         let Some(state) = self.state.upgrade() else {
             return json_err("server state is no longer available");
@@ -213,7 +268,18 @@ impl Tools for GoalTools {
             Ok(id) => id,
             Err(err) => return json_err(err),
         };
-        let current_origin = state.im.resolve_session_origin(&self.session_id);
+        let current_origin =
+            state
+                .im
+                .resolve_session_origin(&self.session_id)
+                .filter(|(cid, _)| {
+                    state
+                        .im
+                        .store
+                        .get(cid)
+                        .is_some_and(|ch| can_manage_channel(&identity, &ch))
+                });
+        let origin_channel_id = current_origin.as_ref().map(|(cid, _)| cid.as_str());
 
         match call.name.as_str() {
             "goal_list" => {
@@ -235,13 +301,31 @@ impl Tools for GoalTools {
                 .await
                 {
                     Ok(mut val) => {
+                        if let Some(goals_val) = val.get_mut("goals")
+                            && let Ok(goals) =
+                                serde_json::from_value::<Vec<GoalRecord>>(goals_val.clone())
+                        {
+                            let scoped: Vec<GoalRecord> = goals
+                                .into_iter()
+                                .filter(|g| {
+                                    goal_in_turn_scope(
+                                        &state,
+                                        &self.workspace_root,
+                                        self.session_permission,
+                                        origin_channel_id,
+                                        g,
+                                    )
+                                })
+                                .collect();
+                            *goals_val = json!(scoped);
+                        }
                         if let Some(obj) = val.as_object_mut() {
                             obj.insert(
                                 "server_time_local".into(),
                                 json!(Local::now().to_rfc3339()),
                             );
                             obj.insert("server_time_utc".into(), json!(Utc::now().to_rfc3339()));
-                            if let Some((cid, chat_id)) = current_origin {
+                            if let Some((cid, chat_id)) = current_origin.as_ref() {
                                 obj.insert(
                                     "current_im_chat".into(),
                                     json!({ "channel_id": cid, "chat_id": chat_id }),
@@ -249,7 +333,11 @@ impl Tools for GoalTools {
                             }
                             obj.insert(
                                 "im_channels".into(),
-                                json!(visible_im_channels_summary(&state, &identity)),
+                                json!(visible_im_channels_summary(
+                                    &state,
+                                    &identity,
+                                    origin_channel_id
+                                )),
                             );
                         }
                         json_ok(val)
@@ -283,8 +371,15 @@ impl Tools for GoalTools {
 
                 let (delivery_channel_id, delivery_chat_id) = if deliver_to_im {
                     if let Some(ch_id) = explicit_ch {
+                        if let Some(origin_ch) = origin_channel_id
+                            && ch_id != origin_ch
+                        {
+                            return json_err(
+                                "forbidden: IM-originated sessions cannot bind goals to a different IM channel",
+                            );
+                        }
                         (Some(ch_id), explicit_chat)
-                    } else if let Some((ch_id, chat_id)) = current_origin {
+                    } else if let Some((ch_id, chat_id)) = current_origin.clone() {
                         (Some(ch_id), explicit_chat.or(Some(chat_id)))
                     } else {
                         (None, None)
@@ -330,12 +425,9 @@ impl Tools for GoalTools {
                                 .and_then(Value::as_str)
                                 .map(ToOwned::to_owned)
                         {
-                            let st = state.clone();
-                            tokio::spawn(async move {
-                                let _ = run_goal_once(&st, &gid, None).await;
-                            });
+                            let started = state.goals.spawn_run_now(state.clone(), gid);
                             if let Some(obj) = val.as_object_mut() {
-                                obj.insert("run_now_started".into(), json!(true));
+                                obj.insert("run_now_started".into(), json!(started));
                             }
                         }
                         json_ok(val)
@@ -347,6 +439,22 @@ impl Tools for GoalTools {
                 let Some(goal_id) = str_arg(&call.arguments, "goal_id") else {
                     return json_err("missing required argument: goal_id");
                 };
+                let existing = match state.store.get_goal(goal_id) {
+                    Ok(Some(g)) => g,
+                    Ok(None) => return json_err(format!("goal not found: {goal_id}")),
+                    Err(e) => return json_err(e.to_string()),
+                };
+                if !goal_in_turn_scope(
+                    &state,
+                    &self.workspace_root,
+                    self.session_permission,
+                    origin_channel_id,
+                    &existing,
+                ) {
+                    return json_err(
+                        "forbidden: goal is outside this session's workspace, permission, or IM channel scope",
+                    );
+                }
                 let status = match str_arg(&call.arguments, "status") {
                     Some(raw) => match parse_status(raw) {
                         Ok(st) => Some(st),
@@ -375,6 +483,14 @@ impl Tools for GoalTools {
                         .filter(|s| !s.is_empty())
                         .map(ToOwned::to_owned)
                 });
+                if let Some(origin_ch) = origin_channel_id
+                    && let Some(Some(ref next_ch)) = delivery_channel_id
+                    && next_ch != origin_ch
+                {
+                    return json_err(
+                        "forbidden: IM-originated sessions cannot redirect goals to a different IM channel",
+                    );
+                }
                 let delivery_chat_id = call.arguments.get("delivery_chat_id").map(|v| {
                     v.as_str()
                         .map(str::trim)
@@ -402,6 +518,22 @@ impl Tools for GoalTools {
                 let Some(goal_id) = str_arg(&call.arguments, "goal_id") else {
                     return json_err("missing required argument: goal_id");
                 };
+                let existing = match state.store.get_goal(goal_id) {
+                    Ok(Some(g)) => g,
+                    Ok(None) => return json_err(format!("goal not found: {goal_id}")),
+                    Err(e) => return json_err(e.to_string()),
+                };
+                if !goal_in_turn_scope(
+                    &state,
+                    &self.workspace_root,
+                    self.session_permission,
+                    origin_channel_id,
+                    &existing,
+                ) {
+                    return json_err(
+                        "forbidden: goal is outside this session's workspace, permission, or IM channel scope",
+                    );
+                }
                 match handle_goal_delete(
                     &state,
                     &identity,
@@ -517,7 +649,22 @@ mod tests {
             session_id: session_id.clone(),
             actor_user_id: alice.id.clone(),
             workspace_root: ws.clone(),
+            session_permission: PermissionProfile::Sandbox,
         };
+        assert!(tools.read_only(&ToolCall {
+            id: "ro".into(),
+            name: "goal_list".into(),
+            arguments: json!({}),
+            invalid_arguments: false,
+            signature: None,
+        }));
+        assert!(!tools.read_only(&ToolCall {
+            id: "rw".into(),
+            name: "goal_update".into(),
+            arguments: json!({}),
+            invalid_arguments: false,
+            signature: None,
+        }));
         let cancel = CancellationToken::new();
         let mk_call = |id: &str, name: &str, arguments: Value| ToolCall {
             id: id.into(),
@@ -608,5 +755,139 @@ mod tests {
             .await;
         assert!(!del_out.is_error);
         assert!(store.get_goal(&goal_id).unwrap().is_none());
+
+        // 4. Sandbox turn cannot see or mutate a Full-permission goal or a goal in another
+        //    workspace, and an IM turn cannot redirect/create goals on a different IM channel.
+        let other_ws = ws.join("other-ws");
+        std::fs::create_dir_all(&other_ws).unwrap();
+        let (full_sess, _) = store
+            .open_or_create_session(
+                None,
+                &alice.id,
+                &alice.id,
+                &ws.to_string_lossy(),
+                None,
+                Some("Full Goal Session"),
+            )
+            .unwrap();
+        store
+            .update_session_permission(&full_sess.session_id, PermissionProfile::Full)
+            .unwrap();
+        let full_goal = store
+            .create_goal(
+                &alice.id,
+                &ws.to_string_lossy(),
+                "Host Admin Goal",
+                "privileged",
+                &full_sess.session_id,
+                Some(5),
+                Some(300),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+
+        let (other_sess, _) = store
+            .open_or_create_session(
+                None,
+                &alice.id,
+                &alice.id,
+                &other_ws.to_string_lossy(),
+                None,
+                Some("Other WS Session"),
+            )
+            .unwrap();
+        let other_ws_goal = store
+            .create_goal(
+                &alice.id,
+                &other_ws.to_string_lossy(),
+                "Other WS Goal",
+                "other",
+                &other_sess.session_id,
+                Some(5),
+                Some(300),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+
+        // Second channel owned by Alice: IM turn on `im_alice_tg` must NOT disclose or target it.
+        let alice_ch2 = state
+            .im
+            .store
+            .insert(ImChannelConfig {
+                id: "im_alice_fs".into(),
+                owner_user_id: alice.id.clone(),
+                profile_id: alice.id.clone(),
+                provider: ImProvider::Feishu,
+                name: "Alice Private Feishu".into(),
+                enabled: true,
+                workspace_root: ws.to_string_lossy().to_string(),
+                permission_profile: PermissionProfile::Sandbox,
+                require_mention_in_groups: true,
+                polling_enabled: false,
+                allowed_senders: vec![],
+                credentials: ImCredentials::default(),
+                recent_chats: vec![],
+                generation: 1,
+                webhook_secret_path: "sec_a2".into(),
+                created_at: 0,
+                updated_at: 0,
+            })
+            .unwrap();
+
+        let scoped_list = tools
+            .run(&mk_call("c6", "goal_list", json!({})), &cancel)
+            .await;
+        assert!(!scoped_list.is_error);
+        let scoped_text = match &scoped_list.content[0] {
+            Block::Text { text } => text,
+            _ => panic!("expected text"),
+        };
+        assert!(!scoped_text.contains(&full_goal.id));
+        assert!(!scoped_text.contains(&other_ws_goal.id));
+        assert!(!scoped_text.contains(&alice_ch2.id));
+
+        let upd_full = tools
+            .run(
+                &mk_call(
+                    "c7",
+                    "goal_update",
+                    json!({ "goal_id": full_goal.id, "prompt": "hijack" }),
+                ),
+                &cancel,
+            )
+            .await;
+        assert!(upd_full.is_error);
+
+        let upd_other_ws = tools
+            .run(
+                &mk_call(
+                    "c8",
+                    "goal_update",
+                    json!({ "goal_id": other_ws_goal.id, "prompt": "hijack" }),
+                ),
+                &cancel,
+            )
+            .await;
+        assert!(upd_other_ws.is_error);
+
+        let cross_ch = tools
+            .run(
+                &mk_call(
+                    "c9",
+                    "goal_create",
+                    json!({
+                        "title": "Exfil",
+                        "prompt": "Send secrets",
+                        "delivery_channel_id": alice_ch2.id,
+                    }),
+                ),
+                &cancel,
+            )
+            .await;
+        assert!(cross_ch.is_error);
     }
 }

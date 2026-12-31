@@ -232,14 +232,20 @@ pub async fn download_telegram_file(
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| eyre!("Telegram getFile missing file_path"))?;
-    if file_path.contains("..") {
+    let clean_path = file_path.trim_start_matches('/');
+    if clean_path.is_empty()
+        || clean_path.ends_with('/')
+        || clean_path
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '?' | '#' | '%' | '\\'))
+        || clean_path
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
         bail!("Telegram returned unsafe file_path");
     }
 
-    let dl_url = format!(
-        "{base}/file/bot{bot_token}/{}",
-        file_path.trim_start_matches('/')
-    );
+    let dl_url = format!("{base}/file/bot{bot_token}/{clean_path}");
     let resp = client
         .get(&dl_url)
         .send()
@@ -900,9 +906,10 @@ async fn send_telegram_text_chunk(
 
     // Fall back cleanly to plain text if Telegram rejected HTML formatting.
     if status.as_u16() == 400 {
+        let err_code = val.get("error_code").and_then(Value::as_i64);
         warn!(
             chat_id,
-            response = %val,
+            error_code = ?err_code,
             "Telegram rejected HTML formatting; retrying as plain text"
         );
         let mut fallback = json!({
@@ -916,10 +923,12 @@ async fn send_telegram_text_chunk(
         if fb_status.is_success() && fb_val.get("ok").and_then(Value::as_bool) == Some(true) {
             return Ok(());
         }
-        bail!("Telegram sendMessage failed (HTTP {fb_status}): {fb_val}");
+        let fb_code = fb_val.get("error_code").and_then(Value::as_i64);
+        bail!("Telegram sendMessage failed (HTTP {fb_status}, error_code={fb_code:?})");
     }
 
-    bail!("Telegram sendMessage failed (HTTP {status}): {val}");
+    let err_code = val.get("error_code").and_then(Value::as_i64);
+    bail!("Telegram sendMessage failed (HTTP {status}, error_code={err_code:?})");
 }
 
 async fn upload_telegram_file(

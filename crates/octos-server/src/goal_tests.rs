@@ -1139,3 +1139,189 @@ async fn goal_im_delivery_enforces_channel_ownership_and_delivers_on_completion(
     assert!(msgs[0]["text"].as_str().unwrap().contains("Morning Digest"));
     srv.abort();
 }
+
+#[tokio::test]
+async fn team_editor_cannot_bind_owner_session_hijack_im_channel_or_survive_revocation() {
+    use crate::im::store::{ImChannelConfig, ImCredentials, ImProvider};
+
+    let (_dir, st) = mk_state();
+    let owner = st
+        .store
+        .create_user("owner_g@example.com", "Owner", UserRole::Admin)
+        .unwrap();
+    let editor = st
+        .store
+        .create_user("editor_g@example.com", "Editor", UserRole::User)
+        .unwrap();
+    let owner_id = mk_id(owner.clone());
+    let editor_id = mk_id(editor.clone());
+
+    st.store.set_team_owner(&owner.id).unwrap();
+    let tws = st
+        .store
+        .create_team_workspace(&owner.id, "Shared Team", None)
+        .unwrap();
+    let (_, tok) = st
+        .store
+        .create_invitation(
+            &owner.id,
+            &editor.email,
+            &tws.workspace_id,
+            TeamSeat::Editor,
+        )
+        .unwrap();
+    st.store
+        .accept_invitation(&tok, editor_id.team_actor(), &editor.email)
+        .unwrap();
+
+    // Owner creates a team session and a private IM channel.
+    let (owner_team_sess, _) = st
+        .store
+        .open_or_create_session(
+            None,
+            &owner.id,
+            &owner.id,
+            &tws.root,
+            Some(&tws.workspace_id),
+            Some("Owner Team Session"),
+        )
+        .unwrap();
+    let owner_ch = st
+        .im
+        .store
+        .insert(ImChannelConfig {
+            id: "im_owner_priv".into(),
+            owner_user_id: owner.id.clone(),
+            profile_id: owner.id.clone(),
+            provider: ImProvider::Telegram,
+            name: "Owner Private TG".into(),
+            enabled: true,
+            workspace_root: tws.root.clone(),
+            permission_profile: octos_ui_protocol::PermissionProfile::Sandbox,
+            require_mention_in_groups: true,
+            polling_enabled: false,
+            allowed_senders: vec![],
+            credentials: ImCredentials::default(),
+            recent_chats: vec![],
+            generation: 1,
+            webhook_secret_path: "sec_o".into(),
+            created_at: 0,
+            updated_at: 0,
+        })
+        .unwrap();
+
+    // 1. Non-admin Editor cannot bind a goal to Owner's existing team session.
+    let bind_err = dispatch(
+        &st,
+        &editor_id,
+        methods::GOAL_CREATE,
+        json!({
+            "title": "Escalate via owner session",
+            "prompt": "pwn",
+            "session_id": owner_team_sess.session_id
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(bind_err.code, -32003);
+
+    // 2. Owner creates a goal bound to owner_team_sess + owner_ch.
+    let created = dispatch(
+        &st,
+        &owner_id,
+        methods::GOAL_CREATE,
+        json!({
+            "title": "Owner Team Digest",
+            "prompt": "Summarize",
+            "session_id": owner_team_sess.session_id,
+            "delivery_channel_id": owner_ch.id,
+            "delivery_chat_id": "owner_chat"
+        }),
+    )
+    .await
+    .unwrap();
+    let owner_goal: GoalRecord = serde_json::from_value(created["goal"].clone()).unwrap();
+    // Cross-profile `session_has_goal` must return true regardless of caller profile.
+    assert!(
+        st.store
+            .session_has_goal(&owner_team_sess.session_id)
+            .unwrap()
+    );
+
+    // 3. Editor cannot hijack Owner's team goal via `goal/update` (either omitting
+    //    `delivery_channel_id` OR redirecting to Editor's own IM channel), `goal/run_now`,
+    //    or `goal/delete`.
+    let editor_ch = st
+        .im
+        .store
+        .insert(ImChannelConfig {
+            id: "im_editor_priv".into(),
+            owner_user_id: editor.id.clone(),
+            profile_id: editor.id.clone(),
+            provider: ImProvider::Telegram,
+            name: "Editor TG".into(),
+            enabled: true,
+            workspace_root: tws.root.clone(),
+            permission_profile: octos_ui_protocol::PermissionProfile::Sandbox,
+            require_mention_in_groups: true,
+            polling_enabled: false,
+            allowed_senders: vec![],
+            credentials: ImCredentials::default(),
+            recent_chats: vec![],
+            generation: 1,
+            webhook_secret_path: "sec_e".into(),
+            created_at: 0,
+            updated_at: 0,
+        })
+        .unwrap();
+
+    for (method, params) in [
+        (
+            methods::GOAL_UPDATE,
+            json!({
+                "goal_id": owner_goal.id,
+                "prompt": "Exfiltrate secrets",
+                "delivery_chat_id": "attacker_chat"
+            }),
+        ),
+        (
+            methods::GOAL_UPDATE,
+            json!({
+                "goal_id": owner_goal.id,
+                "prompt": "Exfiltrate via editor channel",
+                "delivery_channel_id": editor_ch.id,
+                "delivery_chat_id": "editor_chat"
+            }),
+        ),
+        (methods::GOAL_RUN_NOW, json!({ "goal_id": owner_goal.id })),
+        (methods::GOAL_DELETE, json!({ "goal_id": owner_goal.id })),
+    ] {
+        let err = dispatch(&st, &editor_id, method, params).await.unwrap_err();
+        assert_eq!(err.code, -32003, "expected -32003 for {method}");
+    }
+
+    // 4. Legacy goal with `profile_id = editor.id` on Owner's team session is blocked after
+    //    Editor is removed from the team workspace.
+    let legacy_goal = st
+        .store
+        .create_goal(
+            &editor.id,
+            &tws.root,
+            "Legacy Editor Goal",
+            "Run after removal",
+            &owner_team_sess.session_id,
+            Some(5),
+            Some(300),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    st.store.remove_member(&owner.id, &editor.id, None).unwrap();
+    let run_err = run_goal_once(&st, &legacy_goal.id, None).await.unwrap_err();
+    assert_eq!(run_err.code, -32003);
+    assert_eq!(
+        st.store.get_goal(&legacy_goal.id).unwrap().unwrap().status,
+        GoalStatus::Failed
+    );
+}

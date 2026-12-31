@@ -488,6 +488,7 @@ pub(crate) async fn start_turn(
         allow_saved_approval_scopes: true,
         allow_user_questions: true,
         allow_web_tools: true,
+        allow_goal_tools: voice.is_none(),
         model,
         effort,
         llm_route,

@@ -64,6 +64,19 @@ impl GoalRunner {
             .remove(id);
     }
 
+    /// Spawn a background `run_goal_once` bounded by `MAX_CONCURRENT_GOALS` and server shutdown.
+    pub(crate) fn spawn_run_now(&self, state: Arc<AppState>, goal_id: String) -> bool {
+        let Ok(permit) = self.concurrency.clone().try_acquire_owned() else {
+            return false;
+        };
+        let mut shutdown_rx = state.shutdown_tx.as_ref().map(|tx| tx.subscribe());
+        tokio::spawn(async move {
+            let _permit = permit;
+            let _ = run_goal_once(&state, &goal_id, shutdown_rx.as_mut()).await;
+        });
+        true
+    }
+
     /// Spawn the single background polling task; exits cleanly on `shutdown_rx`.
     pub fn spawn(state: Arc<AppState>, mut shutdown_rx: watch::Receiver<bool>) {
         tokio::spawn(async move {
@@ -174,33 +187,28 @@ impl Drop for HubTurnClear {
     }
 }
 
-fn check_goal_owner_access(
+fn check_single_goal_principal(
     state: &AppState,
+    user_id: &str,
     sess: &SessionSummary,
 ) -> Result<Option<&'static str>, RpcError> {
-    let owner = state
-        .store
-        .get_user(&sess.owner_user_id)
-        .map_err(store_err)?;
-    if !state.config.solo_mode && owner.is_none() {
+    let user = state.store.get_user(user_id).map_err(store_err)?;
+    if !state.config.solo_mode && user.is_none() {
         return Ok(Some("goal owner account no longer exists"));
     }
-    let owner_is_admin = owner.as_ref().is_some_and(|u| u.role == UserRole::Admin);
-    if sess.permission_profile == PermissionProfile::Full
-        && !state.config.solo_mode
-        && !owner_is_admin
-    {
+    let is_admin = user.as_ref().is_some_and(|u| u.role == UserRole::Admin);
+    if sess.permission_profile == PermissionProfile::Full && !state.config.solo_mode && !is_admin {
         return Ok(Some(
             "goal owner no longer holds admin authority for full permission profile",
         ));
     }
     if let Some(tws_id) = sess.team_workspace_id.as_deref() {
-        let Some(user) = owner else {
+        let Some(u) = user else {
             return Ok(Some("goal owner account no longer exists"));
         };
         let actor = TeamActor {
-            user_id: &user.id,
-            created_ms: user.created_at.timestamp_millis(),
+            user_id: &u.id,
+            created_ms: u.created_at.timestamp_millis(),
         };
         match state
             .store
@@ -217,6 +225,22 @@ fn check_goal_owner_access(
                 return Ok(Some("goal owner access to team workspace was revoked"));
             }
         }
+    }
+    Ok(None)
+}
+
+fn check_goal_owner_access(
+    state: &AppState,
+    goal: &GoalRecord,
+    sess: &SessionSummary,
+) -> Result<Option<&'static str>, RpcError> {
+    if let Some(reason) = check_single_goal_principal(state, &sess.owner_user_id, sess)? {
+        return Ok(Some(reason));
+    }
+    if goal.profile_id != sess.owner_user_id
+        && let Some(reason) = check_single_goal_principal(state, &goal.profile_id, sess)?
+    {
+        return Ok(Some(reason));
     }
     Ok(None)
 }
@@ -274,7 +298,7 @@ async fn execute_goal_turn(
         .map_err(store_err)?
         .ok_or_else(|| RpcError::not_found(format!("session not found: {}", goal.session_id)))?;
 
-    if let Some(reason) = check_goal_owner_access(state, &sess)? {
+    if let Some(reason) = check_goal_owner_access(state, &goal, &sess)? {
         let failed = state
             .store
             .record_goal_turn_error(&goal.id, reason)
@@ -389,13 +413,25 @@ async fn deliver_goal_result_to_im(
         tracing::warn!(goal_id = %goal.id, channel_id, "goal delivery channel not found");
         return;
     };
-    let owner_is_admin = state
+    let sess_owner_is_admin = state
         .store
         .get_user(&sess.owner_user_id)
         .ok()
         .flatten()
         .is_some_and(|u| u.role == UserRole::Admin);
-    if !state.config.solo_mode && !owner_is_admin && ch.owner_user_id != sess.owner_user_id {
+    let profile_is_admin = if goal.profile_id == sess.owner_user_id {
+        sess_owner_is_admin
+    } else {
+        state
+            .store
+            .get_user(&goal.profile_id)
+            .ok()
+            .flatten()
+            .is_some_and(|u| u.role == UserRole::Admin)
+    };
+    // Never elevate a non-admin goal's IM delivery or file attachment access via an admin session owner.
+    let effective_is_admin = sess_owner_is_admin && profile_is_admin;
+    if !state.config.solo_mode && !effective_is_admin && ch.owner_user_id != goal.profile_id {
         tracing::warn!(
             goal_id = %goal.id,
             channel_id,
@@ -406,8 +442,8 @@ async fn deliver_goal_result_to_im(
     let files = crate::im::bridge::collect_outbound_files(
         state,
         &sess.workspace_root,
-        &sess.owner_user_id,
-        owner_is_admin,
+        &goal.profile_id,
+        effective_is_admin,
         attached,
     );
     let body = format!("[Goal: {}]\n\n{}", goal.title, reply_text.trim());
@@ -470,14 +506,24 @@ async fn run_registered_goal_turn(
         .map_err(store_err)?;
     let mut routes = routes.into_iter();
     let llm_route = routes.next();
-    // Re-check the owner's LIVE role on every scheduled goal turn so a demoted admin
-    // cannot retain Stdio MCP connectors (Full permission is already blocked & marked
-    // Failed before append_message in `check_goal_owner_access`).
-    let owner_is_admin = state
+    // Re-check BOTH session owner and goal profile LIVE roles on every scheduled goal turn so
+    // a demoted admin or non-admin team editor on an admin-owned session cannot escalate to
+    // admin privileges or Stdio MCP connectors.
+    let sess_owner_is_admin = state
         .store
         .get_user(&sess.owner_user_id)
         .map_err(store_err)?
         .is_some_and(|u| u.role == UserRole::Admin);
+    let profile_is_admin = if goal.profile_id == sess.owner_user_id {
+        sess_owner_is_admin
+    } else {
+        state
+            .store
+            .get_user(&goal.profile_id)
+            .map_err(store_err)?
+            .is_some_and(|u| u.role == UserRole::Admin)
+    };
+    let owner_is_admin = sess_owner_is_admin && profile_is_admin;
     let can_use_privileged = state.config.solo_mode || owner_is_admin;
     let mcp_connectors = state
         .store
@@ -494,7 +540,7 @@ async fn run_registered_goal_turn(
         workspace_root: goal.workspace_root.clone(),
         input: prompt_input,
         media: Vec::new(),
-        actor_user_id: Some(sess.owner_user_id.clone()),
+        actor_user_id: Some(goal.profile_id.clone()),
         actor_is_admin: owner_is_admin,
         history,
         permission_profile: sess.permission_profile,
@@ -502,6 +548,7 @@ async fn run_registered_goal_turn(
         allow_saved_approval_scopes: false,
         allow_user_questions: false,
         allow_web_tools: true,
+        allow_goal_tools: false,
         model: sess
             .model
             .clone()
@@ -760,7 +807,15 @@ fn authorize_goal(
         .map_err(store_err)?
     {
         return if write {
-            authorize_session_write(state, identity, &sess)
+            authorize_session_write(state, identity, &sess)?;
+            if !identity.is_admin()
+                && (goal.profile_id != identity.user.id || sess.owner_user_id != identity.user.id)
+            {
+                return Err(RpcError::permission_denied(
+                    "only the goal owner or an admin can modify, run, or delete this goal",
+                ));
+            }
+            Ok(())
         } else {
             authorize_session_read(state, identity, &sess)
         };
@@ -841,6 +896,11 @@ pub async fn handle_goal_create(
             .map_err(store_err)?
             .ok_or_else(|| RpcError::not_found(format!("session not found: {sid}")))?;
         authorize_session_write(state, identity, &sess)?;
+        if !identity.is_admin() && sess.owner_user_id != identity.user.id {
+            return Err(RpcError::permission_denied(
+                "cannot bind a goal to a session owned by another user",
+            ));
+        }
         (sess.workspace_root, sess.session_id)
     } else {
         let (ws, team_ws_id) = if let Some(tws) = p
@@ -898,7 +958,7 @@ pub async fn handle_goal_create(
             .store
             .open_or_create_session(
                 None,
-                &identity.user.id,
+                &profile_id,
                 &profile_id,
                 &ws,
                 team_ws_id.as_deref(),
@@ -951,10 +1011,20 @@ pub async fn handle_goal_update(
     identity: &AuthIdentity,
     p: GoalUpdateParams,
 ) -> Result<Value, RpcError> {
-    let _ = load_goal(state, identity, &p.goal_id, true)?;
-    if let Some(ref ch_opt) = p.delivery_channel_id {
-        authorize_delivery_channel(state, identity, ch_opt.as_deref())?;
+    let existing = load_goal(state, identity, &p.goal_id, true)?;
+    if let Some(existing_cid) = existing.delivery_channel_id.as_deref()
+        && let Some(existing_ch) = state.im.store.get(existing_cid)
+        && !crate::im::can_manage_channel(identity, &existing_ch)
+    {
+        return Err(RpcError::permission_denied(
+            "cannot modify goal bound to another user's IM channel",
+        ));
     }
+    let effective_delivery_channel = match &p.delivery_channel_id {
+        Some(next_opt) => next_opt.as_deref(),
+        None => existing.delivery_channel_id.as_deref(),
+    };
+    authorize_delivery_channel(state, identity, effective_delivery_channel)?;
     let updated = state
         .store
         .update_goal(
