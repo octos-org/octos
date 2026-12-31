@@ -224,6 +224,19 @@ impl Store {
             .optional()?)
     }
 
+    /// Return `true` if any goal (regardless of `profile_id`) is bound to `session_id`.
+    pub fn session_has_goal(&self, session_id: &str) -> Result<bool> {
+        let exists: Option<i64> = self
+            .read_conn()
+            .query_row(
+                "SELECT 1 FROM goals WHERE session_id = ?1 LIMIT 1",
+                params![session_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(exists.is_some())
+    }
+
     pub fn list_goals(
         &self,
         profile_id: Option<&str>,

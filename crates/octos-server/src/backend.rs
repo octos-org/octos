@@ -70,6 +70,7 @@ pub struct TurnRequest {
     pub allow_saved_approval_scopes: bool,
     pub allow_user_questions: bool,
     pub allow_web_tools: bool,
+    pub allow_goal_tools: bool,
     pub model: Option<String>,
     pub effort: Option<String>,
     pub llm_route: Option<LlmRouteSecret>,

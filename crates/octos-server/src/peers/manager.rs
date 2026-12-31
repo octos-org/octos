@@ -624,6 +624,7 @@ impl PeerManager {
             allow_saved_approval_scopes: true,
             allow_user_questions: false,
             allow_web_tools: true,
+            allow_goal_tools: false,
             model: peer.model.clone(),
             effort: peer.effort.clone(),
             llm_route,

@@ -738,6 +738,7 @@ async fn execute_im_turn(
         allow_saved_approval_scopes: false,
         allow_user_questions: false,
         allow_web_tools: true,
+        allow_goal_tools: true,
         model: profile.as_ref().and_then(|p| p.default_model.clone()),
         effort: profile.as_ref().and_then(|p| p.default_effort.clone()),
         llm_route,
@@ -1009,6 +1010,11 @@ pub async fn deliver_proactive_message(
     };
     if !cfg.enabled {
         bail!("IM channel `{}` is disabled", cfg.name);
+    }
+    let (_, _, denied_reason) = check_channel_owner_access(state, &cfg)?;
+    if let Some(reason) = denied_reason {
+        state.im.store.record_error(&cfg.id, reason.to_string());
+        bail!("{reason}");
     }
     let resolved_chat = chat_id
         .map(str::trim)

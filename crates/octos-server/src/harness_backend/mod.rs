@@ -781,23 +781,22 @@ impl TurnBackend for HarnessTurnBackend {
                         team_workspace_id,
                         board_id,
                     }));
-                    // Attach natural-language Goal / Cron scheduling tools to normal
-                    // interactive and IM sessions (not autonomous Goal sessions to avoid
-                    // recursive self-spawning schedules).
-                    if let Some(weak_state) = app_state_weak.as_ref()
+                    // Attach natural-language Goal / Cron scheduling tools ONLY to normal
+                    // interactive and IM sessions (never autonomous Goal/Peer/Voice turns,
+                    // verified by both `req.allow_goal_tools` and cross-profile `session_has_goal`).
+                    if req.allow_goal_tools
+                        && let Some(weak_state) = app_state_weak.as_ref()
                         && let Some(st) = weak_state.upgrade()
                     {
-                        let is_goal_session = st
-                            .store
-                            .list_goals(Some(&owner), None)
-                            .ok()
-                            .is_some_and(|gs| gs.iter().any(|g| g.session_id == req.session_id));
+                        let is_goal_session =
+                            st.store.session_has_goal(&req.session_id).unwrap_or(true);
                         if !is_goal_session {
                             agent = agent.with_tools(Arc::new(crate::goal_tools::GoalTools {
                                 state: weak_state.clone(),
                                 session_id: req.session_id.clone(),
                                 actor_user_id: owner,
                                 workspace_root: ws_path.clone(),
+                                session_permission: req.permission_profile,
                             }));
                         }
                     }

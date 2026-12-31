@@ -1244,6 +1244,7 @@ async fn server_turn_bounds_truncation_recovery_by_catalog_max_output() {
         allow_saved_approval_scopes: true,
         allow_user_questions: true,
         allow_web_tools: true,
+        allow_goal_tools: false,
         model: Some("anthropic/claude-opus-4-6".into()),
         effort: Some("high".into()),
         llm_route: None,

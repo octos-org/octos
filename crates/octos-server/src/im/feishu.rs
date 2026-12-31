@@ -40,6 +40,9 @@ const MSG_TYPE_PONG: &str = "pong";
 const DEFAULT_PING_INTERVAL_SECS: u64 = 90;
 const FRAGMENT_TTL_SECS: u64 = 30;
 const MAX_FRAGMENT_PARTS: usize = 32;
+const MAX_FRAGMENT_ENTRIES: usize = 128;
+const MAX_FRAGMENT_TOTAL_BYTES: usize = 4 * 1024 * 1024;
+const MAX_WS_FRAME_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct FrameHeader {
@@ -216,12 +219,16 @@ fn decode_varint(buf: &[u8], pos: &mut usize) -> Result<u64> {
 }
 
 fn decode_bytes<'a>(buf: &'a [u8], pos: &mut usize) -> Result<&'a [u8]> {
-    let len = decode_varint(buf, pos)? as usize;
-    if *pos + len > buf.len() {
+    let raw_len = decode_varint(buf, pos)?;
+    let len = usize::try_from(raw_len).map_err(|_| eyre!("length-delimited field overflow"))?;
+    let end = pos
+        .checked_add(len)
+        .ok_or_else(|| eyre!("length-delimited field overflow"))?;
+    if end > buf.len() {
         bail!("unexpected end of length-delimited field");
     }
-    let slice = &buf[*pos..*pos + len];
-    *pos += len;
+    let slice = &buf[*pos..end];
+    *pos = end;
     Ok(slice)
 }
 
@@ -286,6 +293,7 @@ fn encode_header(h: &FrameHeader) -> Vec<u8> {
 
 struct FragmentBuffer {
     parts: Vec<Option<Vec<u8>>>,
+    total_bytes: usize,
     created: Instant,
 }
 
@@ -305,7 +313,14 @@ impl FragmentAssembler {
         let now = Instant::now();
         self.entries
             .retain(|_, v| now.duration_since(v.created).as_secs() < FRAGMENT_TTL_SECS);
-        if sum == 0 || sum > MAX_FRAGMENT_PARTS || seq >= sum {
+        if sum == 0
+            || sum > MAX_FRAGMENT_PARTS
+            || seq >= sum
+            || data.len() > MAX_FRAGMENT_TOTAL_BYTES
+        {
+            return None;
+        }
+        if !self.entries.contains_key(msg_id) && self.entries.len() >= MAX_FRAGMENT_ENTRIES {
             return None;
         }
         let entry = self
@@ -313,15 +328,26 @@ impl FragmentAssembler {
             .entry(msg_id.to_string())
             .or_insert_with(|| FragmentBuffer {
                 parts: vec![None; sum],
+                total_bytes: 0,
                 created: now,
             });
         if entry.parts.len() != sum {
             return None;
         }
+        let prev_len = entry.parts[seq].as_ref().map_or(0, Vec::len);
+        let next_total = entry
+            .total_bytes
+            .saturating_sub(prev_len)
+            .checked_add(data.len())?;
+        if next_total > MAX_FRAGMENT_TOTAL_BYTES {
+            self.entries.remove(msg_id);
+            return None;
+        }
+        entry.total_bytes = next_total;
         entry.parts[seq] = Some(data);
         if entry.parts.iter().all(Option::is_some) {
             let finished = self.entries.remove(msg_id)?;
-            let mut joined = Vec::new();
+            let mut joined = Vec::with_capacity(finished.total_bytes);
             for p in finished.parts.into_iter().flatten() {
                 joined.extend_from_slice(&p);
             }
@@ -383,7 +409,7 @@ async fn get_tenant_access_token(
         })
 }
 
-fn format_ws_endpoint_error(base: &str, code: i64, msg: &str) -> String {
+fn format_ws_endpoint_error(base: &str, code: i64) -> String {
     if code == 1000040351 {
         let hint = if base.contains("larksuite.com") {
             "domain mismatch or invalid App Secret — if this app is on mainland Feishu, switch API base URL to https://open.feishu.cn"
@@ -392,12 +418,7 @@ fn format_ws_endpoint_error(base: &str, code: i64, msg: &str) -> String {
         };
         return format!("Feishu WS endpoint error (code {code}): {hint}");
     }
-    let clean_msg = msg.trim();
-    if clean_msg.is_empty() {
-        format!("Feishu WS endpoint error (code {code})")
-    } else {
-        format!("Feishu WS endpoint error (code {code}): {clean_msg}")
-    }
+    format!("Feishu WS endpoint error (code {code})")
 }
 
 async fn fetch_ws_endpoint(cfg: &ImChannelConfig, allow_private: bool) -> Result<(String, u64)> {
@@ -432,8 +453,7 @@ async fn fetch_ws_endpoint(cfg: &ImChannelConfig, allow_private: bool) -> Result
         .wrap_err("Feishu WS endpoint response is not valid JSON")?;
     let code = val.get("code").and_then(Value::as_i64).unwrap_or(0);
     if code != 0 {
-        let msg = val.get("msg").and_then(Value::as_str).unwrap_or("");
-        bail!("{}", format_ws_endpoint_error(&base, code, msg));
+        bail!("{}", format_ws_endpoint_error(&base, code));
     }
     let data = val
         .get("data")
@@ -455,16 +475,72 @@ async fn fetch_ws_endpoint(cfg: &ImChannelConfig, allow_private: bool) -> Result
     Ok((ws_url, ping_interval))
 }
 
-fn validate_feishu_ws_url(ws_url: &str, allow_private: bool) -> Result<()> {
-    let parsed = url::Url::parse(ws_url).map_err(|e| eyre!("invalid Feishu WS URL: {e}"))?;
-    let http_equiv = match parsed.scheme() {
-        "wss" => ws_url.replacen("wss://", "https://", 1),
-        "ws" => ws_url.replacen("ws://", "http://", 1),
-        other => bail!("unsupported Feishu WS URL scheme `{other}`"),
-    };
-    crate::mcp::validate_http_url_static(&http_equiv, allow_private)
+fn validate_feishu_ws_url(ws_url: &str, allow_private: bool) -> Result<reqwest::Url> {
+    let trimmed = ws_url.trim();
+    if trimmed
+        .chars()
+        .any(|c| c.is_control() || c.is_ascii_whitespace() || c == '\\')
+    {
+        bail!("Feishu WS URL contains invalid characters");
+    }
+    let mut parsed =
+        reqwest::Url::parse(trimmed).map_err(|e| eyre!("invalid Feishu WS URL: {e}"))?;
+    if !matches!(parsed.scheme(), "ws" | "wss") {
+        bail!("unsupported Feishu WS URL scheme `{}`", parsed.scheme());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        bail!("Feishu WS URL must not contain embedded credentials");
+    }
+    octos_harness::net_guard::validate_and_canonicalize_url_host(&mut parsed, allow_private)
         .map_err(|e| eyre!("Feishu WS URL blocked: {e}"))?;
-    Ok(())
+    Ok(parsed)
+}
+
+async fn connect_safe_feishu_ws(
+    ws_url: &str,
+    allow_private: bool,
+) -> Result<
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
+> {
+    let parsed = validate_feishu_ws_url(ws_url, allow_private)?;
+    let host_str = parsed
+        .host_str()
+        .ok_or_else(|| eyre!("Feishu WS URL missing host"))?;
+    let port = parsed
+        .port_or_known_default()
+        .ok_or_else(|| eyre!("Feishu WS URL missing port"))?;
+    let lookup_host = host_str.trim_start_matches('[').trim_end_matches(']');
+    let addrs: Vec<std::net::SocketAddr> = tokio::time::timeout(
+        OUTBOUND_TIMEOUT,
+        tokio::net::lookup_host((lookup_host, port)),
+    )
+    .await
+    .map_err(|_| eyre!("Feishu WS DNS lookup timed out"))?
+    .map_err(|e| eyre!("Feishu WS DNS lookup failed: {e}"))?
+    .collect();
+    if addrs.is_empty() {
+        bail!("Feishu WS host resolved to no addresses");
+    }
+    if !allow_private {
+        let ips: Vec<std::net::IpAddr> = addrs.iter().map(std::net::SocketAddr::ip).collect();
+        octos_harness::net_guard::validate_resolved_ips(host_str, &ips)
+            .map_err(|e| eyre!("Feishu WS URL blocked: {e}"))?;
+    }
+    let tcp = tokio::time::timeout(OUTBOUND_TIMEOUT, tokio::net::TcpStream::connect(&addrs[..]))
+        .await
+        .map_err(|_| eyre!("Feishu WS TCP connect timed out"))?
+        .map_err(|_| eyre!("Feishu WS TCP connect failed"))?;
+    let mut ws_cfg = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default();
+    ws_cfg.max_message_size = Some(MAX_WS_FRAME_BYTES);
+    ws_cfg.max_frame_size = Some(MAX_WS_FRAME_BYTES);
+    let (stream, _) = tokio::time::timeout(
+        OUTBOUND_TIMEOUT,
+        tokio_tungstenite::client_async_tls_with_config(parsed.as_str(), tcp, Some(ws_cfg), None),
+    )
+    .await
+    .map_err(|_| eyre!("Feishu WS handshake timed out"))?
+    .map_err(|_| eyre!("Feishu WS handshake failed"))?;
+    Ok(stream)
 }
 
 fn parse_service_id_from_url(ws_url: &str) -> i32 {
@@ -764,9 +840,10 @@ pub async fn run_feishu_ws(
         };
 
         let service_id = parse_service_id_from_url(&ws_url);
-        let ws_stream = match tokio_tungstenite::connect_async(&ws_url).await {
-            Ok((stream, _)) => stream,
+        let ws_stream = match connect_safe_feishu_ws(&ws_url, allow_private).await {
+            Ok(stream) => stream,
             Err(err) => {
+                warn!(channel_id = %channel_id, error = %err, "Feishu WS connect failed");
                 state
                     .im
                     .store
@@ -1112,12 +1189,12 @@ mod tests {
 
     #[test]
     fn ws_endpoint_error_1000040351_explains_feishu_vs_lark_domain_switch() {
-        let cn_err = format_ws_endpoint_error("https://open.feishu.cn", 1000040351, "");
+        let cn_err = format_ws_endpoint_error("https://open.feishu.cn", 1000040351);
         assert!(cn_err.contains("open.larksuite.com"));
-        let intl_err = format_ws_endpoint_error("https://open.larksuite.com", 1000040351, "");
+        let intl_err = format_ws_endpoint_error("https://open.larksuite.com", 1000040351);
         assert!(intl_err.contains("open.feishu.cn"));
-        let other = format_ws_endpoint_error("https://open.feishu.cn", 99991663, "invalid token");
-        assert!(other.contains("invalid token"));
+        let other = format_ws_endpoint_error("https://open.feishu.cn", 99991663);
+        assert_eq!(other, "Feishu WS endpoint error (code 99991663)");
     }
 
     #[test]
@@ -1352,5 +1429,45 @@ mod tests {
         let _ = tokio::time::timeout(Duration::from_secs(3), runner).await;
         ws_task.abort();
         http_task.abort();
+    }
+
+    #[tokio::test]
+    async fn feishu_ws_ssrf_and_protobuf_fragment_hardening() {
+        for bad in [
+            "ws://127.0.0.1:9000/ws",
+            "ws://169.254.169.254/latest",
+            "ws://2852039166../ws",
+            "ws://localhost:8080/ws",
+            "wss://user:pass@open.feishu.cn/ws",
+            "http://open.feishu.cn/ws",
+        ] {
+            assert!(
+                connect_safe_feishu_ws(bad, false).await.is_err(),
+                "expected connect_safe_feishu_ws to reject `{bad}`"
+            );
+        }
+
+        // Protobuf varint length overflow (u64::MAX) must return Err, never panic.
+        let mut crafted = vec![0xFF; 9];
+        crafted.push(0x01); // 10-byte varint encoding u64::MAX
+        let mut pos = 0;
+        assert!(decode_bytes(&crafted, &mut pos).is_err());
+
+        // FragmentAssembler bounds entry count and total bytes.
+        let mut asm = FragmentAssembler::default();
+        for i in 0..MAX_FRAGMENT_ENTRIES {
+            assert!(asm.push(&format!("m{i}"), 2, 0, vec![1u8; 4]).is_none());
+        }
+        assert!(asm.push("overflow_msg", 2, 0, vec![1u8; 4]).is_none());
+        let mut asm2 = FragmentAssembler::default();
+        assert!(
+            asm2.push("big", 2, 0, vec![0u8; MAX_FRAGMENT_TOTAL_BYTES])
+                .is_none()
+        );
+        assert!(asm2.push("big", 2, 1, vec![0u8; 1]).is_none());
+
+        // Error formatter returns static code/hint without echoing remote message strings.
+        let err_str = format_ws_endpoint_error("https://open.feishu.cn", 42);
+        assert_eq!(err_str, "Feishu WS endpoint error (code 42)");
     }
 }
