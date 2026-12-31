@@ -180,31 +180,55 @@ pub async fn dispatch(
         methods::PEER_PREPARE => {
             let p: PeerPrepareParams = parse_params(params)?;
             let sess = load_session_for_write(state, identity, &p.session_id)?;
+            if let Ok(Some(existing)) = state.store.get_peer(&p.slug) {
+                let _ = load_session_for_write(state, identity, &existing.peer_session_id)?;
+            }
             let kind = p.kind.map(from_peer_kind).unwrap_or(PeerKind::Task);
+            let explicit_cwd = p.cwd.as_deref().map(str::trim).filter(|s| !s.is_empty());
             let (cwd, team_workspace_id, repo_ceiling) =
                 if state.config.solo_mode || identity.is_admin() {
-                    let cwd = p
-                        .cwd
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(PathBuf::from)
-                        .unwrap_or_else(|| PathBuf::from(&sess.workspace_root));
-                    (cwd, sess.team_workspace_id.clone(), None)
+                    match explicit_cwd {
+                        Some(raw) => {
+                            let cwd_path = PathBuf::from(raw);
+                            let keep_tws = sess.team_workspace_id.is_some()
+                                && std::fs::canonicalize(&cwd_path)
+                                    .ok()
+                                    .zip(std::fs::canonicalize(&sess.workspace_root).ok())
+                                    .is_some_and(|(c, s)| c.starts_with(s));
+                            let tws = if keep_tws {
+                                sess.team_workspace_id.clone()
+                            } else {
+                                None
+                            };
+                            (cwd_path, tws, None)
+                        }
+                        None => (
+                            PathBuf::from(&sess.workspace_root),
+                            sess.team_workspace_id.clone(),
+                            None,
+                        ),
+                    }
                 } else {
-                    let raw = p
-                        .cwd
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or(sess.workspace_root.as_str());
-                    let (resolved, resolved_tws, ceiling) =
-                        resolve_non_admin_writable_workspace(state, identity, raw)?;
-                    (
-                        resolved,
-                        resolved_tws.or_else(|| sess.team_workspace_id.clone()),
-                        Some(ceiling),
-                    )
+                    match explicit_cwd {
+                        Some(raw) => {
+                            let (resolved, resolved_tws, ceiling) =
+                                resolve_non_admin_writable_workspace(state, identity, raw)?;
+                            (resolved, resolved_tws, Some(ceiling))
+                        }
+                        None => {
+                            let (resolved, resolved_tws, ceiling) =
+                                resolve_non_admin_writable_workspace(
+                                    state,
+                                    identity,
+                                    &sess.workspace_root,
+                                )?;
+                            (
+                                resolved,
+                                resolved_tws.or_else(|| sess.team_workspace_id.clone()),
+                                Some(ceiling),
+                            )
+                        }
+                    }
                 };
             if p.worktree
                 && let Some(ref ceiling) = repo_ceiling
@@ -304,6 +328,7 @@ pub async fn dispatch(
                 .map_err(|e| RpcError::internal(e.to_string()))?
                 .ok_or_else(|| RpcError::not_found(format!("peer `{}` not found", p.slug)))?;
             let _ = load_session_for_write(state, identity, &peer.originator_session_id)?;
+            let _ = load_session_for_write(state, identity, &peer.peer_session_id)?;
             let res = state
                 .peers
                 .send_input(
@@ -418,6 +443,12 @@ pub async fn dispatch(
         }
         methods::PEER_REOPEN => {
             let p: PeerSlugParams = parse_params(params)?;
+            let existing = state
+                .store
+                .get_peer(&p.slug)
+                .map_err(|e| RpcError::internal(e.to_string()))?
+                .ok_or_else(|| RpcError::not_found(format!("peer `{}` not found", p.slug)))?;
+            let _ = load_session_for_write(state, identity, &existing.peer_session_id)?;
             let peer = state
                 .peers
                 .reopen_peer(&p.slug, &identity.user.id)
@@ -435,6 +466,12 @@ pub async fn dispatch(
         }
         methods::PEER_CONTEXT_OPEN => {
             let p: PeerContextOpenParams = parse_params(params)?;
+            let existing = state
+                .store
+                .get_peer(&p.slug)
+                .map_err(|e| RpcError::internal(e.to_string()))?
+                .ok_or_else(|| RpcError::not_found(format!("peer `{}` not found", p.slug)))?;
+            let _ = load_session_for_write(state, identity, &existing.peer_session_id)?;
             let share_history = p.share_history.map(|sh| ShareHistoryParams {
                 last_n: sh.last_n,
                 max_bytes: sh.max_bytes,
@@ -488,6 +525,7 @@ pub async fn dispatch(
                 if peer.owner_user_id != identity.user.id && !identity.is_admin() {
                     return Err(RpcError::permission_denied("peer belongs to another user"));
                 }
+                let _ = load_session_for_write(state, identity, &peer.peer_session_id)?;
                 if is_host_owned_peer(&peer)
                     && !host_token_matches(
                         peer.host_token_sha256.as_deref(),

@@ -496,6 +496,37 @@ impl PeerManager {
         if peer.owner_user_id != owner_user_id && !actor_is_admin {
             return Err(format!("forbidden: peer `{slug}` belongs to another user"));
         }
+        if !actor_is_admin
+            && let Some(peer_sess) = self
+                .store
+                .get_session(&peer.peer_session_id)
+                .map_err(|e| e.to_string())?
+            && let Some(ref tws_id) = peer_sess.team_workspace_id
+        {
+            let Some(user) = self
+                .store
+                .get_user(owner_user_id)
+                .map_err(|e| e.to_string())?
+            else {
+                return Err("forbidden: peer owner account no longer exists".into());
+            };
+            let actor = octos_store::TeamActor {
+                user_id: &user.id,
+                created_ms: user.created_at.timestamp_millis(),
+            };
+            match self
+                .store
+                .effective_grant_for_user(actor, tws_id)
+                .map_err(|e| e.to_string())?
+            {
+                Some(g) if g.seat.can_write() => {}
+                _ => {
+                    return Err(format!(
+                        "forbidden: no write access to team workspace for peer `{slug}`"
+                    ));
+                }
+            }
+        }
         if peer.status == PeerStatus::Closed || peer.status == PeerStatus::Purged {
             return Err(format!(
                 "peer `{slug}` is {} and cannot accept input",
@@ -1193,14 +1224,7 @@ impl PeerManager {
             .get_session(&peer.peer_session_id)
             .ok()
             .flatten()
-            .and_then(|s| s.team_workspace_id)
-            .or_else(|| {
-                self.store
-                    .get_session(&peer.originator_session_id)
-                    .ok()
-                    .flatten()
-                    .and_then(|s| s.team_workspace_id)
-            });
+            .and_then(|s| s.team_workspace_id);
 
         self.store
             .open_or_create_session(

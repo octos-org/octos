@@ -1399,8 +1399,88 @@ async fn non_admin_peer_prepare_blocks_arbitrary_cwd_and_foreign_board_id() {
         Some(tws.workspace_id.as_str())
     );
 
-    // Remove Bob from the team workspace -> Bob immediately loses read/write access to peer_sid.
+    // Remove Bob from the team workspace -> Bob immediately loses read/write access to peer_sid
+    // AND cannot keep executing into the revoked team workspace via `peer/send_input`,
+    // `PeerTools` (`send_input`), or `peer/reopen`.
     store.remove_member(&alice.id, &bob.id, None).unwrap();
     assert!(crate::rpc::authorize_session_read(&state, &id_bob, &peer_sess).is_err());
     assert!(crate::rpc::authorize_session_write(&state, &id_bob, &peer_sess).is_err());
+
+    let err_send_rpc = crate::rpc::dispatch(
+        &state,
+        &id_bob,
+        methods::PEER_SEND_INPUT,
+        json!({ "slug": "editor-team-peer", "input": "read secrets" }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        err_send_rpc.code,
+        octos_ui_protocol::rpc_error_codes::PERMISSION_DENIED
+    );
+
+    let err_send_mgr = state
+        .peers
+        .send_input(
+            "editor-team-peer",
+            &bob.id,
+            false,
+            "read secrets via PeerTools",
+            TurnOrigin {
+                kind: TurnOriginKind::SystemAgent,
+                label: None,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        err_send_mgr.to_ascii_lowercase().contains("forbidden"),
+        "expected forbidden from PeerManager::send_input after revocation, got: {err_send_mgr}"
+    );
+
+    let err_reopen = crate::rpc::dispatch(
+        &state,
+        &id_bob,
+        methods::PEER_REOPEN,
+        json!({ "slug": "editor-team-peer" }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        err_reopen.code,
+        octos_ui_protocol::rpc_error_codes::PERMISSION_DENIED
+    );
+
+    // 5. Creating a peer from a team session with an explicit personal `cwd` must NOT tag
+    //    `peer_session_id` with the team workspace ID (preventing private-dir exposure to team).
+    let (tws_sess, _) = store
+        .open_or_create_session(
+            None,
+            &alice.id,
+            &alice.id,
+            &tws.root,
+            Some(&tws.workspace_id),
+            Some("Alice Team Session"),
+        )
+        .unwrap();
+    let alice_personal = store.personal_workspace_dir(&alice.id).unwrap();
+    std::fs::create_dir_all(&alice_personal).unwrap();
+    let priv_peer = crate::rpc::dispatch(
+        &state,
+        &id_alice,
+        methods::PEER_PREPARE,
+        json!({
+            "session_id": tws_sess.session_id,
+            "slug": "alice-private-from-team",
+            "cwd": alice_personal.display().to_string(),
+        }),
+    )
+    .await
+    .unwrap();
+    let priv_peer_sid = priv_peer["peer"]["peer_session_id"].as_str().unwrap();
+    let priv_peer_sess = store.get_session(priv_peer_sid).unwrap().unwrap();
+    assert_eq!(
+        priv_peer_sess.team_workspace_id, None,
+        "explicit personal cwd must not inherit team_workspace_id"
+    );
 }

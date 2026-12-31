@@ -374,6 +374,9 @@ fn verify_confined_worktree_path(data_dir: &Path, worktree_path: &Path) -> Resul
         }
         return Ok(canon);
     }
+    if !worktree_path.starts_with(&canon_base) || worktree_path == canon_base {
+        return Err("forbidden: peer worktree path escapes peer-worktrees directory".into());
+    }
     Ok(worktree_path.to_path_buf())
 }
 
