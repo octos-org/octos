@@ -7,6 +7,7 @@ pub mod board_bridge;
 mod board_rpc;
 pub mod files;
 pub mod goal;
+pub mod goal_tools;
 pub mod harness_backend;
 pub mod hub;
 pub mod im;
@@ -173,7 +174,7 @@ impl AppState {
             store.data_dir().to_path_buf(),
         ));
         let im = Arc::new(ImBridge::new(store.clone()));
-        Arc::new(Self {
+        let state = Arc::new(Self {
             instance_id: format!("srv_{}", Uuid::now_v7().simple()),
             config,
             store,
@@ -186,7 +187,9 @@ impl AppState {
             goals: Arc::new(GoalRunner::new()),
             im,
             shutdown_tx,
-        })
+        });
+        state.backend.attach_app_state(Arc::downgrade(&state));
+        state
     }
 }
 
@@ -299,6 +302,15 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             patch(im::update_channel).delete(im::delete_channel),
         )
         .route("/api/im/channels/{id}/test", post(im::test_channel))
+        .route("/api/im/channels/{id}/send", post(im::send_direct))
+        .route(
+            "/api/im/channels/{id}/wechat/qr-start",
+            post(im::wechat_qr_start),
+        )
+        .route(
+            "/api/im/channels/{id}/wechat/qr-poll",
+            post(im::wechat_qr_poll),
+        )
         // Authenticated OASP v0.3.0 semantic KV & anchor management routes
         .route(
             "/api/sessions/{id}/oasp/anchors",

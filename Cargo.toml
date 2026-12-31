@@ -65,6 +65,7 @@ tokio-tungstenite = { version = "0.26", default-features = false, features = ["c
 webpki-root-certs = "1"
 oasp-sdk = { git = "https://github.com/OminiX-ai/oasp-sdk-rs.git", tag = "v0.3.0", default-features = false }
 percent-encoding = "2"
+qrcodegen = "1.8"
 url = "2"
 
 # Storage & crypto

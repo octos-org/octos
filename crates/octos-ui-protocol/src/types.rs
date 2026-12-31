@@ -1214,6 +1214,10 @@ pub struct GoalRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cron_expr: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_channel_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_chat_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_summary: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
@@ -1251,6 +1255,10 @@ pub struct GoalCreateParams {
     #[serde(default)]
     pub cron_expr: Option<String>,
     #[serde(default)]
+    pub delivery_channel_id: Option<String>,
+    #[serde(default)]
+    pub delivery_chat_id: Option<String>,
+    #[serde(default)]
     pub session_id: Option<String>,
 }
 
@@ -1274,4 +1282,8 @@ pub struct GoalUpdateParams {
     pub interval_secs: Option<Option<u64>>,
     #[serde(default)]
     pub cron_expr: Option<Option<String>>,
+    #[serde(default)]
+    pub delivery_channel_id: Option<Option<String>>,
+    #[serde(default)]
+    pub delivery_chat_id: Option<Option<String>>,
 }

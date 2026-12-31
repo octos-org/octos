@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 const MAX_DEDUP_EVENTS: usize = 2048;
+const MAX_RECENT_CHATS: usize = 32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -22,6 +23,7 @@ pub enum ImProvider {
     Wecom,
     Slack,
     Telegram,
+    Wechat,
 }
 
 impl ImProvider {
@@ -31,6 +33,7 @@ impl ImProvider {
             Self::Wecom => "wecom",
             Self::Slack => "slack",
             Self::Telegram => "telegram",
+            Self::Wechat => "wechat",
         }
     }
 
@@ -40,7 +43,14 @@ impl ImProvider {
             Self::Wecom => "WeCom",
             Self::Slack => "Slack",
             Self::Telegram => "Telegram",
+            Self::Wechat => "WeChat",
         }
+    }
+
+    /// Whether this provider supports outbound long-lived pull/WebSocket transport
+    /// that works behind NAT without a public webhook URL.
+    pub fn supports_long_connection(self) -> bool {
+        matches!(self, Self::Feishu | Self::Telegram | Self::Wechat)
     }
 }
 
@@ -122,6 +132,45 @@ impl ImCredentials {
     }
 }
 
+/// Persisted metadata for recently active external chats (enables UI target selection,
+/// proactive Goal delivery, and persistent WeChat iLink `context_token` replies).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ImRecentChat {
+    pub chat_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_sender_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_sender_name: Option<String>,
+    pub last_active_at: u64,
+    /// Platform-specific reply token (e.g. WeChat iLink `context_token`); never echoed to UI.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_token: Option<String>,
+}
+
+/// Redacted view of a recent chat returned to UI clients.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ImRecentChatView {
+    pub chat_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_sender_name: Option<String>,
+    pub last_active_at: u64,
+}
+
+impl ImRecentChat {
+    pub fn to_view(&self) -> ImRecentChatView {
+        ImRecentChatView {
+            chat_id: self.chat_id.clone(),
+            title: self.title.clone(),
+            last_sender_name: self.last_sender_name.clone(),
+            last_active_at: self.last_active_at,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ImChannelConfig {
     pub id: String,
@@ -134,12 +183,17 @@ pub struct ImChannelConfig {
     pub permission_profile: PermissionProfile,
     #[serde(default = "default_true")]
     pub require_mention_in_groups: bool,
+    /// Enables outbound long connection (Feishu WS / Telegram long-poll / WeChat iLink poll).
     #[serde(default)]
     pub polling_enabled: bool,
     #[serde(default)]
     pub allowed_senders: Vec<String>,
     #[serde(default)]
     pub credentials: ImCredentials,
+    #[serde(default)]
+    pub recent_chats: Vec<ImRecentChat>,
+    #[serde(default)]
+    pub generation: u64,
     pub webhook_secret_path: String,
     pub created_at: u64,
     pub updated_at: u64,
@@ -156,6 +210,8 @@ pub struct ImChannelStats {
     pub last_event_at: Option<u64>,
     pub last_error: Option<String>,
     pub polling_active: bool,
+    #[serde(default)]
+    pub connection_state: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -172,6 +228,7 @@ pub struct ImChannelView {
     pub polling_enabled: bool,
     pub allowed_senders: Vec<String>,
     pub credentials: ImCredentialsSummary,
+    pub recent_chats: Vec<ImRecentChatView>,
     pub webhook_path: String,
     pub stats: ImChannelStats,
     pub created_at: u64,
@@ -179,7 +236,22 @@ pub struct ImChannelView {
 }
 
 impl ImChannelConfig {
-    pub fn to_view(&self, stats: ImChannelStats) -> ImChannelView {
+    pub fn to_view(&self, mut stats: ImChannelStats) -> ImChannelView {
+        if stats.connection_state.is_empty() {
+            stats.connection_state = if !self.enabled {
+                "paused".to_string()
+            } else if stats.polling_active {
+                if self.provider == ImProvider::Feishu {
+                    "connected".to_string()
+                } else {
+                    "polling".to_string()
+                }
+            } else if self.polling_enabled && self.provider.supports_long_connection() {
+                "disconnected".to_string()
+            } else {
+                "webhook".to_string()
+            };
+        }
         ImChannelView {
             id: self.id.clone(),
             owner_user_id: self.owner_user_id.clone(),
@@ -193,6 +265,11 @@ impl ImChannelConfig {
             polling_enabled: self.polling_enabled,
             allowed_senders: self.allowed_senders.clone(),
             credentials: self.credentials.summary(),
+            recent_chats: self
+                .recent_chats
+                .iter()
+                .map(ImRecentChat::to_view)
+                .collect(),
             webhook_path: format!("/api/im/webhook/{}/{}", self.id, self.webhook_secret_path),
             stats,
             created_at: self.created_at,
@@ -284,6 +361,9 @@ impl ImChannelStore {
         if !cfg.webhook_secret_path.is_empty() {
             out.webhook_secret_path = self.store.encrypt_secret(&cfg.webhook_secret_path)?;
         }
+        for chat in &mut out.recent_chats {
+            chat.context_token = self.encrypt_opt(&chat.context_token)?;
+        }
         Ok(out)
     }
 
@@ -296,6 +376,9 @@ impl ImChannelStore {
         cfg.credentials.encrypt_key = self.decrypt_opt(&cfg.credentials.encrypt_key)?;
         if !cfg.webhook_secret_path.is_empty() {
             cfg.webhook_secret_path = self.store.decrypt_secret(&cfg.webhook_secret_path)?;
+        }
+        for chat in &mut cfg.recent_chats {
+            chat.context_token = self.decrypt_opt(&chat.context_token)?;
         }
         Ok(cfg)
     }
@@ -373,8 +456,9 @@ impl ImChannelStore {
         }
     }
 
-    pub fn insert(&self, cfg: ImChannelConfig) -> Result<ImChannelConfig> {
+    pub fn insert(&self, mut cfg: ImChannelConfig) -> Result<ImChannelConfig> {
         let _g = self.file_lock.lock().unwrap_or_else(|e| e.into_inner());
+        cfg.generation = cfg.generation.max(1);
         let mut all = self.read_locked()?;
         all.insert(0, cfg.clone());
         self.write_locked(&all)?;
@@ -391,10 +475,81 @@ impl ImChannelStore {
             return Ok(None);
         };
         f(rec);
+        rec.generation = rec.generation.saturating_add(1);
         rec.updated_at = now_unix_secs();
         let cloned = rec.clone();
         self.write_locked(&all)?;
         Ok(Some(cloned))
+    }
+
+    /// Record a recently active chat (and optional reply `context_token`) without
+    /// bumping `generation` so active WS/poller tasks are not restarted on every message.
+    pub fn record_recent_chat(
+        &self,
+        channel_id: &str,
+        chat_id: &str,
+        title: Option<&str>,
+        sender_id: Option<&str>,
+        sender_name: Option<&str>,
+        context_token: Option<&str>,
+    ) {
+        let chat_id = chat_id.trim();
+        if chat_id.is_empty() {
+            return;
+        }
+        let _g = self.file_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(mut all) = self.read_locked() else {
+            return;
+        };
+        let Some(rec) = all.iter_mut().find(|c| c.id == channel_id) else {
+            return;
+        };
+        let now = now_unix_secs();
+        let clean = |s: Option<&str>| {
+            s.map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(ToOwned::to_owned)
+        };
+        if let Some(pos) = rec.recent_chats.iter().position(|c| c.chat_id == chat_id) {
+            let mut item = rec.recent_chats.remove(pos);
+            if let Some(t) = clean(title) {
+                item.title = Some(t);
+            }
+            if let Some(sid) = clean(sender_id) {
+                item.last_sender_id = Some(sid);
+            }
+            if let Some(sn) = clean(sender_name) {
+                item.last_sender_name = Some(sn);
+            }
+            if let Some(ctx) = clean(context_token) {
+                item.context_token = Some(ctx);
+            }
+            item.last_active_at = now;
+            rec.recent_chats.insert(0, item);
+        } else {
+            rec.recent_chats.insert(
+                0,
+                ImRecentChat {
+                    chat_id: chat_id.to_string(),
+                    title: clean(title),
+                    last_sender_id: clean(sender_id),
+                    last_sender_name: clean(sender_name),
+                    last_active_at: now,
+                    context_token: clean(context_token),
+                },
+            );
+            rec.recent_chats.truncate(MAX_RECENT_CHATS);
+        }
+        let _ = self.write_locked(&all);
+    }
+
+    pub fn latest_context_token(&self, channel_id: &str, chat_id: &str) -> Option<String> {
+        let cfg = self.get(channel_id)?;
+        cfg.recent_chats
+            .into_iter()
+            .find(|c| c.chat_id == chat_id)
+            .and_then(|c| c.context_token)
+            .filter(|s| !s.trim().is_empty())
     }
 
     pub fn delete(&self, id: &str) -> Result<bool> {
@@ -449,9 +604,29 @@ impl ImChannelStore {
         s.last_error = Some(err);
     }
 
+    pub fn clear_error(&self, channel_id: &str) {
+        let mut map = self.stats.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(s) = map.get_mut(channel_id) {
+            s.last_error = None;
+        }
+    }
+
     pub fn set_polling_active(&self, channel_id: &str, active: bool) {
         let mut map = self.stats.lock().unwrap_or_else(|e| e.into_inner());
         let s = map.entry(channel_id.to_string()).or_default();
         s.polling_active = active;
+        if !active {
+            s.connection_state = "disconnected".to_string();
+        }
+    }
+
+    pub fn set_connection_state(&self, channel_id: &str, state: &str, active: bool) {
+        let mut map = self.stats.lock().unwrap_or_else(|e| e.into_inner());
+        let s = map.entry(channel_id.to_string()).or_default();
+        s.polling_active = active;
+        s.connection_state = state.to_string();
+        if active && matches!(state, "connected" | "polling") {
+            s.last_error = None;
+        }
     }
 }

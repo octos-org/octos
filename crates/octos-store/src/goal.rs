@@ -18,6 +18,8 @@ pub struct GoalPatch<'a> {
     pub max_turns: Option<u32>,
     pub interval_secs: Option<Option<u64>>,
     pub cron_expr: Option<Option<&'a str>>,
+    pub delivery_channel_id: Option<Option<&'a str>>,
+    pub delivery_chat_id: Option<Option<&'a str>>,
 }
 
 /// Validate a standard 5-field cron expression (`min hour dom month dow`).
@@ -111,6 +113,12 @@ fn clean_cron(expr: Option<&str>) -> Result<Option<String>> {
     Ok(cleaned)
 }
 
+fn clean_opt(val: Option<&str>) -> Option<String> {
+    val.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
 fn row_to_goal(row: &rusqlite::Row<'_>) -> rusqlite::Result<GoalRecord> {
     let status_raw: String = row.get(5)?;
     let (max_t, run_t, iv): (i64, i64, Option<i64>) = (row.get(7)?, row.get(8)?, row.get(9)?);
@@ -126,6 +134,8 @@ fn row_to_goal(row: &rusqlite::Row<'_>) -> rusqlite::Result<GoalRecord> {
         turns_run: run_t.max(0) as u32,
         interval_secs: iv.and_then(|v| (v >= 0).then_some(v as u64)),
         cron_expr: row.get(10)?,
+        delivery_channel_id: row.get(15)?,
+        delivery_chat_id: row.get(16)?,
         last_summary: row.get(11)?,
         last_error: row.get(12)?,
         created_at: ms_to_utc(row.get(13)?),
@@ -135,7 +145,7 @@ fn row_to_goal(row: &rusqlite::Row<'_>) -> rusqlite::Result<GoalRecord> {
 
 const COLS: &str = "id, profile_id, workspace_root, title, prompt, status, session_id, \
     max_turns, turns_run, interval_secs, cron_expr, last_summary, last_error, \
-    created_at_ms, updated_at_ms";
+    created_at_ms, updated_at_ms, delivery_channel_id, delivery_chat_id";
 
 impl Store {
     #[allow(clippy::too_many_arguments)]
@@ -149,20 +159,26 @@ impl Store {
         max_turns: Option<u32>,
         interval_secs: Option<u64>,
         cron_expr: Option<&str>,
+        delivery_channel_id: Option<&str>,
+        delivery_chat_id: Option<&str>,
     ) -> Result<GoalRecord> {
         let (title, prompt) = (title.trim(), prompt.trim());
         if title.is_empty() || prompt.is_empty() {
             bail!("goal title and prompt must not be empty");
         }
         let cron_clean = clean_cron(cron_expr)?;
+        let delivery_channel = clean_opt(delivery_channel_id);
+        let delivery_chat = delivery_channel
+            .as_ref()
+            .and_then(|_| clean_opt(delivery_chat_id));
         let max_turns = max_turns.unwrap_or(DEFAULT_GOAL_MAX_TURNS).max(1);
         let interval = interval_secs.map(|s| s.max(1) as i64);
         let (id, now) = (format!("gol_{}", Uuid::now_v7().simple()), now_ms());
         self.lock_conn().execute(
             "INSERT INTO goals (id, profile_id, workspace_root, title, prompt, status, session_id,
                 max_turns, turns_run, interval_secs, cron_expr, last_summary, last_error,
-                last_run_at_ms, created_at_ms, updated_at_ms)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,0,?9,?10,NULL,NULL,NULL,?11,?11)",
+                last_run_at_ms, created_at_ms, updated_at_ms, delivery_channel_id, delivery_chat_id)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,0,?9,?10,NULL,NULL,NULL,?11,?11,?12,?13)",
             params![
                 &id,
                 profile_id,
@@ -174,7 +190,9 @@ impl Store {
                 max_turns as i64,
                 interval,
                 cron_clean.as_deref(),
-                now
+                now,
+                delivery_channel.as_deref(),
+                delivery_chat.as_deref(),
             ],
         )?;
         Ok(GoalRecord {
@@ -189,6 +207,8 @@ impl Store {
             turns_run: 0,
             interval_secs: interval.map(|v| v as u64),
             cron_expr: cron_clean,
+            delivery_channel_id: delivery_channel,
+            delivery_chat_id: delivery_chat,
             last_summary: None,
             last_error: None,
             created_at: ms_to_utc(now),
@@ -243,7 +263,7 @@ impl Store {
         let conn = self.read_conn();
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map([], |row| {
-            Ok((row_to_goal(row)?, row.get::<_, Option<i64>>(15)?))
+            Ok((row_to_goal(row)?, row.get::<_, Option<i64>>(17)?))
         })?;
         let mut out = Vec::new();
         for row in rows {
@@ -295,10 +315,24 @@ impl Store {
         if let Some(cr) = patch.cron_expr {
             cur.cron_expr = clean_cron(cr)?;
         }
+        if let Some(ch) = patch.delivery_channel_id {
+            cur.delivery_channel_id = clean_opt(ch);
+            if cur.delivery_channel_id.is_none() {
+                cur.delivery_chat_id = None;
+            }
+        }
+        if let Some(chat) = patch.delivery_chat_id {
+            cur.delivery_chat_id = if cur.delivery_channel_id.is_some() {
+                clean_opt(chat)
+            } else {
+                None
+            };
+        }
         let now = now_ms();
         self.lock_conn().execute(
             "UPDATE goals SET title=?1, prompt=?2, status=?3, max_turns=?4,
-             interval_secs=?5, cron_expr=?6, last_error=?7, updated_at_ms=?8 WHERE id=?9",
+             interval_secs=?5, cron_expr=?6, last_error=?7, updated_at_ms=?8,
+             delivery_channel_id=?9, delivery_chat_id=?10 WHERE id=?11",
             params![
                 &cur.title,
                 &cur.prompt,
@@ -308,6 +342,8 @@ impl Store {
                 cur.cron_expr.as_deref(),
                 cur.last_error.as_deref(),
                 now,
+                cur.delivery_channel_id.as_deref(),
+                cur.delivery_chat_id.as_deref(),
                 goal_id
             ],
         )?;

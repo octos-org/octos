@@ -312,16 +312,18 @@ async fn execute_goal_turn(
     state.hub.finish_turn(&sess.session_id, &turn_id).await;
     let outcome = run_res?;
 
+    let mut delivery_payload: Option<GoalTurnOutput> = None;
     let updated = match outcome {
-        Some(Ok(text)) => state
-            .store
-            .record_goal_turn_success(
-                &goal.id,
-                &summarize_reply(&text),
-                response_marks_goal_complete(&text),
-            )
-            .map_err(store_err)?
-            .unwrap_or(goal),
+        Some(Ok(output)) => {
+            let summary = summarize_reply(&output.text);
+            let done = response_marks_goal_complete(&output.text);
+            delivery_payload = Some(output);
+            state
+                .store
+                .record_goal_turn_success(&goal.id, &summary, done)
+                .map_err(store_err)?
+                .unwrap_or(goal)
+        }
         Some(Err(err)) => {
             let Some(current) = state.store.get_goal(&goal.id).map_err(store_err)? else {
                 return Ok(goal);
@@ -350,7 +352,80 @@ async fn execute_goal_turn(
         }
     };
     emit_goal_updated(state, &updated);
+
+    if let (Some(output), Some(channel_id)) =
+        (delivery_payload, updated.delivery_channel_id.as_deref())
+    {
+        deliver_goal_result_to_im(
+            state,
+            &updated,
+            &sess,
+            channel_id,
+            updated.delivery_chat_id.as_deref(),
+            &output.text,
+            &output.attached,
+        )
+        .await;
+    }
+
     Ok(updated)
+}
+
+struct GoalTurnOutput {
+    text: String,
+    attached: Vec<(String, String, Option<String>)>,
+}
+
+async fn deliver_goal_result_to_im(
+    state: &Arc<AppState>,
+    goal: &GoalRecord,
+    sess: &SessionSummary,
+    channel_id: &str,
+    chat_id: Option<&str>,
+    reply_text: &str,
+    attached: &[(String, String, Option<String>)],
+) {
+    let Some(ch) = state.im.store.get(channel_id) else {
+        tracing::warn!(goal_id = %goal.id, channel_id, "goal delivery channel not found");
+        return;
+    };
+    let owner_is_admin = state
+        .store
+        .get_user(&sess.owner_user_id)
+        .ok()
+        .flatten()
+        .is_some_and(|u| u.role == UserRole::Admin);
+    if !state.config.solo_mode && !owner_is_admin && ch.owner_user_id != sess.owner_user_id {
+        tracing::warn!(
+            goal_id = %goal.id,
+            channel_id,
+            "skipping goal IM delivery: channel owner mismatch"
+        );
+        return;
+    }
+    let files = crate::im::bridge::collect_outbound_files(
+        state,
+        &sess.workspace_root,
+        &sess.owner_user_id,
+        owner_is_admin,
+        attached,
+    );
+    let body = format!("[Goal: {}]\n\n{}", goal.title, reply_text.trim());
+    if let Err(err) =
+        crate::im::bridge::deliver_proactive_message(state, channel_id, chat_id, &body, &files)
+            .await
+    {
+        tracing::warn!(
+            goal_id = %goal.id,
+            channel_id,
+            error = %err,
+            "goal IM delivery failed"
+        );
+        state.im.store.record_error(
+            channel_id,
+            format!("Goal `{}` delivery failed: {err}", goal.title),
+        );
+    }
 }
 
 async fn run_registered_goal_turn(
@@ -360,7 +435,7 @@ async fn run_registered_goal_turn(
     turn_id: &str,
     slot_handle: &TurnHandle,
     mut shutdown_rx: Option<&mut watch::Receiver<bool>>,
-) -> Result<Option<Result<String, String>>, RpcError> {
+) -> Result<Option<Result<GoalTurnOutput, String>>, RpcError> {
     if slot_handle.is_cancelled() {
         return Ok(Some(Err("turn interrupted".into())));
     }
@@ -451,7 +526,9 @@ async fn run_registered_goal_turn(
         backend_handle.cancel();
     }
 
-    let (mut acc, mut outcome) = (String::new(), None::<Result<String, String>>);
+    let mut acc = String::new();
+    let mut attached: Vec<(String, String, Option<String>)> = Vec::new();
+    let mut outcome: Option<Result<GoalTurnOutput, String>> = None;
     loop {
         if shutdown_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
             slot_handle.cancel();
@@ -534,6 +611,19 @@ async fn run_registered_goal_turn(
                 events::TOOL_COMPLETED,
                 json!({ "tool_call_id": tool_call_id, "name": name, "output": output, "is_error": is_error }),
             ),
+            TurnEvent::FileAttached {
+                handle,
+                filename,
+                mime_type,
+            } => {
+                attached.push((handle.clone(), filename.clone(), mime_type.clone()));
+                state.hub.emit_session_event(
+                    &sess.session_id,
+                    Some(turn_id),
+                    events::FILE_ATTACHED,
+                    json!({ "handle": handle, "filename": filename, "mime_type": mime_type }),
+                );
+            }
             TurnEvent::ApprovalRequested(approval) => {
                 let request_id = approval.request_id.clone();
                 let tool_name = approval.tool_name.clone();
@@ -621,7 +711,7 @@ async fn run_registered_goal_turn(
                     events::TURN_COMPLETED,
                     json!({ "turn_id": turn_id, "usage": usage }),
                 );
-                outcome = Some(Ok(text));
+                outcome = Some(Ok(GoalTurnOutput { text, attached }));
                 break;
             }
             TurnEvent::Error {
@@ -695,6 +785,25 @@ fn load_goal(
         .ok_or_else(|| RpcError::not_found(format!("goal not found: {goal_id}")))?;
     authorize_goal(state, identity, &goal, write)?;
     Ok(goal)
+}
+
+fn authorize_delivery_channel(
+    state: &AppState,
+    identity: &AuthIdentity,
+    channel_id: Option<&str>,
+) -> Result<(), RpcError> {
+    let Some(cid) = channel_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(());
+    };
+    let Some(cfg) = state.im.store.get(cid) else {
+        return Err(RpcError::not_found(format!("IM channel not found: {cid}")));
+    };
+    if !crate::im::can_manage_channel(identity, &cfg) {
+        return Err(RpcError::permission_denied(
+            "cannot bind another user's IM channel to a goal",
+        ));
+    }
+    Ok(())
 }
 
 pub async fn handle_goal_list(
@@ -807,6 +916,7 @@ pub async fn handle_goal_create(
             "profile goal limit reached ({MAX_GOALS_PER_PROFILE}); delete old goals before creating more"
         )));
     }
+    authorize_delivery_channel(state, identity, p.delivery_channel_id.as_deref())?;
     let goal = state
         .store
         .create_goal(
@@ -818,6 +928,8 @@ pub async fn handle_goal_create(
             p.max_turns,
             p.interval_secs,
             p.cron_expr.as_deref(),
+            p.delivery_channel_id.as_deref(),
+            p.delivery_chat_id.as_deref(),
         )
         .map_err(|e| RpcError::invalid_params(e.to_string()))?;
     emit_goal_updated(state, &goal);
@@ -840,6 +952,9 @@ pub async fn handle_goal_update(
     p: GoalUpdateParams,
 ) -> Result<Value, RpcError> {
     let _ = load_goal(state, identity, &p.goal_id, true)?;
+    if let Some(ref ch_opt) = p.delivery_channel_id {
+        authorize_delivery_channel(state, identity, ch_opt.as_deref())?;
+    }
     let updated = state
         .store
         .update_goal(
@@ -851,6 +966,8 @@ pub async fn handle_goal_update(
                 max_turns: p.max_turns,
                 interval_secs: p.interval_secs,
                 cron_expr: p.cron_expr.as_ref().map(|o| o.as_deref()),
+                delivery_channel_id: p.delivery_channel_id.as_ref().map(|o| o.as_deref()),
+                delivery_chat_id: p.delivery_chat_id.as_ref().map(|o| o.as_deref()),
             },
         )
         .map_err(|e| RpcError::invalid_params(e.to_string()))?

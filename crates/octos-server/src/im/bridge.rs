@@ -1,6 +1,7 @@
-//! Core native IM bridge: executes inbound IM messages as Octos sessions/turns,
-//! dispatches replies back to Feishu / WeCom / Slack / Telegram, and manages
-//! optional Telegram long-polling for intranet / NAT deployments.
+//! Core native IM bridge: manages long-lived outbound IM connections (Feishu WebSocket,
+//! Telegram long-polling, WeChat iLink long-polling), executes inbound IM messages with
+//! multimodal attachments/voice ASR as Octos sessions/turns, and delivers replies & Goal
+//! outputs (with workspace deliverables) back to IM platforms.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -9,23 +10,45 @@ use std::time::Duration;
 use eyre::{Result, bail, eyre};
 use octos_store::Store;
 use octos_ui_protocol::{
-    ApprovalDecision, McpTransport, PermissionProfile, UserRecord, UserRole, events,
+    ApprovalDecision, McpTransport, MediaAttachment, PermissionProfile, UserRecord, UserRole,
+    events,
 };
 use serde_json::{Value, json};
-use tokio::sync::{Mutex, Semaphore, mpsc, watch};
+use tokio::sync::{Mutex, Notify, Semaphore, mpsc, watch};
 use uuid::Uuid;
 
 use crate::AppState;
 use crate::auth::AuthIdentity;
-use crate::backend::{TurnEvent, TurnHandle, TurnRequest};
+use crate::backend::{TurnEvent, TurnHandle, TurnRequest, discard_draft_tail};
 use crate::peers::turn_origin::{TurnOrigin, TurnOriginKind, label_prompt};
 
+use super::feishu::{download_feishu_resource, run_feishu_ws, send_feishu_reply};
+use super::media::{InboundMediaKind, OutboundFile, process_inbound_media, resolve_outbound_file};
 use super::store::{ImChannelConfig, ImChannelStore, ImProvider};
+use super::telegram::{download_telegram_file, run_telegram_poller, send_telegram_reply};
+use super::wechat::{run_wechat_poller, send_wechat_reply};
 
 const MAX_CONCURRENT_IM_TURNS: usize = 8;
-const OUTBOUND_TIMEOUT: Duration = Duration::from_secs(20);
-const TELEGRAM_POLL_TIMEOUT_SECS: u64 = 25;
-const MAX_IM_HTTP_RESPONSE_BYTES: usize = 512 * 1024;
+pub(crate) const OUTBOUND_TIMEOUT: Duration = Duration::from_secs(25);
+const MAX_OUTBOUND_FILES: usize = 5;
+pub(crate) const MAX_IM_HTTP_RESPONSE_BYTES: usize = 512 * 1024;
+
+#[derive(Debug, Clone)]
+pub enum PendingInboundMedia {
+    FeishuResource {
+        message_id: String,
+        file_key: String,
+        resource_type: String,
+        filename: String,
+        kind: InboundMediaKind,
+    },
+    TelegramFile {
+        file_id: String,
+        filename: String,
+        mime_type: Option<String>,
+        kind: InboundMediaKind,
+    },
+}
 
 #[derive(Debug, Clone)]
 pub struct InboundImMessage {
@@ -39,6 +62,8 @@ pub struct InboundImMessage {
     pub mentioned_bot: bool,
     pub reply_to_message_id: Option<String>,
     pub thread_ts: Option<String>,
+    pub context_token: Option<String>,
+    pub pending_media: Vec<PendingInboundMedia>,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -51,10 +76,19 @@ pub struct ImTurnDispatchResult {
     pub outbound_error: Option<String>,
 }
 
+struct ActiveWorker {
+    generation: u64,
+    shutdown_tx: watch::Sender<bool>,
+    handle: tokio::task::JoinHandle<()>,
+}
+
 pub struct ImBridge {
     pub store: Arc<ImChannelStore>,
     concurrency: Arc<Semaphore>,
-    poller_handles: Mutex<HashMap<String, tokio::task::JoinHandle<()>>>,
+    workers: Mutex<HashMap<String, ActiveWorker>>,
+    session_locks: std::sync::Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    session_origins: std::sync::Mutex<HashMap<String, (String, String)>>,
+    wake: Notify,
 }
 
 impl ImBridge {
@@ -62,20 +96,76 @@ impl ImBridge {
         Self {
             store: Arc::new(ImChannelStore::new(store)),
             concurrency: Arc::new(Semaphore::new(MAX_CONCURRENT_IM_TURNS)),
-            poller_handles: Mutex::new(HashMap::new()),
+            workers: Mutex::new(HashMap::new()),
+            session_locks: std::sync::Mutex::new(HashMap::new()),
+            session_origins: std::sync::Mutex::new(HashMap::new()),
+            wake: Notify::new(),
         }
     }
 
-    /// Spawn background supervisor that keeps Telegram long-polling tasks synced
-    /// with enabled channels configured with `polling_enabled = true`.
+    /// Per-session FIFO mutex so rapid consecutive messages in the same IM chat
+    /// queue cleanly instead of colliding with `a turn is already running`.
+    pub fn session_lock(&self, session_id: &str) -> Arc<Mutex<()>> {
+        let mut guard = self.session_locks.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .entry(session_id.to_string())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    }
+
+    /// Remember the exact `(channel_id, chat_id)` backing an IM session so in-chat
+    /// tools (e.g. `goal_create`) can auto-target the originating conversation.
+    pub fn record_session_origin(&self, session_id: &str, channel_id: &str, chat_id: &str) {
+        self.session_origins
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                session_id.to_string(),
+                (channel_id.to_string(), chat_id.to_string()),
+            );
+    }
+
+    /// Resolve the `(channel_id, chat_id)` for an IM session, falling back to persisted
+    /// channel `recent_chats` after server restarts.
+    pub fn resolve_session_origin(&self, session_id: &str) -> Option<(String, String)> {
+        if let Some(pair) = self
+            .session_origins
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(session_id)
+            .cloned()
+        {
+            return Some(pair);
+        }
+        if !session_id.starts_with("im-") {
+            return None;
+        }
+        for ch in self.store.list_all() {
+            for rc in &ch.recent_chats {
+                if im_session_id(&ch, &rc.chat_id) == session_id {
+                    return Some((ch.id, rc.chat_id.clone()));
+                }
+            }
+        }
+        None
+    }
+
+    /// Wake the background transport supervisor immediately after channel changes.
+    pub fn notify(&self) {
+        self.wake.notify_one();
+    }
+
+    /// Spawn background supervisor that keeps Feishu WebSocket, Telegram long-polling,
+    /// and WeChat iLink long-polling tasks synced with enabled channels.
     pub fn spawn(state: Arc<AppState>, mut shutdown_rx: watch::Receiver<bool>) {
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_secs(3));
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
-                reconcile_telegram_pollers(&state, &shutdown_rx).await;
+                reconcile_workers(&state).await;
                 tokio::select! {
                     _ = ticker.tick() => {}
+                    _ = state.im.wake.notified() => {}
                     changed = shutdown_rx.changed() => {
                         if changed.is_err() || *shutdown_rx.borrow() {
                             break;
@@ -83,167 +173,98 @@ impl ImBridge {
                     }
                 }
             }
-            let mut handles = state.im.poller_handles.lock().await;
-            for (cid, handle) in handles.drain() {
-                handle.abort();
-                state.im.store.set_polling_active(&cid, false);
+            let mut workers = state.im.workers.lock().await;
+            for (cid, worker) in workers.drain() {
+                let _ = worker.shutdown_tx.send(true);
+                worker.handle.abort();
+                state
+                    .im
+                    .store
+                    .set_connection_state(&cid, "disconnected", false);
             }
         });
     }
 }
 
-async fn reconcile_telegram_pollers(state: &Arc<AppState>, shutdown_rx: &watch::Receiver<bool>) {
+fn channel_wants_worker(cfg: &ImChannelConfig) -> bool {
+    if !cfg.enabled || !cfg.polling_enabled {
+        return false;
+    }
+    match cfg.provider {
+        ImProvider::Telegram | ImProvider::Wechat => cfg
+            .credentials
+            .bot_token
+            .as_deref()
+            .is_some_and(|t| !t.trim().is_empty()),
+        ImProvider::Feishu => {
+            cfg.credentials
+                .app_id
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+                && cfg
+                    .credentials
+                    .app_secret
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty())
+        }
+        ImProvider::Wecom | ImProvider::Slack => false,
+    }
+}
+
+async fn reconcile_workers(state: &Arc<AppState>) {
     let desired: HashMap<String, ImChannelConfig> = state
         .im
         .store
         .list_all()
         .into_iter()
-        .filter(|c| {
-            c.enabled
-                && c.provider == ImProvider::Telegram
-                && c.polling_enabled
-                && c.credentials
-                    .bot_token
-                    .as_deref()
-                    .is_some_and(|t| !t.trim().is_empty())
-        })
+        .filter(channel_wants_worker)
         .map(|c| (c.id.clone(), c))
         .collect();
 
-    let mut handles = state.im.poller_handles.lock().await;
-    handles.retain(|cid, handle| {
-        if !desired.contains_key(cid) || handle.is_finished() {
-            handle.abort();
-            state.im.store.set_polling_active(cid, false);
-            false
-        } else {
-            true
+    let mut workers = state.im.workers.lock().await;
+    workers.retain(|cid, worker| {
+        let keep = desired
+            .get(cid)
+            .is_some_and(|cfg| cfg.generation == worker.generation && !worker.handle.is_finished());
+        if !keep {
+            let _ = worker.shutdown_tx.send(true);
+            worker.handle.abort();
+            state
+                .im
+                .store
+                .set_connection_state(cid, "disconnected", false);
         }
+        keep
     });
 
-    for (cid, _cfg) in desired {
-        if handles.contains_key(&cid) {
+    for (cid, cfg) in desired {
+        if workers.contains_key(&cid) {
             continue;
         }
+        let (sd_tx, sd_rx) = watch::channel(false);
         let st = state.clone();
-        let sd = shutdown_rx.clone();
         let cid_clone = cid.clone();
-        let handle = tokio::spawn(async move {
-            run_telegram_poller(st, cid_clone, sd).await;
-        });
-        handles.insert(cid, handle);
+        let handle = match cfg.provider {
+            ImProvider::Telegram => {
+                tokio::spawn(async move { run_telegram_poller(st, cid_clone, sd_rx).await })
+            }
+            ImProvider::Feishu => {
+                tokio::spawn(async move { run_feishu_ws(st, cid_clone, sd_rx).await })
+            }
+            ImProvider::Wechat => {
+                tokio::spawn(async move { run_wechat_poller(st, cid_clone, sd_rx).await })
+            }
+            ImProvider::Wecom | ImProvider::Slack => continue,
+        };
+        workers.insert(
+            cid,
+            ActiveWorker {
+                generation: cfg.generation,
+                shutdown_tx: sd_tx,
+                handle,
+            },
+        );
     }
-}
-
-async fn run_telegram_poller(
-    state: Arc<AppState>,
-    channel_id: String,
-    mut shutdown_rx: watch::Receiver<bool>,
-) {
-    state.im.store.set_polling_active(&channel_id, true);
-    let poll_timeout = Duration::from_secs(TELEGRAM_POLL_TIMEOUT_SECS + 10);
-
-    let mut offset: i64 = 0;
-    loop {
-        if *shutdown_rx.borrow() {
-            break;
-        }
-        let Some(cfg) = state.im.store.get(&channel_id) else {
-            break;
-        };
-        if !cfg.enabled || !cfg.polling_enabled {
-            break;
-        }
-        let Some(bot_token) = cfg
-            .credentials
-            .bot_token
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| is_safe_telegram_token(s))
-            .map(ToOwned::to_owned)
-        else {
-            break;
-        };
-        let raw_base = telegram_api_base(&cfg);
-        let allow_private = crate::mcp::allow_private_urls(state.config.solo_mode);
-        let (client, base) =
-            match build_safe_im_client(&raw_base, allow_private, poll_timeout).await {
-                Ok(pair) => pair,
-                Err(err) => {
-                    state
-                        .im
-                        .store
-                        .record_error(&channel_id, format!("Telegram poll blocked: {err}"));
-                    tokio::time::sleep(Duration::from_secs(5)).await;
-                    continue;
-                }
-            };
-        let timeout_str = TELEGRAM_POLL_TIMEOUT_SECS.to_string();
-        let offset_str = offset.to_string();
-        let Ok(url) = url_with_query(
-            &format!("{base}/bot{bot_token}/getUpdates"),
-            &[
-                ("timeout", timeout_str.as_str()),
-                ("offset", offset_str.as_str()),
-            ],
-        ) else {
-            break;
-        };
-
-        let resp = tokio::select! {
-            r = client.get(&url).send() => r,
-            changed = shutdown_rx.changed() => {
-                if changed.is_err() || *shutdown_rx.borrow() {
-                    break;
-                }
-                continue;
-            }
-        };
-
-        match resp {
-            Ok(r) if r.status().is_success() => {
-                if let Ok(body) = read_json_bounded(r).await
-                    && let Some(updates) = body.get("result").and_then(Value::as_array)
-                {
-                    for upd in updates {
-                        if let Some(uid) = upd.get("update_id").and_then(Value::as_i64)
-                            && uid >= offset
-                        {
-                            offset = uid + 1;
-                        }
-                        if let Some(msg) = parse_telegram_update(upd) {
-                            let st = state.clone();
-                            let cid = channel_id.clone();
-                            tokio::spawn(async move {
-                                if let Err(err) =
-                                    dispatch_inbound_message(&st, &cid, msg, true).await
-                                {
-                                    tracing::warn!(channel_id = %cid, error = %err, "telegram IM turn failed");
-                                }
-                            });
-                        }
-                    }
-                }
-            }
-            Ok(r) => {
-                let status = r.status();
-                tracing::warn!(channel_id = %channel_id, status = %status, "Telegram getUpdates non-success HTTP status");
-                state.im.store.record_error(
-                    &channel_id,
-                    format!("Telegram getUpdates failed (HTTP {status})"),
-                );
-                tokio::time::sleep(Duration::from_secs(5)).await;
-            }
-            Err(err) => {
-                state.im.store.record_error(
-                    &channel_id,
-                    format!("Telegram poll failed: {}", err.without_url()),
-                );
-                tokio::time::sleep(Duration::from_secs(5)).await;
-            }
-        }
-    }
-    state.im.store.set_polling_active(&channel_id, false);
 }
 
 /// Deterministic, valid Octos session ID for `(channel, external_chat_id)`.
@@ -273,7 +294,7 @@ pub fn im_session_id(cfg: &ImChannelConfig, external_chat_id: &str) -> String {
     format!("im-{}-{}-{}", cfg.provider.as_str(), ch_slug, chat_part)
 }
 
-fn check_channel_owner_access(
+pub(crate) fn check_channel_owner_access(
     state: &AppState,
     cfg: &ImChannelConfig,
 ) -> Result<(Option<UserRecord>, bool, Option<&'static str>)> {
@@ -299,8 +320,84 @@ fn check_channel_owner_access(
     Ok((owner, owner_is_admin, None))
 }
 
+async fn resolve_inbound_media(
+    state: &AppState,
+    cfg: &ImChannelConfig,
+    workspace_root: &str,
+    session_id: &str,
+    pending: &[PendingInboundMedia],
+) -> (Vec<MediaAttachment>, Vec<String>) {
+    let mut attachments = Vec::new();
+    let mut notes = Vec::new();
+    let allow_private = crate::mcp::allow_private_urls(state.config.solo_mode);
+    for item in pending {
+        let downloaded = match item {
+            PendingInboundMedia::FeishuResource {
+                message_id,
+                file_key,
+                resource_type,
+                filename,
+                kind,
+            } => download_feishu_resource(cfg, message_id, file_key, resource_type, allow_private)
+                .await
+                .map(|(bytes, mime)| (kind.clone(), filename.as_str(), mime, bytes)),
+            PendingInboundMedia::TelegramFile {
+                file_id,
+                filename,
+                mime_type,
+                kind,
+            } => download_telegram_file(cfg, file_id, allow_private)
+                .await
+                .map(|(bytes, dl_mime)| {
+                    (
+                        kind.clone(),
+                        filename.as_str(),
+                        mime_type.clone().or(dl_mime),
+                        bytes,
+                    )
+                }),
+        };
+        match downloaded {
+            Ok((kind, filename, mime, bytes)) => {
+                match process_inbound_media(
+                    state,
+                    cfg,
+                    workspace_root,
+                    session_id,
+                    super::media::InboundMediaInput {
+                        kind,
+                        filename,
+                        mime_type: mime.as_deref(),
+                        bytes: &bytes,
+                    },
+                )
+                .await
+                {
+                    Ok(processed) => {
+                        if let Some(att) = processed.attachment {
+                            attachments.push(att);
+                        }
+                        if !processed.prompt_note.is_empty() {
+                            notes.push(processed.prompt_note);
+                        }
+                    }
+                    Err(err) => {
+                        notes.push(format!(
+                            "[Failed to process attachment `{filename}`: {err}]"
+                        ));
+                    }
+                }
+            }
+            Err(err) => {
+                notes.push(format!("[Failed to download IM attachment: {err}]"));
+            }
+        }
+    }
+    (attachments, notes)
+}
+
 /// Process a verified inbound IM message through the bound Octos session and
-/// optionally deliver the assistant's reply back to the IM platform.
+/// optionally deliver the assistant's reply (plus generated deliverables) back to IM.
 pub async fn dispatch_inbound_message(
     state: &Arc<AppState>,
     channel_id: &str,
@@ -324,14 +421,21 @@ pub async fn dispatch_inbound_message(
     {
         return Ok(None);
     }
-    let cleaned_text = msg.text.trim();
-    if cleaned_text.is_empty() {
+    if msg.text.trim().is_empty() && msg.pending_media.is_empty() {
         return Ok(None);
     }
     if !state.im.store.claim_event(&cfg.id, &msg.event_id) {
         return Ok(None);
     }
     state.im.store.record_received(&cfg.id);
+    state.im.store.record_recent_chat(
+        &cfg.id,
+        &msg.chat_id,
+        msg.chat_title.as_deref(),
+        Some(&msg.sender_id),
+        msg.sender_name.as_deref(),
+        msg.context_token.as_deref(),
+    );
 
     let (owner_record, owner_is_admin, denied_reason) = check_channel_owner_access(state, &cfg)?;
     if let Some(reason) = denied_reason {
@@ -367,6 +471,13 @@ pub async fn dispatch_inbound_message(
         }
     };
 
+    let base_session_id = im_session_id(&cfg, &msg.chat_id);
+
+    // Queue rapid consecutive messages on the same IM chat in FIFO order before
+    // claiming a global concurrency slot so queued chats never starve other chats.
+    let session_lock = state.im.session_lock(&base_session_id);
+    let _session_guard = session_lock.lock().await;
+
     let _permit = state
         .im
         .concurrency
@@ -374,8 +485,6 @@ pub async fn dispatch_inbound_message(
         .acquire_owned()
         .await
         .map_err(|_| eyre!("IM bridge semaphore closed"))?;
-
-    let base_session_id = im_session_id(&cfg, &msg.chat_id);
     let session_title = format!(
         "[{}] {}",
         cfg.provider.display_label(),
@@ -431,6 +540,29 @@ pub async fn dispatch_inbound_message(
             .store
             .update_session_permission(&sess.session_id, cfg.permission_profile);
     }
+    state
+        .im
+        .record_session_origin(&sess.session_id, &cfg.id, &msg.chat_id);
+
+    // Resolve any inbound voice / image / document attachments after authorization & session open.
+    let (inbound_media, media_notes) = resolve_inbound_media(
+        state,
+        &cfg,
+        &workspace_root,
+        &sess.session_id,
+        &msg.pending_media,
+    )
+    .await;
+    let mut combined_text = msg.text.trim().to_string();
+    for note in media_notes {
+        if !combined_text.is_empty() {
+            combined_text.push('\n');
+        }
+        combined_text.push_str(&note);
+    }
+    if combined_text.is_empty() {
+        return Ok(None);
+    }
 
     let turn_id = format!("trn_{}", Uuid::now_v7().simple());
     let slot_handle = TurnHandle::new(turn_id.clone());
@@ -457,23 +589,33 @@ pub async fn dispatch_inbound_message(
         &turn_id,
         &slot_handle,
         &msg,
+        &combined_text,
+        inbound_media,
     )
     .await;
     state.hub.finish_turn(&sess.session_id, &turn_id).await;
 
-    let reply = match run_res {
-        Ok(text) => text,
+    let (reply, attached_handles) = match run_res {
+        Ok(res) => res,
         Err(err) => {
             state.im.store.record_error(&cfg.id, err.to_string());
             return Err(err);
         }
     };
 
+    let outbound_files = collect_outbound_files(
+        state,
+        &workspace_root,
+        &cfg.owner_user_id,
+        owner_is_admin,
+        &attached_handles,
+    );
+
     let mut delivered_outbound = false;
     let mut outbound_error = None;
-    if send_outbound && !reply.trim().is_empty() {
+    if send_outbound && (!reply.trim().is_empty() || !outbound_files.is_empty()) {
         let allow_private = crate::mcp::allow_private_urls(state.config.solo_mode);
-        match send_platform_reply(&cfg, &msg, &reply, allow_private).await {
+        match send_platform_reply(state, &cfg, &msg, &reply, &outbound_files, allow_private).await {
             Ok(()) => {
                 delivered_outbound = true;
                 state.im.store.record_replied(&cfg.id);
@@ -497,6 +639,40 @@ pub async fn dispatch_inbound_message(
     }))
 }
 
+pub(crate) fn collect_outbound_files(
+    state: &AppState,
+    workspace_root: &str,
+    owner_user_id: &str,
+    owner_is_admin: bool,
+    handles: &[(String, String, Option<String>)],
+) -> Vec<OutboundFile> {
+    let mut files = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for (handle, filename, mime) in handles {
+        if files.len() >= MAX_OUTBOUND_FILES {
+            break;
+        }
+        if !seen.insert(handle.clone()) {
+            continue;
+        }
+        match resolve_outbound_file(
+            state,
+            workspace_root,
+            owner_user_id,
+            owner_is_admin,
+            handle,
+            Some(filename.as_str()),
+            mime.as_deref(),
+        ) {
+            Ok(file) => files.push(file),
+            Err(err) => {
+                tracing::debug!(handle = %handle, error = %err, "skipping outbound IM file");
+            }
+        }
+    }
+    files
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn execute_im_turn(
     state: &Arc<AppState>,
@@ -507,7 +683,9 @@ async fn execute_im_turn(
     turn_id: &str,
     slot_handle: &TurnHandle,
     msg: &InboundImMessage,
-) -> Result<String> {
+    combined_text: &str,
+    media: Vec<MediaAttachment>,
+) -> Result<(String, Vec<(String, String, Option<String>)>)> {
     let origin = TurnOrigin {
         kind: TurnOriginKind::Person,
         label: Some(format!(
@@ -519,7 +697,7 @@ async fn execute_im_turn(
                 .unwrap_or(&msg.sender_id)
         )),
     };
-    let prompt_input = label_prompt(&origin, msg.text.trim());
+    let prompt_input = label_prompt(&origin, combined_text);
 
     let history = state.store.list_active_branch_messages(session_id)?;
     state.store.append_message(
@@ -529,7 +707,7 @@ async fn execute_im_turn(
         &prompt_input,
         None,
         &[],
-        &[],
+        &media,
         None,
     )?;
 
@@ -551,7 +729,7 @@ async fn execute_im_turn(
         turn_id: turn_id.to_string(),
         workspace_root: workspace_root.to_string(),
         input: prompt_input,
-        media: Vec::new(),
+        media,
         actor_user_id: Some(cfg.owner_user_id.clone()),
         actor_is_admin: owner_is_admin,
         history,
@@ -575,6 +753,7 @@ async fn execute_im_turn(
     }
 
     let mut acc = String::new();
+    let mut attached: Vec<(String, String, Option<String>)> = Vec::new();
     let mut final_text: Option<String> = None;
     let mut final_err: Option<String> = None;
 
@@ -598,7 +777,7 @@ async fn execute_im_turn(
                 json!({ "turn_id": turn_id, "im_channel_id": cfg.id }),
             ),
             TurnEvent::DraftReset { text_bytes, .. } => {
-                crate::backend::discard_draft_tail(&mut acc, text_bytes);
+                discard_draft_tail(&mut acc, text_bytes);
             }
             TurnEvent::MessageDelta { delta } => {
                 acc.push_str(&delta);
@@ -641,8 +820,20 @@ async fn execute_im_turn(
                     "is_error": is_error,
                 }),
             ),
+            TurnEvent::FileAttached {
+                handle,
+                filename,
+                mime_type,
+            } => {
+                attached.push((handle.clone(), filename.clone(), mime_type.clone()));
+                state.hub.emit_session_event(
+                    session_id,
+                    Some(turn_id),
+                    events::FILE_ATTACHED,
+                    json!({ "handle": handle, "filename": filename, "mime_type": mime_type }),
+                );
+            }
             TurnEvent::ApprovalRequested(req) => {
-                // Headless IM turns never auto-approve privileged tool calls.
                 let _ = state
                     .backend
                     .respond_approval(session_id, &req.request_id, ApprovalDecision::Deny)
@@ -737,7 +928,7 @@ async fn execute_im_turn(
     if let Some(err) = final_err {
         bail!("{err}");
     }
-    Ok(final_text.unwrap_or(acc))
+    Ok((final_text.unwrap_or(acc), attached))
 }
 
 fn same_workspace_path(a: &str, b: &str) -> bool {
@@ -766,21 +957,21 @@ fn workspace_scoped_im_session_id(
     format!("{base_session_id}-{}", &hex[..10])
 }
 
-fn is_safe_path_segment(s: &str) -> bool {
+pub(crate) fn is_safe_path_segment(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 128
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
 }
 
-fn is_safe_telegram_token(s: &str) -> bool {
+pub(crate) fn is_safe_telegram_token(s: &str) -> bool {
     !s.is_empty()
         && !s
             .bytes()
             .any(|b| b.is_ascii_whitespace() || matches!(b, b'/' | b'\\' | b'?' | b'#'))
 }
 
-async fn build_safe_im_client(
+pub(crate) async fn build_safe_im_client(
     raw_base: &str,
     allow_private: bool,
     timeout: Duration,
@@ -799,28 +990,65 @@ async fn build_safe_im_client(
     Ok((client, canonical.trim_end_matches('/').to_string()))
 }
 
-async fn read_json_bounded(resp: reqwest::Response) -> Result<Value> {
+pub(crate) async fn read_json_bounded(resp: reqwest::Response) -> Result<Value> {
     let bytes = crate::mcp::read_bounded_response_bytes(resp, MAX_IM_HTTP_RESPONSE_BYTES).await?;
     Ok(serde_json::from_slice(&bytes)?)
 }
 
-fn url_with_query(base: &str, params: &[(&str, &str)]) -> Result<String> {
+/// Proactively deliver a message (and optional files) to a configured IM channel and chat.
+/// Used by Goals auto-delivery and the UI direct outbound test endpoint.
+pub async fn deliver_proactive_message(
+    state: &AppState,
+    channel_id: &str,
+    chat_id: Option<&str>,
+    text: &str,
+    files: &[OutboundFile],
+) -> Result<String> {
+    let Some(cfg) = state.im.store.get(channel_id) else {
+        bail!("IM channel not found: {channel_id}");
+    };
+    if !cfg.enabled {
+        bail!("IM channel `{}` is disabled", cfg.name);
+    }
+    let resolved_chat = chat_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| cfg.recent_chats.first().map(|c| c.chat_id.clone()))
+        .ok_or_else(|| {
+            eyre!(
+                "no target chat_id provided and channel `{}` has no recent chats yet (send one message to the bot first)",
+                cfg.name
+            )
+        })?;
+    let ctx_token = state.im.store.latest_context_token(&cfg.id, &resolved_chat);
+    let synthetic = InboundImMessage {
+        event_id: format!("proactive_{}", Uuid::now_v7().simple()),
+        chat_id: resolved_chat.clone(),
+        chat_title: None,
+        sender_id: resolved_chat.clone(),
+        sender_name: None,
+        text: String::new(),
+        is_group: false,
+        mentioned_bot: true,
+        reply_to_message_id: None,
+        thread_ts: None,
+        context_token: ctx_token,
+        pending_media: Vec::new(),
+    };
+    let allow_private = crate::mcp::allow_private_urls(state.config.solo_mode);
+    send_platform_reply(state, &cfg, &synthetic, text, files, allow_private).await?;
+    state.im.store.record_replied(&cfg.id);
+    Ok(resolved_chat)
+}
+
+pub(crate) fn url_with_query(base: &str, params: &[(&str, &str)]) -> Result<String> {
     let parsed = url::Url::parse_with_params(base, params)
         .map_err(|err| eyre!("invalid URL '{base}': {err}"))?;
     Ok(parsed.into())
 }
 
-fn telegram_api_base(cfg: &ImChannelConfig) -> String {
-    cfg.credentials
-        .api_base_url
-        .as_deref()
-        .map(|s| s.trim_end_matches('/'))
-        .filter(|s| !s.is_empty())
-        .unwrap_or("https://api.telegram.org")
-        .to_string()
-}
-
-fn chunk_text(text: &str, max_chars: usize) -> Vec<String> {
+pub(crate) fn chunk_text(text: &str, max_chars: usize) -> Vec<String> {
     let trimmed = text.trim();
     if trimmed.chars().count() <= max_chars {
         return vec![trimmed.to_string()];
@@ -842,179 +1070,58 @@ fn chunk_text(text: &str, max_chars: usize) -> Vec<String> {
     chunks
 }
 
-/// Parse an inbound Telegram Update JSON object into a normalized message.
-pub fn parse_telegram_update(upd: &Value) -> Option<InboundImMessage> {
-    let update_id = upd.get("update_id")?.as_i64()?;
-    let msg = upd.get("message").or_else(|| upd.get("edited_message"))?;
-    if msg
-        .pointer("/from/is_bot")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-    {
-        return None;
-    }
-    let text = msg
-        .get("text")
-        .or_else(|| msg.get("caption"))
-        .and_then(Value::as_str)?
-        .trim()
-        .to_string();
-    if text.is_empty() {
-        return None;
-    }
-    let chat_id = msg.pointer("/chat/id")?.to_string();
-    let chat_type = msg
-        .pointer("/chat/type")
-        .and_then(Value::as_str)
-        .unwrap_or("private");
-    let is_group = chat_type != "private";
-    let chat_title = msg
-        .pointer("/chat/title")
-        .and_then(Value::as_str)
-        .map(ToOwned::to_owned);
-    let sender_id = msg
-        .pointer("/from/id")
-        .map(Value::to_string)
-        .unwrap_or_else(|| chat_id.clone());
-    let sender_name = msg
-        .pointer("/from/username")
-        .or_else(|| msg.pointer("/from/first_name"))
-        .and_then(Value::as_str)
-        .map(ToOwned::to_owned);
-    let message_id = msg.get("message_id").map(Value::to_string);
-    let mentioned_bot = !is_group
-        || text.starts_with('/')
-        || msg
-            .get("entities")
-            .and_then(Value::as_array)
-            .is_some_and(|ents| {
-                ents.iter().any(|e| {
-                    matches!(
-                        e.get("type").and_then(Value::as_str),
-                        Some("mention" | "bot_command")
-                    )
-                })
-            });
-
-    Some(InboundImMessage {
-        event_id: format!("tg_{update_id}"),
-        chat_id,
-        chat_title,
-        sender_id,
-        sender_name,
-        text,
-        is_group,
-        mentioned_bot,
-        reply_to_message_id: message_id,
-        thread_ts: None,
-    })
-}
-
-/// Deliver an assistant reply back to the originating IM platform.
+/// Deliver an assistant reply (and optional deliverable files) back to the IM platform.
 pub async fn send_platform_reply(
+    state: &AppState,
     cfg: &ImChannelConfig,
     inbound: &InboundImMessage,
     reply: &str,
+    files: &[OutboundFile],
     allow_private: bool,
 ) -> Result<()> {
     match cfg.provider {
-        ImProvider::Feishu => send_feishu_reply(cfg, inbound, reply, allow_private).await,
-        ImProvider::Slack => send_slack_reply(cfg, inbound, reply, allow_private).await,
-        ImProvider::Telegram => send_telegram_reply(cfg, inbound, reply, allow_private).await,
-        ImProvider::Wecom => send_wecom_reply(cfg, inbound, reply, allow_private).await,
-    }
-}
-
-async fn send_feishu_reply(
-    cfg: &ImChannelConfig,
-    inbound: &InboundImMessage,
-    reply: &str,
-    allow_private: bool,
-) -> Result<()> {
-    let app_id = cfg
-        .credentials
-        .app_id
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| eyre!("Feishu `app_id` is not configured"))?;
-    let app_secret = cfg
-        .credentials
-        .app_secret
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| eyre!("Feishu `app_secret` is not configured"))?;
-    let raw_base = cfg
-        .credentials
-        .api_base_url
-        .as_deref()
-        .map(|s| s.trim_end_matches('/'))
-        .filter(|s| !s.is_empty())
-        .unwrap_or("https://open.feishu.cn");
-    let (client, base) = build_safe_im_client(raw_base, allow_private, OUTBOUND_TIMEOUT).await?;
-
-    let token_http = client
-        .post(format!(
-            "{base}/open-apis/auth/v3/tenant_access_token/internal"
-        ))
-        .json(&json!({ "app_id": app_id, "app_secret": app_secret }))
-        .send()
-        .await
-        .map_err(|e| eyre!("Feishu auth request failed: {}", e.without_url()))?;
-    let token_status = token_http.status();
-    if !token_status.is_success() {
-        bail!("Feishu auth failed (HTTP {token_status})");
-    }
-    let token_resp = read_json_bounded(token_http).await?;
-    let token = token_resp
-        .get("tenant_access_token")
-        .and_then(Value::as_str)
-        .ok_or_else(|| {
-            let code = token_resp.get("code").and_then(Value::as_i64);
-            eyre!("Feishu auth response missing tenant_access_token (code={code:?})")
-        })?;
-
-    for (idx, part) in chunk_text(reply, 3600).into_iter().enumerate() {
-        let content_json = serde_json::to_string(&json!({ "text": part }))?;
-        let resp = if idx == 0
-            && let Some(mid) = inbound
-                .reply_to_message_id
-                .as_deref()
-                .filter(|m| is_safe_path_segment(m))
-        {
-            client
-                .post(format!("{base}/open-apis/im/v1/messages/{mid}/reply"))
-                .bearer_auth(token)
-                .json(&json!({ "msg_type": "text", "content": content_json }))
-                .send()
-                .await
-                .map_err(|e| eyre!("Feishu reply request failed: {}", e.without_url()))?
-        } else {
-            let url = url_with_query(
-                &format!("{base}/open-apis/im/v1/messages"),
-                &[("receive_id_type", "chat_id")],
-            )?;
-            client
-                .post(&url)
-                .bearer_auth(token)
-                .json(&json!({
-                    "receive_id": inbound.chat_id,
-                    "msg_type": "text",
-                    "content": content_json,
-                }))
-                .send()
-                .await
-                .map_err(|e| eyre!("Feishu reply request failed: {}", e.without_url()))?
-        };
-        let status = resp.status();
-        let val = read_json_bounded(resp)
+        ImProvider::Feishu => {
+            send_feishu_reply(
+                cfg,
+                &inbound.chat_id,
+                inbound.reply_to_message_id.as_deref(),
+                reply,
+                files,
+                allow_private,
+            )
             .await
-            .map_err(|_| eyre!("Feishu reply failed with invalid response (HTTP {status})"))?;
-        let code = val.get("code").and_then(Value::as_i64);
-        if !status.is_success() || code != Some(0) {
-            bail!("Feishu reply failed (HTTP {status}, code={code:?})");
+        }
+        ImProvider::Slack => send_slack_reply(cfg, inbound, reply, allow_private).await,
+        ImProvider::Telegram => {
+            send_telegram_reply(
+                cfg,
+                &inbound.chat_id,
+                inbound.reply_to_message_id.as_deref(),
+                reply,
+                files,
+                allow_private,
+            )
+            .await
+        }
+        ImProvider::Wecom => send_wecom_reply(cfg, inbound, reply, allow_private).await,
+        ImProvider::Wechat => {
+            let ctx = inbound.context_token.clone().or_else(|| {
+                state
+                    .im
+                    .store
+                    .latest_context_token(&cfg.id, &inbound.chat_id)
+            });
+            send_wechat_reply(
+                cfg,
+                &inbound.chat_id,
+                ctx.as_deref(),
+                reply,
+                files,
+                allow_private,
+            )
+            .await
         }
     }
-    Ok(())
 }
 
 async fn send_slack_reply(
@@ -1061,51 +1168,6 @@ async fn send_slack_reply(
         let val = read_json_bounded(resp).await.unwrap_or_default();
         if !status.is_success() || val.get("ok").and_then(Value::as_bool) != Some(true) {
             bail!("Slack chat.postMessage failed (HTTP {status})");
-        }
-    }
-    Ok(())
-}
-
-async fn send_telegram_reply(
-    cfg: &ImChannelConfig,
-    inbound: &InboundImMessage,
-    reply: &str,
-    allow_private: bool,
-) -> Result<()> {
-    let bot_token = cfg
-        .credentials
-        .bot_token
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| is_safe_telegram_token(s))
-        .ok_or_else(|| eyre!("Telegram `bot_token` is not configured or invalid"))?;
-    let raw_base = telegram_api_base(cfg);
-    let (client, base) = build_safe_im_client(&raw_base, allow_private, OUTBOUND_TIMEOUT).await?;
-
-    for (idx, part) in chunk_text(reply, 3900).into_iter().enumerate() {
-        let mut payload = json!({
-            "chat_id": inbound.chat_id,
-            "text": part,
-        });
-        if idx == 0
-            && let Some(mid) = inbound
-                .reply_to_message_id
-                .as_deref()
-                .and_then(|s| s.parse::<i64>().ok())
-        {
-            payload["reply_to_message_id"] = json!(mid);
-        }
-        let resp = client
-            .post(format!("{base}/bot{bot_token}/sendMessage"))
-            .json(&payload)
-            .send()
-            .await
-            .map_err(|e| eyre!("Telegram sendMessage request failed: {}", e.without_url()))?;
-        let status = resp.status();
-        let val = read_json_bounded(resp).await.unwrap_or_default();
-        if !status.is_success() || val.get("ok").and_then(Value::as_bool) != Some(true) {
-            let err_code = val.get("error_code").and_then(Value::as_i64);
-            bail!("Telegram sendMessage failed (HTTP {status}, error_code={err_code:?})");
         }
     }
     Ok(())
@@ -1192,4 +1254,61 @@ async fn send_wecom_reply(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::im::store::ImCredentials;
+
+    #[tokio::test]
+    async fn session_lock_serializes_same_session_and_resolves_origin() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path()).unwrap());
+        let bridge = ImBridge::new(store);
+
+        let ch = bridge
+            .store
+            .insert(ImChannelConfig {
+                id: "im_tg_test".into(),
+                owner_user_id: "local".into(),
+                profile_id: "local".into(),
+                provider: ImProvider::Telegram,
+                name: "TG".into(),
+                enabled: true,
+                workspace_root: dir.path().to_string_lossy().to_string(),
+                permission_profile: PermissionProfile::Sandbox,
+                require_mention_in_groups: true,
+                polling_enabled: true,
+                allowed_senders: vec![],
+                credentials: ImCredentials::default(),
+                recent_chats: vec![],
+                generation: 1,
+                webhook_secret_path: "sec".into(),
+                created_at: 0,
+                updated_at: 0,
+            })
+            .unwrap();
+        bridge.store.record_recent_chat(
+            &ch.id,
+            "8516089817",
+            None,
+            Some("8516089817"),
+            Some("Yue"),
+            None,
+        );
+
+        let sid = im_session_id(&ch, "8516089817");
+        // Resolves even before in-memory origin is recorded (restart recovery path).
+        assert_eq!(
+            bridge.resolve_session_origin(&sid),
+            Some((ch.id.clone(), "8516089817".to_string()))
+        );
+
+        let lock_a = bridge.session_lock(&sid);
+        let lock_b = bridge.session_lock(&sid);
+        assert!(Arc::ptr_eq(&lock_a, &lock_b));
+        let lock_other = bridge.session_lock("im-telegram-other-999");
+        assert!(!Arc::ptr_eq(&lock_a, &lock_other));
+    }
 }

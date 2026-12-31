@@ -69,6 +69,10 @@ const RESERVED_TOOL_NAMES: &[&str] = &[
     "peer_respond",
     "peer_close",
     "peer_reopen",
+    "goal_create",
+    "goal_list",
+    "goal_update",
+    "goal_delete",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

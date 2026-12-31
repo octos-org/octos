@@ -22,6 +22,7 @@ octos-memory = { workspace = true }
 octos-store = { workspace = true }
 octos-ui-protocol = { workspace = true }
 percent-encoding = { workspace = true }
+qrcodegen = { workspace = true }
 reqwest = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
