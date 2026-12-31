@@ -807,7 +807,15 @@ fn authorize_goal(
         .map_err(store_err)?
     {
         return if write {
-            authorize_session_write(state, identity, &sess)
+            authorize_session_write(state, identity, &sess)?;
+            if !identity.is_admin()
+                && (goal.profile_id != identity.user.id || sess.owner_user_id != identity.user.id)
+            {
+                return Err(RpcError::permission_denied(
+                    "only the goal owner or an admin can modify, run, or delete this goal",
+                ));
+            }
+            Ok(())
         } else {
             authorize_session_read(state, identity, &sess)
         };
@@ -1004,6 +1012,7 @@ pub async fn handle_goal_update(
     p: GoalUpdateParams,
 ) -> Result<Value, RpcError> {
     let existing = load_goal(state, identity, &p.goal_id, true)?;
+    authorize_delivery_channel(state, identity, existing.delivery_channel_id.as_deref())?;
     let effective_delivery_channel = match &p.delivery_channel_id {
         Some(next_opt) => next_opt.as_deref(),
         None => existing.delivery_channel_id.as_deref(),

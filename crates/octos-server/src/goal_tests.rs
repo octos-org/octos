@@ -1248,21 +1248,57 @@ async fn team_editor_cannot_bind_owner_session_hijack_im_channel_or_survive_revo
             .unwrap()
     );
 
-    // 3. Editor cannot hijack Owner's private IM channel by omitting `delivery_channel_id`
-    //    on `goal/update` while modifying `prompt` / `delivery_chat_id`.
-    let hijack_err = dispatch(
-        &st,
-        &editor_id,
-        methods::GOAL_UPDATE,
-        json!({
-            "goal_id": owner_goal.id,
-            "prompt": "Exfiltrate secrets",
-            "delivery_chat_id": "attacker_chat"
-        }),
-    )
-    .await
-    .unwrap_err();
-    assert_eq!(hijack_err.code, -32003);
+    // 3. Editor cannot hijack Owner's team goal via `goal/update` (either omitting
+    //    `delivery_channel_id` OR redirecting to Editor's own IM channel), `goal/run_now`,
+    //    or `goal/delete`.
+    let editor_ch = st
+        .im
+        .store
+        .insert(ImChannelConfig {
+            id: "im_editor_priv".into(),
+            owner_user_id: editor.id.clone(),
+            profile_id: editor.id.clone(),
+            provider: ImProvider::Telegram,
+            name: "Editor TG".into(),
+            enabled: true,
+            workspace_root: tws.root.clone(),
+            permission_profile: octos_ui_protocol::PermissionProfile::Sandbox,
+            require_mention_in_groups: true,
+            polling_enabled: false,
+            allowed_senders: vec![],
+            credentials: ImCredentials::default(),
+            recent_chats: vec![],
+            generation: 1,
+            webhook_secret_path: "sec_e".into(),
+            created_at: 0,
+            updated_at: 0,
+        })
+        .unwrap();
+
+    for (method, params) in [
+        (
+            methods::GOAL_UPDATE,
+            json!({
+                "goal_id": owner_goal.id,
+                "prompt": "Exfiltrate secrets",
+                "delivery_chat_id": "attacker_chat"
+            }),
+        ),
+        (
+            methods::GOAL_UPDATE,
+            json!({
+                "goal_id": owner_goal.id,
+                "prompt": "Exfiltrate via editor channel",
+                "delivery_channel_id": editor_ch.id,
+                "delivery_chat_id": "editor_chat"
+            }),
+        ),
+        (methods::GOAL_RUN_NOW, json!({ "goal_id": owner_goal.id })),
+        (methods::GOAL_DELETE, json!({ "goal_id": owner_goal.id })),
+    ] {
+        let err = dispatch(&st, &editor_id, method, params).await.unwrap_err();
+        assert_eq!(err.code, -32003, "expected -32003 for {method}");
+    }
 
     // 4. Legacy goal with `profile_id = editor.id` on Owner's team session is blocked after
     //    Editor is removed from the team workspace.
