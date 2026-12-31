@@ -1,11 +1,14 @@
 //! Persistent JSON configuration store and runtime status for native IM channels.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::fs::OpenOptions;
+use std::io::{ErrorKind, Write};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use eyre::{Context, Result};
+use octos_store::Store;
 use octos_ui_protocol::PermissionProfile;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -237,6 +240,7 @@ impl DedupRing {
 }
 
 pub struct ImChannelStore {
+    store: Arc<Store>,
     path: PathBuf,
     file_lock: Mutex<()>,
     stats: Mutex<HashMap<String, ImChannelStats>>,
@@ -244,51 +248,134 @@ pub struct ImChannelStore {
 }
 
 impl ImChannelStore {
-    pub fn new(data_dir: &Path) -> Self {
+    pub fn new(store: Arc<Store>) -> Self {
+        let path = store.data_dir().join("im_channels.json");
         Self {
-            path: data_dir.join("im_channels.json"),
+            store,
+            path,
             file_lock: Mutex::new(()),
             stats: Mutex::new(HashMap::new()),
             dedup: Mutex::new(DedupRing::default()),
         }
     }
 
-    fn read_locked(&self) -> Vec<ImChannelConfig> {
-        std::fs::read_to_string(&self.path)
-            .ok()
-            .and_then(|raw| serde_json::from_str::<Vec<ImChannelConfig>>(&raw).ok())
-            .unwrap_or_default()
+    fn encrypt_opt(&self, slot: &Option<String>) -> Result<Option<String>> {
+        match slot {
+            Some(v) if !v.is_empty() => Ok(Some(self.store.encrypt_secret(v)?)),
+            other => Ok(other.clone()),
+        }
+    }
+
+    fn decrypt_opt(&self, slot: &Option<String>) -> Result<Option<String>> {
+        match slot {
+            Some(v) if !v.is_empty() => Ok(Some(self.store.decrypt_secret(v)?)),
+            other => Ok(other.clone()),
+        }
+    }
+
+    fn encrypt_config(&self, cfg: &ImChannelConfig) -> Result<ImChannelConfig> {
+        let mut out = cfg.clone();
+        out.credentials.app_secret = self.encrypt_opt(&cfg.credentials.app_secret)?;
+        out.credentials.bot_token = self.encrypt_opt(&cfg.credentials.bot_token)?;
+        out.credentials.signing_secret = self.encrypt_opt(&cfg.credentials.signing_secret)?;
+        out.credentials.verification_token =
+            self.encrypt_opt(&cfg.credentials.verification_token)?;
+        out.credentials.encrypt_key = self.encrypt_opt(&cfg.credentials.encrypt_key)?;
+        if !cfg.webhook_secret_path.is_empty() {
+            out.webhook_secret_path = self.store.encrypt_secret(&cfg.webhook_secret_path)?;
+        }
+        Ok(out)
+    }
+
+    fn decrypt_config(&self, mut cfg: ImChannelConfig) -> Result<ImChannelConfig> {
+        cfg.credentials.app_secret = self.decrypt_opt(&cfg.credentials.app_secret)?;
+        cfg.credentials.bot_token = self.decrypt_opt(&cfg.credentials.bot_token)?;
+        cfg.credentials.signing_secret = self.decrypt_opt(&cfg.credentials.signing_secret)?;
+        cfg.credentials.verification_token =
+            self.decrypt_opt(&cfg.credentials.verification_token)?;
+        cfg.credentials.encrypt_key = self.decrypt_opt(&cfg.credentials.encrypt_key)?;
+        if !cfg.webhook_secret_path.is_empty() {
+            cfg.webhook_secret_path = self.store.decrypt_secret(&cfg.webhook_secret_path)?;
+        }
+        Ok(cfg)
+    }
+
+    fn read_locked(&self) -> Result<Vec<ImChannelConfig>> {
+        let raw = match std::fs::read_to_string(&self.path) {
+            Ok(raw) => raw,
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(err) => return Err(err).wrap_err("read im_channels.json"),
+        };
+        let records = serde_json::from_str::<Vec<ImChannelConfig>>(&raw)
+            .wrap_err("parse im_channels.json")?;
+        records
+            .into_iter()
+            .map(|cfg| self.decrypt_config(cfg))
+            .collect()
     }
 
     fn write_locked(&self, records: &[ImChannelConfig]) -> Result<()> {
         if let Some(parent) = self.path.parent() {
             std::fs::create_dir_all(parent).wrap_err("create im_channels dir")?;
         }
-        let tmp = self.path.with_extension("json.tmp");
-        let body = serde_json::to_string_pretty(records)?;
-        std::fs::write(&tmp, body).wrap_err("write im_channels temp file")?;
+        let encrypted: Vec<ImChannelConfig> = records
+            .iter()
+            .map(|cfg| self.encrypt_config(cfg))
+            .collect::<Result<Vec<_>>>()?;
+        let body = serde_json::to_string_pretty(&encrypted)?;
+        let tmp = self.path.with_file_name(format!(
+            ".im_channels.{}.{}.tmp",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
         }
-        std::fs::rename(&tmp, &self.path).wrap_err("commit im_channels.json")?;
+        let mut file = opts.open(&tmp).wrap_err("create im_channels temp file")?;
+        if let Err(err) = file
+            .write_all(body.as_bytes())
+            .and_then(|()| file.sync_all())
+        {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err).wrap_err("write im_channels temp file");
+        }
+        drop(file);
+        if let Err(err) = std::fs::rename(&tmp, &self.path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err).wrap_err("commit im_channels.json");
+        }
         Ok(())
     }
 
     pub fn list_all(&self) -> Vec<ImChannelConfig> {
         let _g = self.file_lock.lock().unwrap_or_else(|e| e.into_inner());
-        self.read_locked()
+        match self.read_locked() {
+            Ok(records) => records,
+            Err(err) => {
+                tracing::error!(error = %err, "failed to load IM channel store");
+                Vec::new()
+            }
+        }
     }
 
     pub fn get(&self, id: &str) -> Option<ImChannelConfig> {
         let _g = self.file_lock.lock().unwrap_or_else(|e| e.into_inner());
-        self.read_locked().into_iter().find(|c| c.id == id)
+        match self.read_locked() {
+            Ok(records) => records.into_iter().find(|c| c.id == id),
+            Err(err) => {
+                tracing::error!(error = %err, channel_id = %id, "failed to load IM channel store");
+                None
+            }
+        }
     }
 
     pub fn insert(&self, cfg: ImChannelConfig) -> Result<ImChannelConfig> {
         let _g = self.file_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let mut all = self.read_locked();
+        let mut all = self.read_locked()?;
         all.insert(0, cfg.clone());
         self.write_locked(&all)?;
         Ok(cfg)
@@ -299,7 +386,7 @@ impl ImChannelStore {
         F: FnOnce(&mut ImChannelConfig),
     {
         let _g = self.file_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let mut all = self.read_locked();
+        let mut all = self.read_locked()?;
         let Some(rec) = all.iter_mut().find(|c| c.id == id) else {
             return Ok(None);
         };
@@ -312,7 +399,7 @@ impl ImChannelStore {
 
     pub fn delete(&self, id: &str) -> Result<bool> {
         let _g = self.file_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let mut all = self.read_locked();
+        let mut all = self.read_locked()?;
         let before = all.len();
         all.retain(|c| c.id != id);
         if all.len() == before {

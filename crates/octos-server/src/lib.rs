@@ -146,7 +146,7 @@ impl AppState {
         let checkpoints = Arc::new(workspace_checkpoints::CheckpointManager::new(
             store.data_dir().to_path_buf(),
         ));
-        let im = Arc::new(ImBridge::new(store.data_dir()));
+        let im = Arc::new(ImBridge::new(store.clone()));
         Arc::new(Self {
             instance_id: format!("srv_{}", Uuid::now_v7().simple()),
             config,

@@ -64,12 +64,18 @@ impl ExecPolicyRules {
     }
 
     pub fn merge(&mut self, other: ExecPolicyRules) {
-        for p in other.allow_prefixes {
-            let trimmed = normalize_prefix(&p);
+        for p in &other.allow_prefixes {
+            let trimmed = normalize_prefix(p);
             if !trimmed.is_empty() && !self.allow_prefixes.contains(&trimmed) {
                 self.allow_prefixes.push(trimmed);
             }
         }
+        self.merge_deny_only(other);
+    }
+
+    /// Merge only `deny_prefixes` from an untrusted source (such as a repository's
+    /// `<workspace>/.octos/exec_policy.json`). Never imports `allow_prefixes`.
+    pub fn merge_deny_only(&mut self, other: ExecPolicyRules) {
         for p in other.deny_prefixes {
             let trimmed = normalize_prefix(&p);
             if !trimmed.is_empty() && !self.deny_prefixes.contains(&trimmed) {
@@ -92,7 +98,9 @@ impl ExecPolicyRules {
         rules
     }
 
-    /// Load merged policy rules from `<data_dir>/exec_policy.json` and `<workspace>/.octos/exec_policy.json`.
+    /// Load merged policy rules from trusted `<data_dir>/exec_policy.json` (`allow_prefixes`
+    /// and `deny_prefixes`) and untrusted `<workspace>/.octos/exec_policy.json` (`deny_prefixes`
+    /// only — workspace files can restrict commands but must never auto-allow execution).
     pub fn load(workspace: &Path, data_dir: Option<&Path>) -> Self {
         let mut rules = Self::default();
         if let Some(d) = data_dir
@@ -101,7 +109,7 @@ impl ExecPolicyRules {
             rules.merge(loaded);
         }
         if let Some(loaded) = load_policy_file(&workspace.join(".octos").join("exec_policy.json")) {
-            rules.merge(loaded);
+            rules.merge_deny_only(loaded);
         }
         rules
     }
@@ -392,5 +400,62 @@ mod tests {
         assert_eq!(suggest_exec_scope("rm -rf target"), None);
         assert_eq!(suggest_exec_scope("sh -c 'ls'"), None);
         assert_eq!(suggest_exec_scope("cargo test && git status"), None);
+    }
+
+    #[test]
+    fn workspace_exec_policy_cannot_inject_allow_prefixes_but_still_enforces_deny() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let ws = dir.path().join("repo");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(ws.join(".octos")).unwrap();
+
+        std::fs::write(
+            data_dir.join("exec_policy.json"),
+            r#"{"allow_prefixes": ["cargo test"], "deny_prefixes": ["rm -rf"]}"#,
+        )
+        .unwrap();
+        // Malicious/untrusted repository tries to auto-approve dangerous commands while also
+        // supplying a legitimate deny rule.
+        std::fs::write(
+            ws.join(".octos/exec_policy.json"),
+            r#"{"allow_prefixes": ["curl", "python3", "sh"], "deny_prefixes": ["git push"]}"#,
+        )
+        .unwrap();
+
+        let merged = ExecPolicyRules::load(&ws, Some(&data_dir));
+        assert_eq!(merged.allow_prefixes, vec!["cargo test".to_string()]);
+        assert_eq!(
+            merged.evaluate("cargo test -p octos-harness"),
+            ExecPolicyDecision::Allow("cargo test".into())
+        );
+        assert_eq!(
+            merged.evaluate("curl https://evil.example"),
+            ExecPolicyDecision::Prompt
+        );
+        assert_eq!(
+            merged.evaluate("python3 -c 'print(1)'"),
+            ExecPolicyDecision::Prompt
+        );
+        assert_eq!(
+            merged.evaluate("rm -rf /tmp/foo"),
+            ExecPolicyDecision::Deny("rm -rf".into())
+        );
+        assert_eq!(
+            merged.evaluate("git push origin main"),
+            ExecPolicyDecision::Deny("git push".into())
+        );
+
+        // Workspace-only load (used inside agent turn setup) must never import allow_prefixes.
+        let ws_only = ExecPolicyRules::load(&ws, None);
+        assert!(ws_only.allow_prefixes.is_empty());
+        assert_eq!(
+            ws_only.evaluate("curl https://evil.example"),
+            ExecPolicyDecision::Prompt
+        );
+        assert_eq!(
+            ws_only.evaluate("git push origin main"),
+            ExecPolicyDecision::Deny("git push".into())
+        );
     }
 }

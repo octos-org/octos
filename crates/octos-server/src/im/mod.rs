@@ -13,7 +13,7 @@ use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use octos_ui_protocol::PermissionProfile;
+use octos_ui_protocol::{PermissionProfile, RpcError, rpc_error_codes};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -93,6 +93,73 @@ fn validate_permission(
     Ok(())
 }
 
+fn map_rpc_err_to_im(err: RpcError) -> ImApiError {
+    match err.code {
+        rpc_error_codes::PERMISSION_DENIED => ImApiError::forbidden(err.message),
+        rpc_error_codes::INVALID_PARAMS | rpc_error_codes::INVALID_REQUEST => {
+            ImApiError::bad_request(err.message)
+        }
+        rpc_error_codes::NOT_FOUND => ImApiError::not_found(err.message),
+        _ => ImApiError::internal(err.message),
+    }
+}
+
+/// Resolve and authorize an IM channel's `workspace_root` for `identity`.
+///
+/// In multi-user mode, non-admins default to their personal workspace (never the host
+/// `default_workspace`) and may only bind directories inside their personal workspace or
+/// a team workspace where they hold a writable (`owner` or `editor`) seat.
+pub(crate) fn resolve_im_workspace_root(
+    state: &AppState,
+    identity: &AuthIdentity,
+    requested: Option<&str>,
+    create_personal_if_default: bool,
+) -> Result<(String, Option<String>), ImApiError> {
+    if state.config.solo_mode || identity.is_admin() {
+        let ws = requested
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| state.config.default_workspace.to_string_lossy().to_string());
+        return Ok((ws, None));
+    }
+    let (ws, resolved_tws) = crate::rpc::resolve_non_admin_workspace_root(
+        state,
+        identity,
+        requested,
+        create_personal_if_default,
+    )
+    .map_err(map_rpc_err_to_im)?;
+    if let Some(ref tws) = resolved_tws {
+        match state
+            .store
+            .effective_grant_for_user(identity.team_actor(), tws)
+            .map_err(|e| map_rpc_err_to_im(crate::rpc::map_team_err(e)))?
+        {
+            Some(g) if g.seat.can_write() => {}
+            Some(_) => {
+                return Err(ImApiError::forbidden(
+                    "reviewer seat is read-only; editor or owner seat required",
+                ));
+            }
+            None => return Err(ImApiError::forbidden("no access to team workspace")),
+        }
+    }
+    Ok((ws, resolved_tws))
+}
+
+/// Validate a custom IM `api_base_url` against SSRF targets and URL smuggling.
+pub(crate) fn validate_im_api_base_url(raw: &str, allow_private: bool) -> Result<String, String> {
+    let parsed = crate::mcp::validate_http_url_static(raw, allow_private)?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("IM api_base_url must not contain embedded credentials".into());
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err("IM api_base_url must not contain query parameters or fragments".into());
+    }
+    Ok(parsed.as_str().trim_end_matches('/').to_string())
+}
+
 /// `GET /api/im/channels` — list configured IM channels visible to the authenticated user.
 pub async fn list_channels(
     State(state): State<Arc<AppState>>,
@@ -149,19 +216,20 @@ pub async fn create_channel(
     let permission_profile = req.permission_profile.unwrap_or(PermissionProfile::Sandbox);
     validate_permission(&state, &identity, permission_profile)?;
 
-    let workspace_root = req
-        .workspace_root
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
-        .unwrap_or_else(|| state.config.default_workspace.to_string_lossy().to_string());
+    let (workspace_root, _) =
+        resolve_im_workspace_root(&state, &identity, req.workspace_root.as_deref(), true)?;
     let now = store::now_unix_secs();
     let polling_enabled = req
         .polling_enabled
         .unwrap_or(req.provider == ImProvider::Telegram);
     let mut credentials = ImCredentials::default();
     credentials.merge_patch(req.credentials);
+    if let Some(ref raw_url) = credentials.api_base_url {
+        let allow_private = crate::mcp::allow_private_urls(state.config.solo_mode);
+        let normalized =
+            validate_im_api_base_url(raw_url, allow_private).map_err(ImApiError::bad_request)?;
+        credentials.api_base_url = Some(normalized);
+    }
 
     let cfg = ImChannelConfig {
         id: store::new_channel_id(),
@@ -236,6 +304,46 @@ pub async fn update_channel(
         validate_permission(&state, &identity, perm)?;
     }
 
+    let resolved_workspace_root = if let Some(ws) = req
+        .workspace_root
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let owner_identity = if existing.owner_user_id == identity.user.id {
+            identity.clone()
+        } else {
+            let Some(owner) = state
+                .store
+                .get_user(&existing.owner_user_id)
+                .map_err(|e| ImApiError::internal(e.to_string()))?
+            else {
+                return Err(ImApiError::forbidden(
+                    "IM channel owner account no longer exists",
+                ));
+            };
+            AuthIdentity {
+                user: owner,
+                is_admin_token: false,
+                raw_token: None,
+            }
+        };
+        Some(resolve_im_workspace_root(&state, &owner_identity, Some(ws), false)?.0)
+    } else {
+        None
+    };
+
+    let mut validated_credentials = req.credentials;
+    if let Some(ref mut creds) = validated_credentials
+        && let Some(ref raw_url) = creds.api_base_url
+        && !raw_url.trim().is_empty()
+    {
+        let allow_private = crate::mcp::allow_private_urls(state.config.solo_mode);
+        let normalized =
+            validate_im_api_base_url(raw_url, allow_private).map_err(ImApiError::bad_request)?;
+        creds.api_base_url = Some(normalized);
+    }
+
     let updated = state
         .im
         .store
@@ -246,12 +354,7 @@ pub async fn update_channel(
             if let Some(enabled) = req.enabled {
                 cfg.enabled = enabled;
             }
-            if let Some(ws) = req
-                .workspace_root
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
+            if let Some(ws) = resolved_workspace_root.as_deref() {
                 cfg.workspace_root = ws.to_string();
             }
             if let Some(perm) = req.permission_profile {
@@ -270,7 +373,7 @@ pub async fn update_channel(
                     .filter(|s| !s.is_empty())
                     .collect();
             }
-            if let Some(creds) = req.credentials {
+            if let Some(creds) = validated_credentials {
                 cfg.credentials.merge_patch(creds);
             }
             if req.rotate_webhook_secret {
@@ -455,10 +558,12 @@ async fn handle_feishu_webhook(
         .encrypt_key
         .as_deref()
         .filter(|s| !s.is_empty())
-        && let Some(sig) = headers
+    {
+        let sig = headers
             .get("x-lark-signature")
             .and_then(|v| v.to_str().ok())
-    {
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| ImApiError::unauthorized("missing Feishu signature"))?;
         let ts = headers
             .get("x-lark-request-timestamp")
             .and_then(|v| v.to_str().ok())
@@ -1140,5 +1245,285 @@ mod tests {
         )
         .unwrap();
         assert_eq!(val["challenge"], "slk_ok");
+    }
+
+    #[tokio::test]
+    async fn non_admin_workspace_isolation_ssrf_feishu_fail_closed_and_encrypted_store() {
+        let (dir, state, app) = test_app(false);
+        let member_cookie = auth_cookie(&state, "alice", UserRole::User);
+        let alice = state
+            .store
+            .get_user_by_email("alice@octos.test")
+            .unwrap()
+            .unwrap();
+        let alice_personal = state.store.personal_workspace_dir(&alice.id).unwrap();
+
+        // 1. Non-admin creating a channel without workspace_root is confined to personal workspace
+        // (never the server default_workspace / data_dir), and secrets are encrypted at rest.
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/im/channels")
+                    .header("cookie", &member_cookie)
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "provider": "feishu",
+                            "name": "Alice Feishu",
+                            "credentials": {
+                                "app_id": "cli_alice",
+                                "app_secret": "super_secret_feishu_value",
+                                "encrypt_key": "feishu_enc_key_999"
+                            }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::CREATED);
+        let created: Value = serde_json::from_slice(
+            &axum::body::to_bytes(res.into_body(), 1024 * 64)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let cid = created["channel"]["id"].as_str().unwrap().to_string();
+        let webhook_path = created["channel"]["webhook_path"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let bound_ws = created["channel"]["workspace_root"].as_str().unwrap();
+        assert_eq!(
+            std::fs::canonicalize(bound_ws).unwrap(),
+            std::fs::canonicalize(&alice_personal).unwrap()
+        );
+        assert_ne!(
+            std::fs::canonicalize(bound_ws).unwrap(),
+            std::fs::canonicalize(dir.path()).unwrap()
+        );
+
+        // Verify secrets and webhook_secret_path are AES-256-GCM encrypted on disk.
+        let raw_json = std::fs::read_to_string(dir.path().join("im_channels.json")).unwrap();
+        assert!(!raw_json.contains("super_secret_feishu_value"));
+        assert!(!raw_json.contains("feishu_enc_key_999"));
+        let webhook_secret = webhook_path.rsplit('/').next().unwrap();
+        assert!(!raw_json.contains(webhook_secret));
+        assert!(raw_json.contains("enc:v1:"));
+
+        // 2. Non-admin cannot bind <data_dir> / host root on POST or PATCH.
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/im/channels")
+                    .header("cookie", &member_cookie)
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "provider": "feishu",
+                            "name": "Escape Attempt",
+                            "workspace_root": dir.path().to_string_lossy()
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PATCH")
+                    .uri(format!("/api/im/channels/{cid}"))
+                    .header("cookie", &member_cookie)
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({ "workspace_root": dir.path().to_string_lossy() }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+
+        // 3. Feishu encrypt_key MUST fail closed (401) when x-lark-signature header is omitted.
+        let body_str = json!({
+            "type": "url_verification",
+            "challenge": "ch_signed_only"
+        })
+        .to_string();
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(&webhook_path)
+                    .header("content-type", "application/json")
+                    .body(Body::from(body_str.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+
+        // Valid X-Lark-Signature succeeds.
+        use sha2::{Digest, Sha256};
+        let ts = "1700000001";
+        let nonce = "nonce_ok";
+        let mut hasher = Sha256::new();
+        hasher.update(ts.as_bytes());
+        hasher.update(nonce.as_bytes());
+        hasher.update(b"feishu_enc_key_999");
+        hasher.update(body_str.as_bytes());
+        let valid_sig = crypto::hex_lower(&hasher.finalize());
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(&webhook_path)
+                    .header("content-type", "application/json")
+                    .header("x-lark-request-timestamp", ts)
+                    .header("x-lark-request-nonce", nonce)
+                    .header("x-lark-signature", valid_sig)
+                    .body(Body::from(body_str))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+
+        // 4. SSRF api_base_url rejected on POST and PATCH in multi-user mode.
+        for bad_url in [
+            "http://169.254.169.254/latest/meta-data",
+            "http://127.0.0.1:8080",
+            "http://localhost:9000",
+            "https://user:pass@open.feishu.cn",
+            "https://open.feishu.cn?inject=1",
+        ] {
+            let res = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/im/channels")
+                        .header("cookie", &member_cookie)
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            json!({
+                                "provider": "telegram",
+                                "name": "SSRF Bot",
+                                "credentials": {
+                                    "bot_token": "tok_123",
+                                    "api_base_url": bad_url
+                                }
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                res.status(),
+                StatusCode::BAD_REQUEST,
+                "expected 400 for POST api_base_url={bad_url}"
+            );
+
+            let res = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("PATCH")
+                        .uri(format!("/api/im/channels/{cid}"))
+                        .header("cookie", &member_cookie)
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            json!({
+                                "credentials": { "api_base_url": bad_url }
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                res.status(),
+                StatusCode::BAD_REQUEST,
+                "expected 400 for PATCH api_base_url={bad_url}"
+            );
+        }
+
+        // 5. Defense-in-depth: a pre-existing/legacy channel pointing at <data_dir> is blocked at dispatch.
+        state
+            .im
+            .store
+            .update(&cid, |cfg| {
+                cfg.workspace_root = dir.path().to_string_lossy().to_string();
+            })
+            .unwrap();
+        let dispatch_err = bridge::dispatch_inbound_message(
+            &state,
+            &cid,
+            InboundImMessage {
+                event_id: "evt_legacy_escape".to_string(),
+                chat_id: "chat_1".to_string(),
+                chat_title: None,
+                sender_id: alice.id.clone(),
+                sender_name: Some("alice".to_string()),
+                text: "read master.key".to_string(),
+                is_group: false,
+                mentioned_bot: true,
+                reply_to_message_id: None,
+                thread_ts: None,
+            },
+            false,
+        )
+        .await;
+        assert!(
+            dispatch_err.is_err(),
+            "legacy unauthorized workspace_root must be rejected at dispatch"
+        );
+
+        // 6. Runtime outbound SSRF check blocks private/loopback URLs even if persisted directly,
+        // and never leaks bot_token in the error message.
+        let mut ssrf_cfg = state.im.store.get(&cid).unwrap();
+        ssrf_cfg.provider = ImProvider::Telegram;
+        ssrf_cfg.credentials.bot_token = Some("tg_secret_token_do_not_leak".to_string());
+        ssrf_cfg.credentials.api_base_url = Some("http://127.0.0.1:9".to_string());
+        let reply_err = bridge::send_platform_reply(
+            &ssrf_cfg,
+            &InboundImMessage {
+                event_id: "evt_ssrf".to_string(),
+                chat_id: "chat_1".to_string(),
+                chat_title: None,
+                sender_id: alice.id.clone(),
+                sender_name: None,
+                text: "hi".to_string(),
+                is_group: false,
+                mentioned_bot: true,
+                reply_to_message_id: None,
+                thread_ts: None,
+            },
+            "hello",
+            false,
+        )
+        .await
+        .unwrap_err();
+        let err_msg = reply_err.to_string();
+        assert!(
+            err_msg.contains("disallowed IP") || err_msg.contains("not allowed"),
+            "unexpected SSRF error: {err_msg}"
+        );
+        assert!(!err_msg.contains("tg_secret_token_do_not_leak"));
     }
 }
