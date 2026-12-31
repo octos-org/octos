@@ -53,6 +53,15 @@ When supplied, the filter must be an array of IDs belonging to the requested
 session. A queued prompt keeps the grounding mode and source selection it had
 when submitted.
 
+Servers advertising `notebook.note_if_unchanged.v1` accept an optional
+`if_updated_at` on `notebook/note/upsert`. Supply the existing `note_id` and
+the exact `updated_at` timestamp of the version being edited. The server checks
+write access and updates the note only if that version is still current.
+Each edit or automatic voice append advances `updated_at`. A stale or deleted
+note returns a conflict without writing or emitting `notebook/note/updated`.
+Clients keep the draft for review. Omitting `if_updated_at` preserves the
+original upsert behavior.
+
 Sprint: `coding-green`
 
 This document describes the shared client/runtime boundary used by Octos
