@@ -17,7 +17,7 @@ OCTOS_DATA_DIR="$HOME/.octos-gaac-http" \
 
 For native OASP, use `--provider gaac-oasp`. See [both examples](docs/GAAC.md) and [other providers](docs/CONFIGURATION.md). Omit `--prompt` in a terminal for an interactive session.
 
-After configuring a profile, use `octos serve --solo --port 8080` for a local Web client. See [server setup](docs/CONFIGURATION.md#serving-clients) for shared deployments and [sandbox behavior](docs/SANDBOX.md) for command execution.
+After configuring a profile, run `octos serve --solo --port 4173 --web-dir /path/to/octoscode-web/apps/web/dist` to serve the built Web client and API together. Omit `--web-dir` to serve only the API. See [server setup](docs/CONFIGURATION.md#serving-clients) for deployment details and [sandbox behavior](docs/SANDBOX.md) for command execution.
 
 Octos 3.0 consists of **9 crates** with a policy-free L1 kernel loop, L0/L1/L2 separation, built-in three-tier core memory + pure-Rust local embedding engine, minimal multi-user auth, and opt-in external extensions over MCP / OUP.
 

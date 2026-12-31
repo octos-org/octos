@@ -32,6 +32,7 @@ pub mod skills;
 pub mod stdio;
 mod tree_rpc;
 pub mod voice_duplex;
+mod web_assets;
 pub mod workspace_checkpoints;
 pub mod ws;
 
@@ -44,7 +45,7 @@ use axum::extract::{DefaultBodyLimit, Query, State};
 use axum::http::StatusCode;
 use axum::middleware;
 use axum::routing::{delete, get, patch, post};
-use eyre::Result;
+use eyre::{Result, WrapErr};
 use octos_store::Store;
 use octos_ui_protocol::{UsageSummaryParams, UsageSummaryResult};
 use tokio::net::TcpListener;
@@ -73,6 +74,8 @@ pub struct ServerConfig {
     pub solo_mode: bool,
     pub admin_token: Option<String>,
     pub default_workspace: PathBuf,
+    /// Optional directory (or symlink) of built Web UI static assets served on the same port.
+    pub web_dir: Option<PathBuf>,
     /// Test-only escape hatch for `tower::ServiceExt::oneshot` requests without `ConnectInfo`.
     pub allow_missing_connect_info_for_tests: bool,
 }
@@ -84,6 +87,7 @@ impl ServerConfig {
             solo_mode,
             admin_token: None,
             default_workspace,
+            web_dir: None,
             allow_missing_connect_info_for_tests: false,
         }
     }
@@ -313,12 +317,11 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         },
     );
 
-    Router::new()
-        .merge(public_routes)
-        .merge(protected_routes)
-        .layer(cors)
-        .layer(trace)
-        .with_state(state)
+    let mut router = Router::new().merge(public_routes).merge(protected_routes);
+    if let Some(dir) = &state.config.web_dir {
+        router = router.fallback_service(get(web_assets::serve_web_asset).with_state(dir.clone()));
+    }
+    router.layer(cors).layer(trace).with_state(state)
 }
 
 /// `GET /api/my/usage` — minimal per-user usage summary (totals + per-UTC-day breakdown).
@@ -361,15 +364,24 @@ pub async fn serve_with_memory(
     backend: Arc<dyn TurnBackend>,
     memory: Arc<MemoryManager>,
 ) -> Result<()> {
-    let bind = config.bind_addr;
+    if let Some(dir) = &config.web_dir {
+        web_assets::open_asset(dir, "index.html")
+            .await
+            .wrap_err_with(|| format!("cannot open index.html in {}", dir.display()))?;
+    }
+    let listener = TcpListener::bind(config.bind_addr).await?;
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
     let state = AppState::with_memory(config, store, backend, memory, Some(shutdown_tx.clone()));
     GoalRunner::spawn(state.clone(), shutdown_rx.clone());
     ImBridge::spawn(state.clone(), shutdown_rx.clone());
     let app = build_router(state.clone());
 
-    let listener = TcpListener::bind(bind).await?;
-    tracing::info!(addr = %listener.local_addr()?, "octos-server listening");
+    tracing::info!(
+        solo = state.config.solo_mode,
+        web_dir = ?state.config.web_dir,
+        "octos serve listening on http://{}",
+        listener.local_addr()?
+    );
 
     let shutdown_state = state.clone();
     axum::serve(

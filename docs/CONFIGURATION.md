@@ -72,7 +72,17 @@ These examples assume a configured route and an available credential. Use either
 
 ## Serving clients
 
-Run `octos serve --solo --port 8080` for a local browser on loopback. Solo mode is for direct local access. Use `octos serve --stdio` for newline-delimited JSON-RPC, or connect a WebSocket client to `/api/ui-protocol/ws` using `octos-ui/v2`. `GET /healthz` checks the Octos server.
+To serve the Web UI and API together on loopback, point Octos at a trusted, built Web distribution and open [the local app](http://127.0.0.1:4173/).
+
+```bash
+octos serve --solo --port 4173 --web-dir /path/to/octoscode-web/apps/web/dist
+```
+
+The browser uses Octos HTTP endpoints and the `octos-ui/v2` WebSocket at `/api/ui-protocol/ws`. For an OASP model, the [Octos provider](../crates/octos-llm/src/oasp/mod.rs) opens a separate connection to the inference server. The Web panel calls `oasp/status` over the Octos socket. [Octos checks session access](../crates/octos-server/src/oasp_rpc.rs) before reporting the provider's status.
+
+The directory must contain `index.html`. Static files are public, so keep credentials, workspaces and Octos data outside it. Use a separate origin for the public share viewer. To update the Web UI without restarting Octos, prepare a new release directory, retain any versioned assets still needed by open tabs, and atomically replace the symbolic link passed to `--web-dir`. Existing WebSocket connections stay open.
+
+Omit `--web-dir` to serve the API alone. Solo mode is for direct local access. `GET /healthz` checks the Octos server. Use `octos serve --stdio` for newline-delimited JSON-RPC without HTTP.
 
 For a shared deployment, use multi-user mode and protect the external endpoint with TLS. Keep administrator tokens and one-time login URLs private. Supply `OCTOS_ADMIN_TOKEN` or securely capture the first-run token when Octos initializes one.
 
@@ -82,7 +92,7 @@ octos user create-login-link alice@example.com --base-url https://octos.example.
 octos serve --host 127.0.0.1 --port 8080
 ```
 
-Replace the example origin with the public HTTPS origin of the deployment. Configure provider routes for the intended profile. The [server](../crates/octos-server/src/harness_backend.rs) applies its own endpoint and credential checks. CLI environment lookup rules above apply to `chat`.
+Replace the example origin with the public HTTPS origin of the deployment. Configure provider routes for the intended profile. The [server](../crates/octos-server/src/harness_backend/routes.rs) applies its own endpoint and credential checks. CLI environment lookup rules above apply to `chat`.
 
 When a profile has a saved route with a custom URL, configure its credential on that route. The server restricts environment key fallback for saved routes to recognized provider defaults. When there is no saved route, set `OCTOS_PROVIDER` and `OCTOS_MODEL`. The GAAC providers read `GAAC_API_KEY` at their default endpoints. Leave `OCTOS_BASE_URL` and `OPENAI_BASE_URL` unset to use those defaults. For example, start a local server with a fresh data directory and a trusted GAAC endpoint.
 
