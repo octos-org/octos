@@ -260,17 +260,23 @@ impl BoardNotifier for ServerBoardNotifier {
             json!({ "post": post }),
         );
 
-        // Warm relayed OASP semantic anchor into L1 HBM proactively.
+        // Warm relayed OASP semantic anchor into L1 HBM proactively (only if owned by the
+        // board session's active OASP context).
         if let Some(anchor_id) = post.oasp_anchor_id.clone()
             && let Some(oasp_state) = self.backend.session_oasp_state(&post.board_id)
             && let Ok(rt) = tokio::runtime::Handle::try_current()
         {
             rt.spawn(async move {
-                let _ = octos_llm::SessionControl::prefetch_anchor(
-                    oasp_state.provider.as_ref(),
-                    &anchor_id,
-                )
-                .await;
+                if crate::oasp_api::is_anchor_owned_by_session(&oasp_state, &anchor_id)
+                    .await
+                    .unwrap_or(false)
+                {
+                    let _ = octos_llm::SessionControl::prefetch_anchor(
+                        oasp_state.provider.as_ref(),
+                        &anchor_id,
+                    )
+                    .await;
+                }
             });
         }
 

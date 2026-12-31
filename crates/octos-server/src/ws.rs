@@ -112,17 +112,18 @@ async fn prune_revoked_subscriptions(
     }
 }
 
-pub(crate) fn update_subscriptions_from_rpc(
-    subs: &mut HashSet<String>,
+fn collect_subscription_updates(
     method: &str,
     req_sid: Option<String>,
     result: &serde_json::Value,
-) {
+) -> (Option<String>, Vec<String>) {
+    let mut remove_sid = None;
+    let mut add = Vec::new();
     if let Some(sid) = req_sid {
         if method == methods::SESSION_DELETE {
-            subs.remove(&sid);
+            remove_sid = Some(sid);
         } else {
-            subs.insert(sid);
+            add.push(sid);
         }
     }
     if let Some(sid) = result
@@ -131,7 +132,7 @@ pub(crate) fn update_subscriptions_from_rpc(
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty())
     {
-        subs.insert(sid.to_string());
+        add.push(sid.to_string());
     }
     if let Some(sid) = result
         .get("goal")
@@ -139,7 +140,7 @@ pub(crate) fn update_subscriptions_from_rpc(
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty())
     {
-        subs.insert(sid.to_string());
+        add.push(sid.to_string());
     }
     if let Some(goals) = result.get("goals").and_then(|v| v.as_array()) {
         for g in goals {
@@ -148,7 +149,7 @@ pub(crate) fn update_subscriptions_from_rpc(
                 .and_then(|v| v.as_str())
                 .filter(|s| !s.is_empty())
             {
-                subs.insert(sid.to_string());
+                add.push(sid.to_string());
             }
         }
     }
@@ -158,7 +159,7 @@ pub(crate) fn update_subscriptions_from_rpc(
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty())
     {
-        subs.insert(sid.to_string());
+        add.push(sid.to_string());
     }
     if let Some(sid) = result
         .get("context")
@@ -166,14 +167,57 @@ pub(crate) fn update_subscriptions_from_rpc(
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty())
     {
-        subs.insert(sid.to_string());
+        add.push(sid.to_string());
     }
     if let Some(bid) = result
         .get("board_id")
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty())
     {
-        subs.insert(bid.to_string());
+        add.push(bid.to_string());
+    }
+    (remove_sid, add)
+}
+
+#[cfg(test)]
+pub(crate) fn update_subscriptions_from_rpc(
+    subs: &mut HashSet<String>,
+    method: &str,
+    req_sid: Option<String>,
+    result: &serde_json::Value,
+) {
+    let (remove_sid, add) = collect_subscription_updates(method, req_sid, result);
+    if let Some(sid) = remove_sid {
+        subs.remove(&sid);
+    }
+    for sid in add {
+        subs.insert(sid);
+    }
+}
+
+/// Update live event subscriptions from a completed RPC response, adding only
+/// session/board IDs that exist in the store and pass `authorize_session_read`
+/// for `identity`. Prevents cross-tenant subscription smuggling via extra
+/// `params.session_id` fields on unrelated RPCs.
+pub(crate) fn update_authorized_subscriptions_from_rpc(
+    state: &AppState,
+    identity: &AuthIdentity,
+    subs: &mut HashSet<String>,
+    method: &str,
+    req_sid: Option<String>,
+    result: &serde_json::Value,
+) {
+    let (remove_sid, add) = collect_subscription_updates(method, req_sid, result);
+    if let Some(sid) = remove_sid {
+        subs.remove(&sid);
+    }
+    for sid in add {
+        if matches!(
+            state.store.get_session(&sid),
+            Ok(Some(sess)) if crate::rpc::authorize_session_read(state, identity, &sess).is_ok()
+        ) {
+            subs.insert(sid);
+        }
     }
 }
 
@@ -231,14 +275,33 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, identity: AuthId
                                 let cache_fresh = last_auth_ok
                                     .is_some_and(|t| t.elapsed() < WS_AUTH_CACHE_TTL);
                                 if !cache_fresh {
-                                    if revalidate_ws_identity(&state_for_events, &id_for_events)
-                                        .is_err()
+                                    match revalidate_ws_identity(&state_for_events, &id_for_events)
                                     {
-                                        last_auth_ok = None;
-                                        subs_for_events.write().await.clear();
-                                        continue;
+                                        Ok(fresh) => {
+                                            last_auth_ok = Some(std::time::Instant::now());
+                                            let mut subs = subs_for_events.write().await;
+                                            subs.retain(|sid| {
+                                                matches!(
+                                                    state_for_events.store.get_session(sid),
+                                                    Ok(Some(sess))
+                                                        if crate::rpc::authorize_session_read(
+                                                            &state_for_events,
+                                                            &fresh,
+                                                            &sess,
+                                                        )
+                                                        .is_ok()
+                                                )
+                                            });
+                                            if !subs.contains(&be.session_id) {
+                                                continue;
+                                            }
+                                        }
+                                        Err(_) => {
+                                            last_auth_ok = None;
+                                            subs_for_events.write().await.clear();
+                                            continue;
+                                        }
                                     }
-                                    last_auth_ok = Some(std::time::Instant::now());
                                 }
                                 if let Ok(text) = to_compact_json(&be.notification)
                                     && out_for_events.send(text).await.is_err()
@@ -377,7 +440,14 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, identity: AuthId
             {
                 Ok(result) => {
                     let mut subs = subs_cl.write().await;
-                    update_subscriptions_from_rpc(&mut subs, &method, req_sid, &result);
+                    update_authorized_subscriptions_from_rpc(
+                        &state_cl,
+                        &fresh_identity,
+                        &mut subs,
+                        &method,
+                        req_sid,
+                        &result,
+                    );
                     drop(subs);
                     to_compact_json(&RpcResponse::new(req_id, result)).ok()
                 }
@@ -443,5 +513,112 @@ mod tests {
         );
         assert!(!subs.contains("ses_open_1"));
         assert!(subs.contains("ses_goal_1"));
+    }
+
+    #[test]
+    fn authorized_subscriptions_reject_smuggled_cross_tenant_and_unknown_session_ids() {
+        use crate::backend::StubTurnBackend;
+        use crate::{AppState, AuthIdentity, ServerConfig};
+        use octos_store::Store;
+        use octos_ui_protocol::UserRole;
+        use std::net::SocketAddr;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let store = Arc::new(Store::open(dir.path().join("data")).unwrap());
+        let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let state = AppState::new(
+            ServerConfig::new(addr, false, ws.clone()),
+            store.clone(),
+            Arc::new(StubTurnBackend::new()),
+        );
+
+        let alice = store
+            .create_user("alice@example.com", "Alice", UserRole::User)
+            .unwrap();
+        let bob = store
+            .create_user("bob@example.com", "Bob", UserRole::User)
+            .unwrap();
+        let id_alice = AuthIdentity {
+            user: alice.clone(),
+            is_admin_token: false,
+            raw_token: None,
+        };
+        let id_bob = AuthIdentity {
+            user: bob.clone(),
+            is_admin_token: false,
+            raw_token: None,
+        };
+
+        let (alice_sess, _) = store
+            .open_or_create_session(
+                None,
+                &alice.id,
+                &alice.id,
+                &ws.display().to_string(),
+                None,
+                Some("Alice Private"),
+            )
+            .unwrap();
+        let (bob_sess, _) = store
+            .open_or_create_session(
+                None,
+                &bob.id,
+                &bob.id,
+                &ws.display().to_string(),
+                None,
+                Some("Bob Private"),
+            )
+            .unwrap();
+
+        let mut bob_subs = HashSet::new();
+        // Smuggled victim session_id on an unrelated RPC (e.g. server/instance.get) must NOT subscribe.
+        update_authorized_subscriptions_from_rpc(
+            &state,
+            &id_bob,
+            &mut bob_subs,
+            methods::SERVER_INSTANCE_GET,
+            Some(alice_sess.session_id.clone()),
+            &json!({ "ok": true }),
+        );
+        assert!(
+            !bob_subs.contains(&alice_sess.session_id),
+            "Bob must never subscribe to Alice's session via smuggled req_sid"
+        );
+
+        // Nonexistent session_id must NOT pre-subscribe.
+        update_authorized_subscriptions_from_rpc(
+            &state,
+            &id_bob,
+            &mut bob_subs,
+            methods::SERVER_INSTANCE_GET,
+            Some("ses_future_victim".into()),
+            &json!({ "board_id": alice_sess.session_id }),
+        );
+        assert!(bob_subs.is_empty());
+
+        // Authorized own session subscribes cleanly and unsubscribes on delete.
+        update_authorized_subscriptions_from_rpc(
+            &state,
+            &id_bob,
+            &mut bob_subs,
+            methods::SESSION_OPEN,
+            None,
+            &json!({ "session": { "session_id": bob_sess.session_id } }),
+        );
+        assert!(bob_subs.contains(&bob_sess.session_id));
+
+        // Alice subscribes to her own session.
+        let mut alice_subs = HashSet::new();
+        update_authorized_subscriptions_from_rpc(
+            &state,
+            &id_alice,
+            &mut alice_subs,
+            methods::SESSION_OPEN,
+            Some(alice_sess.session_id.clone()),
+            &json!({ "session": { "session_id": alice_sess.session_id } }),
+        );
+        assert!(alice_subs.contains(&alice_sess.session_id));
     }
 }

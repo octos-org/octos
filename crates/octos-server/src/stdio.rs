@@ -396,7 +396,14 @@ where
             {
                 Ok(result) => {
                     let mut subs = subs_cl.write().await;
-                    crate::ws::update_subscriptions_from_rpc(&mut subs, &method, req_sid, &result);
+                    crate::ws::update_authorized_subscriptions_from_rpc(
+                        &state_cl,
+                        &fresh_identity,
+                        &mut subs,
+                        &method,
+                        req_sid,
+                        &result,
+                    );
                     drop(subs);
                     to_compact_json(&RpcResponse::new(req_id, result)).ok()
                 }

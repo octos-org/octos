@@ -57,6 +57,8 @@ pub struct PreparePeerRequest {
     pub owner_user_id: String,
     pub profile_id: String,
     pub cwd: PathBuf,
+    pub team_workspace_id: Option<String>,
+    pub repo_ceiling: Option<PathBuf>,
     pub kind: PeerKind,
     pub worktree: bool,
     pub memory_namespace: Option<String>,
@@ -286,7 +288,12 @@ impl PeerManager {
             }
             PeerKind::Task => {
                 if req.worktree {
-                    let wt = create_peer_worktree(self.store.data_dir(), &req.cwd, &slug)?;
+                    let wt = create_peer_worktree(
+                        self.store.data_dir(),
+                        &req.cwd,
+                        req.repo_ceiling.as_deref(),
+                        &slug,
+                    )?;
                     (
                         wt.worktree_path,
                         Some(wt.branch),
@@ -309,7 +316,7 @@ impl PeerManager {
                 &req.owner_user_id,
                 &req.profile_id,
                 &cwd_str,
-                None,
+                req.team_workspace_id.as_deref(),
                 Some(&format!("Peer: {slug}")),
             )
             .map_err(|e| format!("failed to create peer session: {e}"))?;
@@ -361,6 +368,8 @@ impl PeerManager {
         owner_user_id: &str,
         profile_id: &str,
         cwd: PathBuf,
+        team_workspace_id: Option<String>,
+        repo_ceiling: Option<PathBuf>,
         worktree: bool,
         anchor_id: Option<&str>,
     ) -> Result<PreparePeerResult, String> {
@@ -370,6 +379,8 @@ impl PeerManager {
             owner_user_id: owner_user_id.to_string(),
             profile_id: profile_id.to_string(),
             cwd,
+            team_workspace_id,
+            repo_ceiling,
             kind: PeerKind::Task,
             worktree,
             memory_namespace: None,
@@ -401,11 +412,17 @@ impl PeerManager {
             }
         }
 
-        // Proactively warm OASP context / anchor if source session uses OASP.
+        // Proactively warm OASP context / anchor if source session uses OASP (only after
+        // verifying the anchor belongs to `source_session_id`'s OASP context).
         if let Some(oasp) = self.backend.session_oasp_state(source_session_id) {
-            if let Some(aid) = anchor_id.filter(|s| !s.trim().is_empty()) {
-                let _ =
-                    octos_llm::SessionControl::prefetch_anchor(oasp.provider.as_ref(), aid).await;
+            if let Some(aid) = anchor_id.map(str::trim).filter(|s| !s.is_empty()) {
+                if crate::oasp_api::is_anchor_owned_by_session(&oasp, aid)
+                    .await
+                    .unwrap_or(false)
+                {
+                    let _ = octos_llm::SessionControl::prefetch_anchor(oasp.provider.as_ref(), aid)
+                        .await;
+                }
             } else if let Some(server) = oasp.server_ctx_id.as_deref()
                 && let Some(parent_ctx) = oasp.provider.logical_context_id(server)
             {
@@ -478,6 +495,37 @@ impl PeerManager {
             .ok_or_else(|| format!("peer `{slug}` not found"))?;
         if peer.owner_user_id != owner_user_id && !actor_is_admin {
             return Err(format!("forbidden: peer `{slug}` belongs to another user"));
+        }
+        if !actor_is_admin
+            && let Some(peer_sess) = self
+                .store
+                .get_session(&peer.peer_session_id)
+                .map_err(|e| e.to_string())?
+            && let Some(ref tws_id) = peer_sess.team_workspace_id
+        {
+            let Some(user) = self
+                .store
+                .get_user(owner_user_id)
+                .map_err(|e| e.to_string())?
+            else {
+                return Err("forbidden: peer owner account no longer exists".into());
+            };
+            let actor = octos_store::TeamActor {
+                user_id: &user.id,
+                created_ms: user.created_at.timestamp_millis(),
+            };
+            match self
+                .store
+                .effective_grant_for_user(actor, tws_id)
+                .map_err(|e| e.to_string())?
+            {
+                Some(g) if g.seat.can_write() => {}
+                _ => {
+                    return Err(format!(
+                        "forbidden: no write access to team workspace for peer `{slug}`"
+                    ));
+                }
+            }
         }
         if peer.status == PeerStatus::Closed || peer.status == PeerStatus::Purged {
             return Err(format!(
@@ -1100,7 +1148,11 @@ impl PeerManager {
         self.cancel_peer_turn(&slug);
         self.backend.close_session(&peer.peer_session_id).await;
         if let Some(repo_root) = peer.parent_repo_root.as_deref() {
-            remove_peer_worktree(Path::new(repo_root), Path::new(&peer.cwd));
+            remove_peer_worktree(
+                self.store.data_dir(),
+                Path::new(repo_root),
+                Path::new(&peer.cwd),
+            );
         }
         self.store.purge_peer(&slug).map_err(|e| e.to_string())?;
         self.state_notify.notify_waiters();
@@ -1177,13 +1229,20 @@ impl PeerManager {
         octos_store::validate_session_id(&session_id).map_err(|e| e.to_string())?;
         let ctx_cwd_str = ctx_dir.display().to_string();
 
+        let inherited_tws = self
+            .store
+            .get_session(&peer.peer_session_id)
+            .ok()
+            .flatten()
+            .and_then(|s| s.team_workspace_id);
+
         self.store
             .open_or_create_session(
                 Some(&session_id),
                 &peer.owner_user_id,
                 &peer.profile_id,
                 &ctx_cwd_str,
-                None,
+                inherited_tws.as_deref(),
                 Some(&format!("Peer Context: {slug}/{context_id}")),
             )
             .map_err(|e| format!("failed to create request context session: {e}"))?;
@@ -1256,9 +1315,25 @@ impl PeerManager {
             if let Some(anchor_id) = post.oasp_anchor_id.as_deref()
                 && let Some(oasp) = self.backend.session_oasp_state(&peer.peer_session_id)
             {
-                let _ =
-                    octos_llm::SessionControl::prefetch_anchor(oasp.provider.as_ref(), anchor_id)
-                        .await;
+                let owned_by_peer = crate::oasp_api::is_anchor_owned_by_session(&oasp, anchor_id)
+                    .await
+                    .unwrap_or(false);
+                let owned_by_board = if owned_by_peer {
+                    true
+                } else if let Some(board_oasp) = self.backend.session_oasp_state(&post.board_id) {
+                    crate::oasp_api::is_anchor_owned_by_session(&board_oasp, anchor_id)
+                        .await
+                        .unwrap_or(false)
+                } else {
+                    false
+                };
+                if owned_by_board {
+                    let _ = octos_llm::SessionControl::prefetch_anchor(
+                        oasp.provider.as_ref(),
+                        anchor_id,
+                    )
+                    .await;
+                }
             }
             let msg = format!(
                 "[board @mention seq={} topic={} from={}]\n{}{}",
