@@ -384,6 +384,7 @@ pub mod events {
     pub const TURN_FOLLOW_UP_APPLIED: &str = "turn/follow_up_applied";
     pub const TURN_COMPLETED: &str = "turn/completed";
     pub const TURN_FOLLOWUP_SUGGESTED: &str = "turn/followup_suggested";
+    pub const SESSION_TITLE_UPDATED: &str = "session/title_updated";
     pub const TURN_ERROR: &str = "turn/error";
     pub const MODEL_RESPONSE: &str = "model/response";
     pub const MESSAGE_DELTA: &str = "message/delta";
@@ -420,6 +421,7 @@ pub mod events {
         TURN_STARTED,
         TURN_COMPLETED,
         TURN_FOLLOWUP_SUGGESTED,
+        SESSION_TITLE_UPDATED,
         TURN_ERROR,
         MODEL_RESPONSE,
         MESSAGE_DELTA,

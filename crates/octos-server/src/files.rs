@@ -705,7 +705,7 @@ pub async fn upload_file(
 pub struct FileReadQuery {
     #[serde(default)]
     pub handle: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "session")]
     pub session_id: Option<String>,
     #[serde(default)]
     pub path: Option<String>,

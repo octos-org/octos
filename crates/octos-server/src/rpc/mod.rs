@@ -425,11 +425,18 @@ pub async fn dispatch_with_connection(
         methods::SESSION_TITLE_SET => {
             let p: SessionTitleSetParams = parse_params(params)?;
             let _ = load_session_for_write(state, identity, &p.session_id)?;
+            let trimmed = p.title.trim();
             state
                 .store
-                .update_session_title(&p.session_id, &p.title)
+                .update_session_title(&p.session_id, trimmed)
                 .map_err(map_store_err)?;
-            Ok(json!({ "ok": true, "session_id": p.session_id, "title": p.title.trim() }))
+            state.hub.emit_session_event(
+                &p.session_id,
+                None,
+                events::SESSION_TITLE_UPDATED,
+                json!({ "session_id": p.session_id, "title": trimmed }),
+            );
+            Ok(json!({ "ok": true, "session_id": p.session_id, "title": trimmed }))
         }
         methods::SESSION_DELETE => {
             let p: SessionIdParams = parse_params(params)?;

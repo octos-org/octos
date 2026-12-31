@@ -151,6 +151,51 @@ fn capitalize_ascii_first(text: &str) -> String {
     }
 }
 
+fn is_opaque_filename_stem(stem: &str) -> bool {
+    let trimmed = stem.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    // Reject hex hashes (MD5/SHA/content-addressed upload names) and UUIDs.
+    let stripped: String = trimmed
+        .chars()
+        .filter(|c| !matches!(c, '-' | '_' | ' '))
+        .collect();
+    if stripped.len() >= 12 && stripped.chars().all(|c| c.is_ascii_hexdigit()) {
+        return true;
+    }
+    // Reject opaque camera / screenshot / chat-image stems like IMG_1234, WechatIMG99, Screenshot_2026...
+    let lower = trimmed.to_ascii_lowercase();
+    for prefix in [
+        "img_",
+        "img-",
+        "dsc_",
+        "pxl_",
+        "wechatimg",
+        "wx_camera_",
+        "screenshot",
+        "screen shot",
+        "cleanShot",
+        "cleanshot",
+        "image",
+        "photo",
+        "clip",
+        "paste",
+        "截屏",
+        "截图",
+    ] {
+        if let Some(rest) = lower.strip_prefix(&prefix.to_ascii_lowercase())
+            && rest.chars().all(|c| {
+                c.is_ascii_digit()
+                    || matches!(c, '_' | '-' | ' ' | '.' | ':' | '(' | ')' | 'a'..='f')
+            })
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn clean_document_stem(raw: &str) -> String {
     let base = raw.rsplit(['/', '\\']).next().unwrap_or(raw).trim();
     const EXTS: &[&str] = &[
@@ -172,6 +217,12 @@ fn clean_document_stem(raw: &str) -> String {
         ".wav",
         ".mp3",
         ".m4a",
+        ".png",
+        ".jpg",
+        ".jpeg",
+        ".webp",
+        ".heic",
+        ".gif",
     ];
     let lower = base.to_ascii_lowercase();
     let stem = EXTS
@@ -182,7 +233,11 @@ fn clean_document_stem(raw: &str) -> String {
                 .then(|| &base[..base.len() - ext.len()])
         })
         .unwrap_or(base);
-    stem.split_whitespace().collect::<Vec<_>>().join(" ")
+    let normalized = stem.split_whitespace().collect::<Vec<_>>().join(" ");
+    if is_opaque_filename_stem(&normalized) {
+        return String::new();
+    }
+    normalized
 }
 
 fn prompt_mentions_doc(prompt: &str, doc_stem: &str) -> bool {
@@ -245,6 +300,55 @@ pub(crate) fn derive_title_from_turn_start(
         }
         (false, _) => Some(truncate_chars(&cleaned_prompt, MAX_TITLE_CHARS)),
     }
+}
+
+/// Sanitize an LLM-generated session title into a single crisp plain-text line.
+pub(crate) fn sanitize_llm_session_title(raw: &str) -> Option<String> {
+    let first_line = raw.lines().map(str::trim).find(|line| !line.is_empty())?;
+    let mut cleaned = first_line
+        .trim_start_matches(['#', '>', '-', '*', '•', ' '])
+        .replace("**", "")
+        .replace("__", "")
+        .replace('`', "");
+    for prefix in [
+        "标题：",
+        "标题:",
+        "主题：",
+        "主题:",
+        "会话标题：",
+        "会话标题:",
+        "Title:",
+        "title:",
+        "Session Title:",
+        "Session title:",
+    ] {
+        if let Some(rest) = cleaned.strip_prefix(prefix) {
+            cleaned = rest.trim().to_string();
+        }
+    }
+    cleaned = cleaned
+        .trim_matches(|c: char| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '"' | '\'' | '“' | '”' | '‘' | '’' | '「' | '」' | '《' | '》'
+                )
+        })
+        .trim_end_matches(|c: char| {
+            c.is_whitespace() || matches!(c, '。' | '.' | '！' | '!' | '；' | ';' | '：' | ':')
+        })
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let count = cleaned.chars().count();
+    if count < 3 || is_placeholder_title(&cleaned) || is_opaque_filename_stem(&cleaned) {
+        return None;
+    }
+    let lower = cleaned.to_ascii_lowercase();
+    if GENERIC_HEADINGS.iter().any(|g| *g == lower) {
+        return None;
+    }
+    Some(truncate_chars(&cleaned, MAX_HEADING_CHARS))
 }
 
 /// Extract a concise semantic title from the opening Markdown heading of an
@@ -381,5 +485,32 @@ mod tests {
             extract_title_from_assistant_reply("## 核心结论\n\n1. ..."),
             None
         );
+    }
+
+    #[test]
+    fn opaque_hash_filenames_are_ignored_in_provisional_titles() {
+        let title = derive_title_from_turn_start(
+            "对这个内容做深度的事实查证和分析",
+            &[],
+            &["b90293f9567e74f193932267ed6ad47d.jpg".into()],
+        )
+        .unwrap();
+        assert!(!title.contains("b90293f9"));
+        assert_eq!(title, "对这个内容做深度的事实查证和分析");
+    }
+
+    #[test]
+    fn sanitize_llm_title_strips_decorations_and_rejects_boilerplate() {
+        assert_eq!(
+            sanitize_llm_session_title("标题：「OpenAI 722篇数学手稿事实核查。」\n多余说明")
+                .as_deref(),
+            Some("OpenAI 722篇数学手稿事实核查")
+        );
+        assert_eq!(
+            sanitize_llm_session_title("\"Nvidia 2027 Datacenter Revenue Analysis.\"").as_deref(),
+            Some("Nvidia 2027 Datacenter Revenue Analysis")
+        );
+        assert_eq!(sanitize_llm_session_title("Summary"), None);
+        assert_eq!(sanitize_llm_session_title("New Session"), None);
     }
 }
