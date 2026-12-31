@@ -353,6 +353,20 @@ pub struct PendingUserQuestion {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ActiveToolSnapshot {
+    pub tool_call_id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arguments_preview: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_progress: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_preview: Option<String>,
+    pub status: String,
+    pub started_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TurnStateSnapshot {
     pub session_id: String,
     pub running: bool,
@@ -362,6 +376,10 @@ pub struct TurnStateSnapshot {
     pub started_at: Option<DateTime<Utc>>,
     pub pending_approvals: Vec<PendingApproval>,
     pub pending_questions: Vec<PendingUserQuestion>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_tools: Vec<ActiveToolSnapshot>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_model_activity: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

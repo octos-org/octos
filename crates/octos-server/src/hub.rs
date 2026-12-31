@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex, Weak};
 
 use chrono::{DateTime, Utc};
 use octos_ui_protocol::{
-    EventEnvelope, PendingApproval, PendingUserQuestion, RpcError, RpcNotification,
-    TeamGrantRevokedPayload, TurnStateSnapshot, events,
+    ActiveToolSnapshot, EventEnvelope, PendingApproval, PendingUserQuestion, RpcError,
+    RpcNotification, TeamGrantRevokedPayload, TurnStateSnapshot, events,
 };
 use serde_json::{Value, json};
 use tokio::sync::{RwLock, broadcast};
@@ -20,6 +20,21 @@ pub struct BroadcastEvent {
     pub notification: RpcNotification<Value>,
 }
 
+const MAX_ACTIVE_TOOLS_SNAPSHOT: usize = 64;
+const MAX_TOOL_PREVIEW_BYTES: usize = 512;
+
+fn truncate_preview(text: &str, max_bytes: usize) -> String {
+    let trimmed = text.trim();
+    if trimmed.len() <= max_bytes {
+        return trimmed.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &trimmed[..end])
+}
+
 struct LiveSessionState {
     owner_user_id: String,
     team_workspace_id: Option<String>,
@@ -27,6 +42,8 @@ struct LiveSessionState {
     started_at: Option<DateTime<Utc>>,
     pending_approvals: Vec<PendingApproval>,
     pending_questions: Vec<PendingUserQuestion>,
+    active_tools: Vec<ActiveToolSnapshot>,
+    has_model_activity: bool,
 }
 
 /// Manages active turn handles, pending interactive cards, and real-time WS event broadcasting.
@@ -145,6 +162,8 @@ impl SessionHub {
                 started_at: Some(Utc::now()),
                 pending_approvals: Vec::new(),
                 pending_questions: Vec::new(),
+                active_tools: Vec::new(),
+                has_model_activity: false,
             },
         );
         Ok(())
@@ -297,6 +316,122 @@ impl SessionHub {
         false
     }
 
+    pub async fn record_model_activity(&self, session_id: &str) {
+        let mut map = self.sessions.write().await;
+        if let Some(st) = map.get_mut(session_id) {
+            st.has_model_activity = true;
+        }
+    }
+
+    pub async fn record_tool_started(
+        &self,
+        session_id: &str,
+        tool_call_id: &str,
+        name: &str,
+        arguments: &Value,
+    ) {
+        let mut map = self.sessions.write().await;
+        let Some(st) = map.get_mut(session_id) else {
+            return;
+        };
+        st.has_model_activity = true;
+        let args_preview = serde_json::to_string(arguments)
+            .ok()
+            .filter(|s| !s.is_empty() && s != "{}")
+            .map(|s| truncate_preview(&s, MAX_TOOL_PREVIEW_BYTES));
+        if let Some(existing) = st
+            .active_tools
+            .iter_mut()
+            .find(|t| t.tool_call_id == tool_call_id)
+        {
+            existing.name = name.to_string();
+            existing.arguments_preview = args_preview;
+            existing.status = "running".to_string();
+            return;
+        }
+        if st.active_tools.len() >= MAX_ACTIVE_TOOLS_SNAPSHOT {
+            st.active_tools.remove(0);
+        }
+        st.active_tools.push(ActiveToolSnapshot {
+            tool_call_id: tool_call_id.to_string(),
+            name: name.to_string(),
+            arguments_preview: args_preview,
+            latest_progress: None,
+            output_preview: None,
+            status: "running".to_string(),
+            started_at: Utc::now(),
+        });
+    }
+
+    pub async fn record_tool_progress(&self, session_id: &str, tool_call_id: &str, output: &str) {
+        let mut map = self.sessions.write().await;
+        let Some(st) = map.get_mut(session_id) else {
+            return;
+        };
+        st.has_model_activity = true;
+        let preview = truncate_preview(output, MAX_TOOL_PREVIEW_BYTES);
+        if let Some(existing) = st
+            .active_tools
+            .iter_mut()
+            .find(|t| t.tool_call_id == tool_call_id)
+        {
+            existing.latest_progress = Some(preview);
+        } else {
+            if st.active_tools.len() >= MAX_ACTIVE_TOOLS_SNAPSHOT {
+                st.active_tools.remove(0);
+            }
+            st.active_tools.push(ActiveToolSnapshot {
+                tool_call_id: tool_call_id.to_string(),
+                name: "tool".to_string(),
+                arguments_preview: None,
+                latest_progress: Some(preview),
+                output_preview: None,
+                status: "running".to_string(),
+                started_at: Utc::now(),
+            });
+        }
+    }
+
+    pub async fn record_tool_completed(
+        &self,
+        session_id: &str,
+        tool_call_id: &str,
+        name: &str,
+        output: &str,
+        is_error: bool,
+    ) {
+        let mut map = self.sessions.write().await;
+        let Some(st) = map.get_mut(session_id) else {
+            return;
+        };
+        st.has_model_activity = true;
+        let status = if is_error { "error" } else { "complete" }.to_string();
+        let preview =
+            (!output.trim().is_empty()).then(|| truncate_preview(output, MAX_TOOL_PREVIEW_BYTES));
+        if let Some(existing) = st
+            .active_tools
+            .iter_mut()
+            .find(|t| t.tool_call_id == tool_call_id)
+        {
+            existing.name = name.to_string();
+            existing.status = status;
+            existing.output_preview = preview;
+        } else {
+            if st.active_tools.len() >= MAX_ACTIVE_TOOLS_SNAPSHOT {
+                st.active_tools.remove(0);
+            }
+            st.active_tools.push(ActiveToolSnapshot {
+                tool_call_id: tool_call_id.to_string(),
+                name: name.to_string(),
+                arguments_preview: None,
+                latest_progress: None,
+                output_preview: preview,
+                status,
+                started_at: Utc::now(),
+            });
+        }
+    }
+
     pub async fn turn_state(&self, session_id: &str) -> TurnStateSnapshot {
         let map = self.sessions.read().await;
         match map.get(session_id) {
@@ -307,6 +442,8 @@ impl SessionHub {
                 started_at: st.started_at,
                 pending_approvals: st.pending_approvals.clone(),
                 pending_questions: st.pending_questions.clone(),
+                active_tools: st.active_tools.clone(),
+                has_model_activity: st.has_model_activity,
             },
             None => TurnStateSnapshot {
                 session_id: session_id.to_string(),
@@ -315,6 +452,8 @@ impl SessionHub {
                 started_at: None,
                 pending_approvals: Vec::new(),
                 pending_questions: Vec::new(),
+                active_tools: Vec::new(),
+                has_model_activity: false,
             },
         }
     }
@@ -433,5 +572,43 @@ mod tests {
         let snap = hub.turn_state("ses_1").await;
         assert!(!snap.running);
         assert!(snap.active_turn_id.is_none());
+    }
+
+    #[tokio::test]
+    async fn turn_state_tracks_active_tools_and_clears_on_finish() {
+        let hub = SessionHub::new();
+        hub.register_turn("ses_live", "u1", None, TurnHandle::new("trn_live"))
+            .await
+            .unwrap();
+        assert!(!hub.turn_state("ses_live").await.has_model_activity);
+
+        hub.record_tool_started(
+            "ses_live",
+            "call_1",
+            "workflow_run",
+            &json!({"workflow": "deep_research"}),
+        )
+        .await;
+        hub.record_tool_progress("ses_live", "call_1", "[prepare] Preparing workflow…")
+            .await;
+        let snap = hub.turn_state("ses_live").await;
+        assert!(snap.has_model_activity);
+        assert_eq!(snap.active_tools.len(), 1);
+        assert_eq!(snap.active_tools[0].name, "workflow_run");
+        assert_eq!(snap.active_tools[0].status, "running");
+        assert_eq!(
+            snap.active_tools[0].latest_progress.as_deref(),
+            Some("[prepare] Preparing workflow…")
+        );
+
+        hub.record_tool_completed("ses_live", "call_1", "workflow_run", "done", false)
+            .await;
+        let done_snap = hub.turn_state("ses_live").await;
+        assert_eq!(done_snap.active_tools[0].status, "complete");
+
+        hub.finish_turn("ses_live", "trn_live").await;
+        let cleared = hub.turn_state("ses_live").await;
+        assert!(cleared.active_tools.is_empty());
+        assert!(!cleared.has_model_activity);
     }
 }

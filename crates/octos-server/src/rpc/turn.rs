@@ -460,6 +460,7 @@ pub(super) async fn handle_turn_start(
         let mut streamed_reasoning = String::new();
         let mut turn_deliverables: Vec<octos_ui_protocol::MediaAttachment> = Vec::new();
         let mut completed = false;
+        let mut saw_model_activity = false;
         let close_input = || {
             if let Some(input) = slot_handle.input.get() {
                 let inputs = input.close();
@@ -566,6 +567,10 @@ pub(super) async fn handle_turn_start(
                     crate::backend::discard_draft_tail(&mut streamed_reasoning, reasoning_bytes);
                 }
                 TurnEvent::MessageDelta { delta } => {
+                    if !saw_model_activity {
+                        saw_model_activity = true;
+                        st.hub.record_model_activity(&sid).await;
+                    }
                     streamed_text.push_str(&delta);
                     st.hub.emit_session_event(
                         &sid,
@@ -575,6 +580,10 @@ pub(super) async fn handle_turn_start(
                     );
                 }
                 TurnEvent::ReasoningDelta { delta } => {
+                    if !saw_model_activity {
+                        saw_model_activity = true;
+                        st.hub.record_model_activity(&sid).await;
+                    }
                     streamed_reasoning.push_str(&delta);
                     st.hub.emit_session_event(
                         &sid,
@@ -588,6 +597,10 @@ pub(super) async fn handle_turn_start(
                     name,
                     arguments,
                 } => {
+                    saw_model_activity = true;
+                    st.hub
+                        .record_tool_started(&sid, &tool_call_id, &name, &arguments)
+                        .await;
                     st.hub.emit_session_event(
                         &sid,
                         Some(&tid),
@@ -599,6 +612,10 @@ pub(super) async fn handle_turn_start(
                     tool_call_id,
                     output,
                 } => {
+                    saw_model_activity = true;
+                    st.hub
+                        .record_tool_progress(&sid, &tool_call_id, &output)
+                        .await;
                     st.hub.emit_session_event(
                         &sid,
                         Some(&tid),
@@ -612,6 +629,10 @@ pub(super) async fn handle_turn_start(
                     output,
                     is_error,
                 } => {
+                    saw_model_activity = true;
+                    st.hub
+                        .record_tool_completed(&sid, &tool_call_id, &name, &output, is_error)
+                        .await;
                     st.hub.emit_session_event(
                         &sid,
                         Some(&tid),
