@@ -2481,6 +2481,7 @@ dependencies = [
  "octos-memory",
  "octos-store",
  "octos-ui-protocol",
+ "percent-encoding",
  "reqwest",
  "serde",
  "serde_json",

@@ -241,8 +241,18 @@ fn cli_parses_five_subcommands_and_benchmark_flags() {
     let parsed_http = Cli::try_parse_from(["octos", "serve"]).unwrap();
     assert!(matches!(
         parsed_http.command,
-        Commands::Serve(ServeArgs { stdio: false, .. })
+        Commands::Serve(ServeArgs {
+            stdio: false,
+            web_dir: None,
+            ..
+        })
     ));
+    let web = Cli::try_parse_from(["octos", "serve", "--web-dir", "apps/web/dist"]).unwrap();
+    assert!(matches!(
+        web.command,
+        Commands::Serve(ServeArgs { web_dir: Some(dir), .. }) if dir == std::path::Path::new("apps/web/dist")
+    ));
+    assert!(Cli::try_parse_from(["octos", "serve", "--stdio", "--web-dir", "dist"]).is_err());
     assert!(Cli::try_parse_from(["octos", "init", "--provider", "openai"]).is_ok());
     assert!(Cli::try_parse_from(["octos", "init", "--provider", "openai-responses"]).is_ok());
     for api_type in ["openai-responses", "openai_responses", "responses"] {

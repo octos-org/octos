@@ -17,7 +17,7 @@ OCTOS_DATA_DIR="$HOME/.octos-gaac-http" \
 
 使用原生 OASP 时，将参数改为 `--provider gaac-oasp`。详见[两种接入示例](docs/GAAC.md)和[其他模型服务配置](docs/CONFIGURATION.md)。在终端中省略 `--prompt` 即可进入交互会话。
 
-配置好本地用户后，运行 `octos serve --solo --port 8080` 供本机 Web 客户端连接。多人部署与命令执行权限分别见[服务端配置](docs/CONFIGURATION.md#serving-clients)和[沙箱说明](docs/SANDBOX.md)。
+配置好本地用户后，运行 `octos serve --solo --port 4173 --web-dir /path/to/octoscode-web/apps/web/dist`，即可在同一端口提供构建好的 Web 客户端和 API。省略 `--web-dir` 时只提供 API。部署方式与命令执行权限分别见[服务端配置](docs/CONFIGURATION.md#serving-clients)和[沙箱说明](docs/SANDBOX.md)。
 
 Octos 3.0 由 **9 个核心 crate** 组成，具备无策略的 L1 内核循环、清晰的 L0/L1/L2 分层、内置三层核心记忆引擎与纯 Rust 本地向量推理引擎、极简多用户认证，以及通过 MCP / OUP 挂载的按需外部扩展。
 

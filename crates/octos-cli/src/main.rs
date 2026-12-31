@@ -206,6 +206,9 @@ struct ServeArgs {
     /// Default workspace root directory.
     #[arg(short, long)]
     workspace: Option<PathBuf>,
+    /// Serve a built Web UI from this directory alongside the API on the same port.
+    #[arg(long, conflicts_with = "stdio")]
+    web_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -897,18 +900,13 @@ async fn run_serve(data_dir: PathBuf, args: ServeArgs) -> Result<()> {
     let bind_addr: SocketAddr = format!("{}:{}", args.host, args.port).parse()?;
     let mut cfg = ServerConfig::new(bind_addr, solo, default_ws);
     cfg.admin_token = admin_token;
+    cfg.web_dir = args.web_dir;
 
     if !solo && cfg.admin_token.is_none() && !store.has_admin_token()? {
         let tok = store.rotate_admin_token()?;
         eprintln!("Initialized first-run admin token (store it safely; not shown again): {tok}");
     }
 
-    let mode = if solo {
-        "solo (local loopback)"
-    } else {
-        "multi-user"
-    };
-    eprintln!("octos serve listening on http://{bind_addr} [{mode}]");
     octos_server::serve_with_memory(cfg, store, backend, memory).await
 }
 
