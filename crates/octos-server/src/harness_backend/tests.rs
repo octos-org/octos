@@ -1089,7 +1089,7 @@ fn gaac_and_new_providers_require_dedicated_keys_and_block_custom_url_env_fallba
             "aiapi-network",
             octos_llm::Protocol::OpenAi,
             "https://api.aiapi.network/v1",
-            "AI_API_KEY",
+            "AIAPI_NETWORK_API_KEY",
         ),
     ] {
         let (proto, url, keys) = parse_protocol(prov);

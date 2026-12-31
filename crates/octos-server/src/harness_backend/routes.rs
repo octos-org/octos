@@ -572,7 +572,7 @@ pub fn parse_protocol(provider: &str) -> (Protocol, &'static str, &'static [&'st
         "aiapi-network" => (
             Protocol::OpenAi,
             "https://api.aiapi.network/v1",
-            &["AI_API_KEY"],
+            &["AIAPI_NETWORK_API_KEY"],
         ),
         _ => (
             Protocol::OpenAi,
