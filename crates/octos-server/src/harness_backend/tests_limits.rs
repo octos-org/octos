@@ -50,6 +50,12 @@ fn router_limits_use_the_endpoint_without_changing_other_routes() {
         ),
         "scrokroad/deepseek-v4.1-flash-uncensored"
     );
+    let aiapi_id = catalog_model_id(parse_protocol("aiapi-network").1, "glm-5.3-flash");
+    assert_eq!(aiapi_id, "aiapi-network/glm-5.3-flash");
+    assert_eq!(
+        resolve_turn_limits(Some(&aiapi_id), None, None).0,
+        1_048_576
+    );
     // OrcaRouter & NVIDIA endpoints resolve their own catalog caps instead of colliding leaves.
     let orca_id = catalog_model_id("https://api.orcarouter.ai/v1", "kimi/kimi-k2.6");
     assert_eq!(orca_id, "orcarouter/kimi/kimi-k2.6");

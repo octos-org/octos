@@ -569,6 +569,11 @@ pub fn parse_protocol(provider: &str) -> (Protocol, &'static str, &'static [&'st
             "https://api.scrokroad.com/v1",
             &["SCROKROAD_API_KEY"],
         ),
+        "aiapi-network" => (
+            Protocol::OpenAi,
+            "https://api.aiapi.network/v1",
+            &["AI_API_KEY"],
+        ),
         _ => (
             Protocol::OpenAi,
             "https://api.openai.com/v1",
@@ -593,6 +598,7 @@ pub fn is_dedicated_env_provider(provider: &str) -> bool {
             | "martllm"
             | "trustedrouter"
             | "scrokroad"
+            | "aiapi-network"
     )
 }
 
@@ -643,6 +649,7 @@ pub fn is_provider_default_url(provider: &str, base_url: &str) -> bool {
         "martllm" => trimmed.eq_ignore_ascii_case("https://api.martllm.com/v1"),
         "trustedrouter" => trimmed.eq_ignore_ascii_case("https://api.trustedrouter.com/v1"),
         "scrokroad" => trimmed.eq_ignore_ascii_case("https://api.scrokroad.com/v1"),
+        "aiapi-network" => trimmed.eq_ignore_ascii_case("https://api.aiapi.network/v1"),
         _ => false,
     }
 }

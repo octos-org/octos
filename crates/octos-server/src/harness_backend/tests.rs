@@ -1085,6 +1085,12 @@ fn gaac_and_new_providers_require_dedicated_keys_and_block_custom_url_env_fallba
             "https://api.scrokroad.com/v1",
             "SCROKROAD_API_KEY",
         ),
+        (
+            "aiapi-network",
+            octos_llm::Protocol::OpenAi,
+            "https://api.aiapi.network/v1",
+            "AI_API_KEY",
+        ),
     ] {
         let (proto, url, keys) = parse_protocol(prov);
         assert_eq!(proto, expected_proto, "provider {prov}");

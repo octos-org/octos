@@ -44,6 +44,7 @@ fn catalog_provider_for_url(base_url: &str) -> Option<&'static str> {
         ("https://api.martllm.com/v1", "martllm"),
         ("https://api.trustedrouter.com/v1", "trustedrouter"),
         ("https://api.scrokroad.com/v1", "scrokroad"),
+        ("https://api.aiapi.network/v1", "aiapi-network"),
         ("https://infer.gaac.cloud", "gaac"),
         ("https://infer.gaac.cloud/v1", "gaac"),
         ("wss://infer.gaac.cloud/v1/oasp/ws", "gaac"),
@@ -330,6 +331,9 @@ mod tests {
         let scrok = model_limits("scrokroad/deepseek-v4.1-flash-uncensored").unwrap();
         assert_eq!(scrok.max_output_tokens, 131_072);
         assert_eq!(scrok.default_max_output_tokens(), 131_072);
+        let aiapi = model_limits("aiapi-network/gpt-6.1-terra").unwrap();
+        assert_eq!(aiapi.context_window, 1_050_000);
+        assert_eq!(aiapi.max_output_tokens, 128_000);
         assert_eq!(
             model_limits("deepseek-v4.1-flash")
                 .unwrap()
