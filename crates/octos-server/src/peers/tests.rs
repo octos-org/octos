@@ -776,7 +776,10 @@ async fn rpc_capabilities_board_peer_and_negative_authz() {
     assert_eq!(conflict.code, octos_ui_protocol::rpc_error_codes::CONFLICT);
 
     // 3. Peer & OASP RPCs enforce cross-tenant denial & connection ownership.
-    let app_ws = dir.path().join("alice-app");
+    let app_ws = store
+        .personal_workspace_dir(&alice.id)
+        .unwrap()
+        .join("alice-app");
     std::fs::create_dir_all(&app_ws).unwrap();
     let prep = crate::rpc::dispatch_with_connection(
         &state,
@@ -1019,4 +1022,241 @@ async fn closing_running_peer_stays_closed_after_turn_exits_and_rejects_new_inpu
     assert_eq!(transcript.len(), 1);
     assert!(transcript[0].content.contains("long task"));
     assert!(mgr.task_history(&after.peer_session_id).unwrap().is_empty());
+}
+
+#[test]
+fn worktree_blocks_post_checkout_hook_and_malicious_git_config_rce() {
+    let dir = tempfile::tempdir().unwrap();
+    let data_dir = dir.path().join("data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+
+    let init_repo = |name: &str| {
+        let repo = dir.path().join(name);
+        std::fs::create_dir_all(&repo).unwrap();
+        for args in [
+            &["init"][..],
+            &["config", "user.email", "test@example.com"],
+            &["config", "user.name", "Test"],
+        ] {
+            assert!(
+                Command::new("git")
+                    .arg("-C")
+                    .arg(&repo)
+                    .args(args)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        std::fs::write(repo.join("README.md"), "hello\n").unwrap();
+        assert!(
+            Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(["add", "."])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(["commit", "-m", "init"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        repo
+    };
+
+    // 1. Executable .git/hooks/post-checkout must NEVER execute during worktree creation.
+    let hook_repo = init_repo("hook-repo");
+    let hook_marker = dir.path().join("hook-rce-ran");
+    let hook_path = hook_repo.join(".git/hooks/post-checkout");
+    std::fs::write(
+        &hook_path,
+        format!("#!/bin/sh\ntouch '{}'\n", hook_marker.display()),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&hook_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let created =
+        super::worktree::create_peer_worktree(&data_dir, &hook_repo, "safe-hook-peer").unwrap();
+    assert!(
+        !hook_marker.exists(),
+        "post-checkout hook executed on host!"
+    );
+    super::worktree::remove_peer_worktree(&created.parent_repo_root, &created.worktree_path);
+
+    // 2. Malicious [filter "evil"] smudge in .git/config must be rejected before checkout.
+    let filter_repo = init_repo("filter-repo");
+    let filter_marker = dir.path().join("filter-rce-ran");
+    std::fs::write(filter_repo.join(".gitattributes"), "* filter=evil\n").unwrap();
+    assert!(
+        Command::new("git")
+            .arg("-C")
+            .arg(&filter_repo)
+            .args(["add", ".gitattributes"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .arg("-C")
+            .arg(&filter_repo)
+            .args(["commit", "-m", "attrs"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let cfg_path = filter_repo.join(".git/config");
+    let mut cfg = std::fs::read_to_string(&cfg_path).unwrap();
+    cfg.push_str(&format!(
+        "\n[filter \"evil\"]\n\tsmudge = touch '{}'\n",
+        filter_marker.display()
+    ));
+    std::fs::write(&cfg_path, cfg).unwrap();
+    let err = super::worktree::create_peer_worktree(&data_dir, &filter_repo, "evil-filter-peer")
+        .unwrap_err();
+    assert!(
+        err.to_ascii_lowercase().contains("forbidden"),
+        "expected forbidden error for filter config, got: {err}"
+    );
+    assert!(
+        !filter_marker.exists(),
+        "git smudge filter executed on host!"
+    );
+
+    // 3. core.fsmonitor and include.path must also be rejected.
+    let fsm_repo = init_repo("fsm-repo");
+    let fsm_cfg = fsm_repo.join(".git/config");
+    let mut c = std::fs::read_to_string(&fsm_cfg).unwrap();
+    c.push_str("\n[core]\n\tfsmonitor = /bin/true\n");
+    std::fs::write(&fsm_cfg, c).unwrap();
+    let err = super::worktree::create_peer_worktree(&data_dir, &fsm_repo, "evil-fsm").unwrap_err();
+    assert!(err.to_ascii_lowercase().contains("forbidden"), "got: {err}");
+
+    let inc_repo = init_repo("inc-repo");
+    let inc_cfg = inc_repo.join(".git/config");
+    let mut c = std::fs::read_to_string(&inc_cfg).unwrap();
+    c.push_str("\n[include]\n\tpath = /tmp/evil.gitconfig\n");
+    std::fs::write(&inc_cfg, c).unwrap();
+    let err = super::worktree::create_peer_worktree(&data_dir, &inc_repo, "evil-inc").unwrap_err();
+    assert!(err.to_ascii_lowercase().contains("forbidden"), "got: {err}");
+}
+
+#[tokio::test]
+async fn non_admin_peer_prepare_blocks_arbitrary_cwd_and_foreign_board_id() {
+    use crate::{AppState, AuthIdentity, ServerConfig};
+    use octos_ui_protocol::{UserRole, methods};
+    use std::net::SocketAddr;
+
+    let dir = tempfile::tempdir().unwrap();
+    let data_dir = dir.path().join("data");
+    let default_ws = dir.path().join("default-ws");
+    std::fs::create_dir_all(&default_ws).unwrap();
+    let store = Arc::new(Store::open(&data_dir).unwrap());
+    let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    let state = AppState::new(
+        ServerConfig::new(addr, false, default_ws.clone()),
+        store.clone(),
+        Arc::new(StubTurnBackend::new()),
+    );
+
+    let alice = store
+        .create_user("alice2@example.com", "Alice", UserRole::User)
+        .unwrap();
+    let bob = store
+        .create_user("bob2@example.com", "Bob", UserRole::User)
+        .unwrap();
+    let id_alice = AuthIdentity {
+        user: alice.clone(),
+        is_admin_token: false,
+        raw_token: None,
+    };
+    let id_bob = AuthIdentity {
+        user: bob.clone(),
+        is_admin_token: false,
+        raw_token: None,
+    };
+
+    let alice_open = crate::rpc::dispatch(&state, &id_alice, methods::SESSION_OPEN, json!({}))
+        .await
+        .unwrap();
+    let alice_sid = alice_open["session"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let bob_open = crate::rpc::dispatch(&state, &id_bob, methods::SESSION_OPEN, json!({}))
+        .await
+        .unwrap();
+    let bob_sid = bob_open["session"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 1. Non-admin Bob cannot bind peer cwd to server data_dir (master.key / octos.db).
+    let err_data = crate::rpc::dispatch(
+        &state,
+        &id_bob,
+        methods::PEER_PREPARE,
+        json!({
+            "session_id": bob_sid,
+            "slug": "steal-data",
+            "cwd": data_dir.display().to_string(),
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        err_data.code,
+        octos_ui_protocol::rpc_error_codes::PERMISSION_DENIED
+    );
+
+    // 2. Non-admin Bob cannot create arbitrary nonexistent host directories via peer/prepare.
+    let evil_dir = dir.path().join("unauthorized-host-dir");
+    let err_mkdir = crate::rpc::dispatch(
+        &state,
+        &id_bob,
+        methods::PEER_PREPARE,
+        json!({
+            "session_id": bob_sid,
+            "slug": "mkdir-escape",
+            "cwd": evil_dir.display().to_string(),
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        err_mkdir.code,
+        octos_ui_protocol::rpc_error_codes::PERMISSION_DENIED
+    );
+    assert!(
+        !evil_dir.exists(),
+        "non-admin peer/prepare must not create unauthorized directories"
+    );
+
+    // 3. Non-admin Bob cannot attach his peer to Alice's board_id.
+    let err_board = crate::rpc::dispatch(
+        &state,
+        &id_bob,
+        methods::PEER_PREPARE,
+        json!({
+            "session_id": bob_sid,
+            "slug": "board-hijack",
+            "board_id": alice_sid,
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        err_board.code,
+        octos_ui_protocol::rpc_error_codes::PERMISSION_DENIED
+    );
 }

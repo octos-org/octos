@@ -119,6 +119,22 @@ fn to_turn_origin(dto: Option<TurnOriginDto>) -> TurnOrigin {
     }
 }
 
+fn verify_non_admin_worktree_repo(
+    state: &AppState,
+    identity: &AuthIdentity,
+    cwd: &std::path::Path,
+) -> Result<(), RpcError> {
+    if !(state.config.solo_mode || identity.is_admin())
+        && let Some(repo_root) =
+            super::worktree::git_repo_root_within(cwd, Some(state.store.data_dir()))
+    {
+        let repo_str = repo_root.to_string_lossy();
+        let _ =
+            crate::rpc::resolve_non_admin_workspace_root(state, identity, Some(&repo_str), false)?;
+    }
+    Ok(())
+}
+
 pub async fn dispatch(
     state: &Arc<AppState>,
     identity: &AuthIdentity,
@@ -131,13 +147,34 @@ pub async fn dispatch(
             let p: PeerPrepareParams = parse_params(params)?;
             let sess = load_session_for_write(state, identity, &p.session_id)?;
             let kind = p.kind.map(from_peer_kind).unwrap_or(PeerKind::Task);
-            let cwd = p
-                .cwd
+            let cwd = match p.cwd.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(raw) if state.config.solo_mode || identity.is_admin() => PathBuf::from(raw),
+                Some(raw) => {
+                    let (resolved, _) = crate::rpc::resolve_non_admin_workspace_root(
+                        state,
+                        identity,
+                        Some(raw),
+                        false,
+                    )?;
+                    PathBuf::from(resolved)
+                }
+                None => PathBuf::from(&sess.workspace_root),
+            };
+            if p.worktree {
+                verify_non_admin_worktree_repo(state, identity, &cwd)?;
+            }
+            let board_id = match p
+                .board_id
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from(&sess.workspace_root));
+            {
+                Some(bid) if bid != sess.session_id => {
+                    let _ = load_session_for_write(state, identity, bid)?;
+                    Some(bid.to_string())
+                }
+                _ => Some(sess.session_id.clone()),
+            };
             let res = state
                 .peers
                 .prepare_peer(PreparePeerRequest {
@@ -150,7 +187,7 @@ pub async fn dispatch(
                     worktree: p.worktree,
                     memory_namespace: p.memory_namespace,
                     host_token: p.host_token,
-                    board_id: p.board_id.or_else(|| Some(sess.session_id.clone())),
+                    board_id,
                     group_id: p.group_id,
                     model: p.model,
                     effort: p.effort,
@@ -239,6 +276,10 @@ pub async fn dispatch(
         methods::PEER_FORK => {
             let p: PeerForkParams = parse_params(params)?;
             let sess = load_session_for_write(state, identity, &p.session_id)?;
+            let cwd = PathBuf::from(&sess.workspace_root);
+            if p.worktree {
+                verify_non_admin_worktree_repo(state, identity, &cwd)?;
+            }
             let source_sid = if let Some(ref src) = p.source_session_id {
                 let _ = load_session_for_read(state, identity, src)?;
                 src.clone()
@@ -253,7 +294,7 @@ pub async fn dispatch(
                     &sess.session_id,
                     &identity.user.id,
                     &sess.profile_id,
-                    PathBuf::from(&sess.workspace_root),
+                    cwd,
                     p.worktree,
                     p.anchor_id.as_deref(),
                 )

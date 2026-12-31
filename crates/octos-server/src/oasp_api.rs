@@ -29,6 +29,17 @@ pub(crate) struct ApiError {
 }
 
 impl ApiError {
+    pub(crate) fn into_rpc(self) -> RpcError {
+        match self.status {
+            StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED => {
+                RpcError::permission_denied(self.message)
+            }
+            StatusCode::NOT_FOUND => RpcError::not_found(self.message),
+            StatusCode::BAD_REQUEST => RpcError::invalid_params(self.message),
+            _ => RpcError::internal(self.message),
+        }
+    }
+
     fn from_rpc(err: RpcError) -> Self {
         let status = match err.code {
             -32001 | -32003 => StatusCode::FORBIDDEN,
@@ -192,7 +203,7 @@ fn build_checkpoint_summary(st: &SessionOaspState) -> Option<CheckpointSummary> 
 /// Verify in multi-user mode that `boundary_id` (and optional `ctx_id`) belongs
 /// to this session's `server_ctx_id`, preventing cross-user anchor inspection or
 /// mutation on a shared inference engine.
-async fn verify_anchor_ownership(
+pub(crate) async fn verify_anchor_ownership(
     state: &AppState,
     oasp_state: &SessionOaspState,
     boundary_id: Option<&str>,

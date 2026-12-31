@@ -113,6 +113,9 @@ pub async fn dispatch(
                     p.session_id
                 )));
             };
+            crate::oasp_api::verify_anchor_ownership(state, &oasp, Some(&p.boundary_id), None)
+                .await
+                .map_err(crate::oasp_api::ApiError::into_rpc)?;
             octos_llm::SessionControl::prefetch_anchor(oasp.provider.as_ref(), &p.boundary_id)
                 .await
                 .map_err(|e| RpcError::internal(e.to_string()))?;
@@ -127,11 +130,131 @@ pub async fn dispatch(
                     p.session_id
                 )));
             };
+            crate::oasp_api::verify_anchor_ownership(state, &oasp, Some(&p.boundary_id), None)
+                .await
+                .map_err(crate::oasp_api::ApiError::into_rpc)?;
             octos_llm::SessionControl::drop_anchor(oasp.provider.as_ref(), &p.boundary_id, p.unpin)
                 .await
                 .map_err(|e| RpcError::internal(e.to_string()))?;
             Ok(json!({ "ok": true, "boundary_id": p.boundary_id }))
         }
         _ => Err(RpcError::method_not_found(method)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::{SessionOaspState, TurnBackend, TurnEvent, TurnHandle, TurnRequest};
+    use crate::{AppState, AuthIdentity, ServerConfig};
+    use async_trait::async_trait;
+    use octos_llm::{HttpProvider, Protocol};
+    use octos_store::Store;
+    use octos_ui_protocol::{ApprovalDecision, ToolStatusItem, UserRole, methods};
+    use std::net::SocketAddr;
+    use tokio::sync::mpsc;
+
+    struct FakeOaspBackend {
+        oasp: SessionOaspState,
+    }
+
+    #[async_trait]
+    impl TurnBackend for FakeOaspBackend {
+        async fn start_turn(
+            &self,
+            _req: TurnRequest,
+            _events: mpsc::Sender<TurnEvent>,
+        ) -> eyre::Result<TurnHandle> {
+            eyre::bail!("unused")
+        }
+
+        async fn respond_approval(
+            &self,
+            _session_id: &str,
+            _request_id: &str,
+            _decision: ApprovalDecision,
+        ) -> eyre::Result<()> {
+            Ok(())
+        }
+
+        async fn respond_user_question(
+            &self,
+            _session_id: &str,
+            _request_id: &str,
+            _answers: Value,
+        ) -> eyre::Result<()> {
+            Ok(())
+        }
+
+        async fn list_builtin_tools(&self) -> Vec<ToolStatusItem> {
+            Vec::new()
+        }
+
+        fn session_oasp_state(&self, _session_id: &str) -> Option<SessionOaspState> {
+            Some(self.oasp.clone())
+        }
+    }
+
+    #[tokio::test]
+    async fn oasp_rpc_anchor_mutations_reject_unowned_or_missing_context_in_multi_user_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let store = Arc::new(Store::open(dir.path().join("data")).unwrap());
+        let http = HttpProvider::new(
+            Protocol::Oasp,
+            "ws://127.0.0.1:9/v1/oasp/ws",
+            None,
+            "test-model",
+        )
+        .unwrap();
+        let provider = http.oasp().cloned().unwrap();
+        let backend = Arc::new(FakeOaspBackend {
+            oasp: SessionOaspState::new(provider, None),
+        });
+        let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let state = AppState::new(
+            ServerConfig::new(addr, false, ws.clone()),
+            store.clone(),
+            backend,
+        );
+
+        let user = store
+            .create_user("oasp@example.com", "OaspUser", UserRole::User)
+            .unwrap();
+        let id = AuthIdentity {
+            user: user.clone(),
+            is_admin_token: false,
+            raw_token: None,
+        };
+        let (sess, _) = store
+            .open_or_create_session(
+                None,
+                &user.id,
+                &user.id,
+                &ws.display().to_string(),
+                None,
+                Some("OASP"),
+            )
+            .unwrap();
+
+        for method in [methods::OASP_ANCHOR_PREFETCH, methods::OASP_ANCHOR_DROP] {
+            let err = dispatch(
+                &state,
+                &id,
+                method,
+                json!({
+                    "session_id": sess.session_id,
+                    "boundary_id": "foreign-tenant-anchor",
+                }),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(
+                err.code,
+                octos_ui_protocol::rpc_error_codes::PERMISSION_DENIED,
+                "{method} must fail closed when anchor ownership cannot be verified"
+            );
+        }
     }
 }
