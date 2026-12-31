@@ -85,7 +85,7 @@ jobs:
         run: cargo check --workspace --all-targets --locked
       - name: Workspace clippy
         if: matrix.task == 'clippy'
-        run: cargo clippy --workspace --all-targets --locked
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Workspace tests
         if: matrix.task == 'test'
         run: cargo test --workspace --locked

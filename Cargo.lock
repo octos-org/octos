@@ -2483,6 +2483,7 @@ dependencies = [
  "octos-ui-protocol",
  "percent-encoding",
  "reqwest",
+ "rusqlite",
  "serde",
  "serde_json",
  "sha2",

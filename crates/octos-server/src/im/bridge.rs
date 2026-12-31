@@ -597,7 +597,7 @@ async fn execute_im_turn(
                 } else {
                     content
                 };
-                let _ = state
+                if state
                     .store
                     .append_message_with_citations(octos_store::NewMessage {
                         session_id,
@@ -609,7 +609,13 @@ async fn execute_im_turn(
                         media: &[],
                         usage: usage.as_ref(),
                         citations: &citations,
-                    });
+                    })
+                    .is_err()
+                {
+                    let message = state.report_unsaved_reply(session_id, turn_id, usage.as_ref());
+                    final_err = Some(message.to_string());
+                    break;
+                }
                 state.hub.emit_session_event(
                     session_id,
                     Some(turn_id),

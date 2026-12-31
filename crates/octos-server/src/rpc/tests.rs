@@ -88,6 +88,55 @@ fn make_test_state(solo_mode: bool) -> (tempfile::TempDir, Arc<AppState>, AuthId
 }
 
 #[tokio::test]
+async fn assistant_write_failure_reports_error_and_releases_turn() {
+    let (dir, state, id) = make_test_state(true);
+    let sid = "failed-save";
+    dispatch(
+        &state,
+        &id,
+        methods::SESSION_OPEN,
+        json!({"session_id": sid}),
+    )
+    .await
+    .unwrap();
+    crate::reject_assistant_inserts(dir.path());
+    let mut events = state.hub.subscribe_events();
+    let started = dispatch(
+        &state,
+        &id,
+        methods::TURN_START,
+        json!({"session_id": sid, "input": "hello"}),
+    )
+    .await
+    .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let n = events.recv().await.unwrap().notification;
+            assert_ne!(n.method, events::TURN_COMPLETED);
+            if n.method == events::TURN_ERROR {
+                assert_eq!(n.params["turn_id"], started["turn_id"]);
+                let payload = &n.params["payload"];
+                assert_eq!(payload["usage"]["output_tokens"], 16);
+                let message = payload["message"].as_str().unwrap();
+                assert!(message.contains("save"));
+                assert!(!message.contains("test database error"));
+                break;
+            }
+        }
+        while state.hub.turn_state(sid).await.running {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(events.is_empty());
+    let history = state.store.list_messages_after(sid, 0).unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].role, "user");
+    assert_eq!(history[0].usage.as_ref().unwrap().output_tokens, 16);
+}
+
+#[tokio::test]
 async fn profile_llm_select_switches_active_default_route_and_enforces_route_ownership() {
     let (_dir, state, _solo) = make_test_state(false);
     let alice = state

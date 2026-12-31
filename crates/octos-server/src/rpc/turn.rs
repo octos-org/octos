@@ -941,8 +941,19 @@ pub(crate) async fn start_turn(
                             usage: usage.as_ref(),
                             citations: &citations,
                         });
-                    if let Some(call) = &voice {
-                        call.generated(&final_text, saved.map(|_| ())).await;
+                    match saved {
+                        Ok(_) => {
+                            if let Some(call) = &voice {
+                                call.generated(&final_text, Ok(())).await;
+                            }
+                        }
+                        Err(err) => {
+                            if let Some(call) = &voice {
+                                call.generated(&final_text, Err(err)).await;
+                            }
+                            st.report_unsaved_reply(&sid, &tid, usage.as_ref());
+                            break;
+                        }
                     }
                     let deliverable_handles: Vec<String> = turn_deliverables
                         .iter()

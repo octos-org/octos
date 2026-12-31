@@ -762,18 +762,28 @@ impl PeerManager {
                         citations,
                         usage,
                     } => {
-                        let _ = mgr.store.append_message_with_citations(NewMessage {
-                            session_id: &peer_session,
-                            turn_id: Some(&tid),
-                            role: "assistant",
-                            content: &content,
-                            reasoning: reasoning.as_deref(),
-                            tool_calls: &tool_calls,
-                            media: &[],
-                            usage: usage.as_ref(),
-                            citations: &citations,
-                        });
-                        final_summary = Some(content);
+                        if mgr
+                            .store
+                            .append_message_with_citations(NewMessage {
+                                session_id: &peer_session,
+                                turn_id: Some(&tid),
+                                role: "assistant",
+                                content: &content,
+                                reasoning: reasoning.as_deref(),
+                                tool_calls: &tool_calls,
+                                media: &[],
+                                usage: usage.as_ref(),
+                                citations: &citations,
+                            })
+                            .is_err()
+                        {
+                            if let Some(usage) = usage.as_ref() {
+                                let _ = mgr.store.set_turn_usage(&peer_session, &tid, usage);
+                            }
+                            final_error = Some(crate::UNSAVED_REPLY_MESSAGE.to_string());
+                        } else {
+                            final_summary = Some(content);
+                        }
                     }
                     TurnEvent::Error {
                         message,
