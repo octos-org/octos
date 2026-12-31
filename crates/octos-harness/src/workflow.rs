@@ -295,6 +295,10 @@ impl WorkflowRunner<'_> {
 
         let seq = RUN_SEQ.fetch_add(1, Ordering::Relaxed);
         let coordinator = format!("session:wf-{}-{seq}-coordinator", std::process::id());
+        self.emit_progress(
+            call_id,
+            format!("[prepare] Preparing workflow `{workflow}`…"),
+        );
         let coord_mcp = self
             .agent
             .mcp

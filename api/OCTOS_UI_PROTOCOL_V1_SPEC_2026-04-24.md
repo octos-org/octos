@@ -1686,6 +1686,11 @@ Optional result fields from the M16 `context.lifecycle.v1` contract:
 - `context_state`
   Typed model-visible context state corresponding to `context.state`.
 
+Optional additive live-activity snapshot fields on `turn_state` (`session/hydrate`, `session/status/read`, `turn/state/get`):
+
+- `active_tools`: bounded array of in-flight/completed tool snapshots for the currently running turn (`tool_call_id`, `name`, optional `arguments_preview`, `latest_progress`, `output_preview`, `status`: `"running" | "complete" | "error"`, `started_at`), allowing clients reconnecting mid-turn to reconstruct live tool progress instead of appearing idle.
+- `has_model_activity`: `true` once the active turn has emitted any reasoning delta, text delta, or tool call, so clients reconnecting mid-turn do not falsely display first-response wait prompts.
+
 ### `turn/start`
 
 Purpose:
