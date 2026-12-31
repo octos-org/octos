@@ -3001,6 +3001,10 @@ before retrying. Cleared sources contribute no text to the next turn. See
   endpoint returned `204 No Content`; the WS shape lifts the resolved title
   into the response body so the SPA can roundtrip the rename without a
   follow-up read.
+- Server push notification `session/title_updated` (`{ session_id, title }`):
+  emitted when a session's title is updated (either by `session/title.set` or
+  after asynchronous LLM title refinement on turn completion) so open clients
+  refresh sidebar and header titles without reloading.
 - Errors: `unknown_session` on REST 404; `invalid_params` on title
   validation failure.
 - A canonical API key (`<profile>:api:<chat>#<topic>` or legacy `api:<chat>#<topic>`) addresses that exact

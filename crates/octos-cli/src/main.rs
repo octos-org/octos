@@ -693,8 +693,10 @@ async fn async_main() -> std::process::ExitCode {
     let is_chat_json = matches!(&cli.command, Commands::Chat(c) if c.json);
 
     // Keep stdout clean for `chat` (especially `--json`) and `serve --stdio`; route tracing logs to stderr.
+    // Disable internal error eprintln! so a closed pipe or revoked terminal never panics an active turn.
     tracing_subscriber::fmt()
         .with_writer(io::stderr)
+        .log_internal_errors(false)
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| {
             if matches!(&cli.command, Commands::Chat(_)) {
                 EnvFilter::new("warn")

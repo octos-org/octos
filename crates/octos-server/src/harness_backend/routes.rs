@@ -376,6 +376,130 @@ pub(crate) async fn generate_followup_suggestion(
     sanitize_followup_suggestion(&collected)
 }
 
+const SESSION_TITLE_SYSTEM_PROMPT: &str = "\
+You write concise, accurate chat session titles that capture the real topic of the conversation.\n\
+Rules:\n\
+- Output ONLY the title on one plain-text line — no quotes, no markdown, no numbering, no prefix like \"Title:\" or \"标题：\", no trailing period.\n\
+- Use the same language as the user's message: 8-18 Chinese characters for Chinese, or 3-7 words for English.\n\
+- Name the concrete subject, entity, or question being discussed (using the user's question, the assistant's substantive answer, and any report/source titles).\n\
+- NEVER use opening caveats, meta-commentary, generic headings (e.g. \"Summary\", \"先说明前提\", \"核心结论\"), raw filenames, or hex hashes.";
+
+/// Generate an accurate, concise session title from the conversation's real
+/// substance using a fast ephemeral no-reasoning LLM call.
+pub(crate) async fn generate_session_title(
+    route: Option<&LlmRouteSecret>,
+    model_override: Option<&str>,
+    allow_private_urls: bool,
+    user_prompts: &[String],
+    assistant_reply: &str,
+    source_titles: &[String],
+    deliverables: &[String],
+) -> Option<String> {
+    use futures::StreamExt as _;
+    use octos_llm::{
+        Event as LlmEvent, Message as LlmMessage, Options as LlmOptions, Request as LlmRequest,
+        Role as LlmRole,
+    };
+
+    if assistant_reply.trim().chars().count() < 16 && user_prompts.is_empty() {
+        return None;
+    }
+    let resolved = resolve_route(route, model_override).ok()?;
+    let provider = build_single_http_provider(&resolved, allow_private_urls)
+        .await
+        .ok()?;
+
+    let mut prompt = String::new();
+    if !user_prompts.is_empty() {
+        prompt.push_str("User message(s):\n");
+        for (idx, u) in user_prompts.iter().take(2).enumerate() {
+            let trimmed = truncate_chars(u.trim(), 320);
+            if !trimmed.is_empty() {
+                prompt.push_str(&format!("{}. {trimmed}\n", idx + 1));
+            }
+        }
+    }
+    if !source_titles.is_empty() {
+        let joined = source_titles
+            .iter()
+            .take(4)
+            .map(|s| truncate_chars(s.trim(), 80))
+            .collect::<Vec<_>>()
+            .join("; ");
+        if !joined.is_empty() {
+            prompt.push_str(&format!("\nActive sources: {joined}\n"));
+        }
+    }
+    if !deliverables.is_empty() {
+        let names = deliverables
+            .iter()
+            .take(4)
+            .filter_map(|p| p.rsplit(['/', '\\']).next())
+            .collect::<Vec<_>>()
+            .join(", ");
+        if !names.is_empty() {
+            prompt.push_str(&format!("Deliverable files: {names}\n"));
+        }
+    }
+    let reply_trimmed = assistant_reply.trim();
+    if !reply_trimmed.is_empty() {
+        let reply_excerpt = if reply_trimmed.chars().count() <= 1800 {
+            reply_trimmed.to_string()
+        } else {
+            format!(
+                "{}\n...\n{}",
+                truncate_chars(reply_trimmed, 1200),
+                tail_chars(reply_trimmed, 500)
+            )
+        };
+        prompt.push_str(&format!("\nAssistant response:\n{reply_excerpt}"));
+    }
+
+    let req = LlmRequest {
+        system: SESSION_TITLE_SYSTEM_PROMPT.to_string(),
+        messages: vec![LlmMessage::text(LlmRole::User, prompt)],
+        tools: Vec::new(),
+        options: LlmOptions {
+            max_output_tokens: 64,
+            temperature: Some(0.2),
+            top_p: None,
+            top_k: None,
+            effort: Some(Effort::Off),
+            ephemeral: true,
+            ..Default::default()
+        },
+        context_id: None,
+    };
+
+    let collected = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let mut stream = provider.stream(req);
+        let mut out = String::new();
+        while let Some(ev) = stream.next().await {
+            match ev {
+                Ok(LlmEvent::TextDelta(delta)) => out.push_str(&delta),
+                Ok(LlmEvent::Reset) => out.clear(),
+                Ok(LlmEvent::Done { blocks, .. }) => {
+                    if out.trim().is_empty() {
+                        for b in blocks {
+                            if let octos_llm::Block::Text { text } = b {
+                                out.push_str(&text);
+                            }
+                        }
+                    }
+                    break;
+                }
+                Err(_) => return None,
+                _ => {}
+            }
+        }
+        Some(out)
+    })
+    .await
+    .ok()??;
+
+    crate::session_title::sanitize_llm_session_title(&collected)
+}
+
 pub fn parse_protocol(provider: &str) -> (Protocol, &'static str, &'static [&'static str]) {
     match provider.trim().to_ascii_lowercase().as_str() {
         "openai-responses" | "openai_responses" | "responses" => (

@@ -421,6 +421,7 @@ use hook::{HarnessHook, connect_mcp_connectors};
 use routes::{build_provider, build_subagent_model_resolver, resolve_route, turn_config};
 pub(crate) use routes::{
     build_provider_for_route, generate_branch_summary, generate_followup_suggestion,
+    generate_session_title,
 };
 pub use routes::{
     catalog_model_id, is_dedicated_env_provider, is_provider_default_url, parse_protocol,

@@ -304,32 +304,58 @@ pub(super) async fn handle_turn_start(
     }
 
     // Automatically name sessions that still carry the default placeholder title
-    // so the sidebar reflects the conversation's real subject immediately.
+    // so the sidebar shows an immediate provisional title, then refine accurately
+    // with a lightweight ephemeral LLM call when the turn completes.
+    let active_source_titles: Vec<String> = state
+        .store
+        .list_notebook_sources(&sess.session_id)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|s| s.selected)
+        .map(|s| s.title)
+        .collect();
+    let prior_user_prompts: Vec<String> = history
+        .iter()
+        .filter(|m| m.role == "user" && !m.content.trim().is_empty())
+        .map(|m| m.content.clone())
+        .collect();
     let auto_title_provisional = if crate::session_title::is_placeholder_title(&sess.title) {
-        let source_titles: Vec<String> = state
-            .store
-            .list_notebook_sources(&sess.session_id)
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|s| s.selected)
-            .map(|s| s.title)
-            .collect();
         let attachment_names: Vec<String> = p.media.iter().map(|m| m.filename.clone()).collect();
         if let Some(provisional) = crate::session_title::derive_title_from_turn_start(
             &p.input,
-            &source_titles,
+            &active_source_titles,
             &attachment_names,
         ) {
             let _ = state
                 .store
                 .update_session_title(&sess.session_id, &provisional);
+            state.hub.emit_session_event(
+                &sess.session_id,
+                Some(&turn_id),
+                events::SESSION_TITLE_UPDATED,
+                json!({ "session_id": sess.session_id, "title": provisional }),
+            );
             Some(provisional)
         } else {
             Some(sess.title.clone())
         }
+    } else if prior_user_prompts.len() == 1
+        && crate::session_title::derive_title_from_turn_start(
+            &prior_user_prompts[0],
+            &active_source_titles,
+            &[],
+        )
+        .as_deref()
+            == Some(sess.title.as_str())
+    {
+        // Turn 1 stayed at its raw provisional title (e.g. LLM title call skipped
+        // or timed out); allow Turn 2 to refine without ever overriding a manual rename.
+        Some(sess.title.clone())
     } else {
         None
     };
+    let mut auto_title_prompts = prior_user_prompts;
+    auto_title_prompts.push(p.input.clone());
 
     match crate::notebook::maybe_short_circuit_empty_strict(
         state,
@@ -844,17 +870,6 @@ pub(super) async fn handle_turn_start(
                             usage: usage.as_ref(),
                             citations: &citations,
                         });
-                    // Refine the auto-generated provisional title with the assistant's
-                    // opening topic heading when present, unless the user renamed it.
-                    if let Some(ref provisional) = auto_title_provisional
-                        && let Some(refined) =
-                            crate::session_title::extract_title_from_assistant_reply(&final_text)
-                        && let Ok(Some(current)) = st.store.get_session(&sid)
-                        && (current.title == *provisional
-                            || crate::session_title::is_placeholder_title(&current.title))
-                    {
-                        let _ = st.store.update_session_title(&sid, &refined);
-                    }
                     let deliverable_handles: Vec<String> = turn_deliverables
                         .iter()
                         .map(|item| item.handle.clone())
@@ -869,6 +884,54 @@ pub(super) async fn handle_turn_start(
                         events::TURN_COMPLETED,
                         done_payload,
                     );
+                    // Refine the auto-generated provisional title asynchronously using a
+                    // fast ephemeral LLM call so titles accurately reflect the topic rather
+                    // than opening caveats or truncated prompts, while never overwriting a
+                    // title the user manually renamed.
+                    if let Some(expected_title) = auto_title_provisional.clone()
+                        && followup_route.is_some()
+                        && final_text.trim().chars().count() >= 20
+                    {
+                        let st_t = st.clone();
+                        let sid_t = sid.clone();
+                        let tid_t = tid.clone();
+                        let route_t = followup_route.clone();
+                        let model_t = followup_model.clone();
+                        let prompts_t = auto_title_prompts.clone();
+                        let sources_t = active_source_titles.clone();
+                        let reply_t = final_text.clone();
+                        let deliverables_t = deliverable_handles.clone();
+                        tokio::spawn(async move {
+                            let Some(refined) = crate::harness_backend::generate_session_title(
+                                route_t.as_ref(),
+                                model_t.as_deref(),
+                                allow_private,
+                                &prompts_t,
+                                &reply_t,
+                                &sources_t,
+                                &deliverables_t,
+                            )
+                            .await
+                            else {
+                                return;
+                            };
+                            if let Ok(Some(current)) = st_t.store.get_session(&sid_t)
+                                && (current.title == expected_title
+                                    || crate::session_title::is_placeholder_title(&current.title))
+                                && st_t
+                                    .store
+                                    .update_session_title_preserving_time(&sid_t, &refined)
+                                    .unwrap_or(false)
+                            {
+                                st_t.hub.emit_session_event(
+                                    &sid_t,
+                                    Some(&tid_t),
+                                    events::SESSION_TITLE_UPDATED,
+                                    json!({ "session_id": sid_t, "title": refined }),
+                                );
+                            }
+                        });
+                    }
                     if followup_route.is_some() && final_text.trim().chars().count() >= 40 {
                         let st_f = st.clone();
                         let sid_f = sid.clone();
