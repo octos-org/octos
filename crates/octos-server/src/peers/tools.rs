@@ -33,6 +33,7 @@ pub struct PeerTools {
     pub profile_id: String,
     pub actor_is_admin: bool,
     pub workspace_root: PathBuf,
+    pub team_workspace_id: Option<String>,
     pub board_id: String,
 }
 
@@ -154,12 +155,15 @@ impl Tools for PeerTools {
                 let worktree = call.arguments["worktree"].as_bool().unwrap_or(false);
                 let model = call.arguments["model"].as_str().map(str::to_owned);
                 let effort = call.arguments["effort"].as_str().map(str::to_owned);
+                let repo_ceiling = (!self.actor_is_admin).then(|| self.workspace_root.clone());
                 let prepared = match self.manager.prepare_peer(PreparePeerRequest {
                     slug: slug.to_string(),
                     originator_session_id: self.originator_session_id.clone(),
                     owner_user_id: self.owner_user_id.clone(),
                     profile_id: self.profile_id.clone(),
                     cwd: self.workspace_root.clone(),
+                    team_workspace_id: self.team_workspace_id.clone(),
+                    repo_ceiling,
                     kind: PeerKind::Task,
                     worktree,
                     memory_namespace: None,
@@ -229,6 +233,7 @@ impl Tools for PeerTools {
                 };
                 let worktree = call.arguments["worktree"].as_bool().unwrap_or(false);
                 let anchor_id = call.arguments["anchor_id"].as_str();
+                let repo_ceiling = (!self.actor_is_admin).then(|| self.workspace_root.clone());
                 let prepared = match self
                     .manager
                     .fork_peer(
@@ -238,6 +243,8 @@ impl Tools for PeerTools {
                         &self.owner_user_id,
                         &self.profile_id,
                         self.workspace_root.clone(),
+                        self.team_workspace_id.clone(),
+                        repo_ceiling,
                         worktree,
                         anchor_id,
                     )

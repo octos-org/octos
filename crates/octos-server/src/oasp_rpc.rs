@@ -107,36 +107,44 @@ pub async fn dispatch(
         methods::OASP_ANCHOR_PREFETCH => {
             let p: OaspAnchorPrefetchParams = parse_params(params)?;
             let _ = load_session_for_write(state, identity, &p.session_id)?;
+            let boundary_id = p.boundary_id.trim();
+            if boundary_id.is_empty() {
+                return Err(RpcError::invalid_params("boundary_id is required"));
+            }
             let Some(oasp) = state.backend.session_oasp_state(&p.session_id) else {
                 return Err(RpcError::not_found(format!(
                     "no active OASP context for session `{}`",
                     p.session_id
                 )));
             };
-            crate::oasp_api::verify_anchor_ownership(state, &oasp, Some(&p.boundary_id), None)
+            crate::oasp_api::verify_anchor_ownership(state, &oasp, Some(boundary_id), None)
                 .await
                 .map_err(crate::oasp_api::ApiError::into_rpc)?;
-            octos_llm::SessionControl::prefetch_anchor(oasp.provider.as_ref(), &p.boundary_id)
+            octos_llm::SessionControl::prefetch_anchor(oasp.provider.as_ref(), boundary_id)
                 .await
                 .map_err(|e| RpcError::internal(e.to_string()))?;
-            Ok(json!({ "ok": true, "boundary_id": p.boundary_id }))
+            Ok(json!({ "ok": true, "boundary_id": boundary_id }))
         }
         methods::OASP_ANCHOR_DROP => {
             let p: OaspAnchorDropParams = parse_params(params)?;
             let _ = load_session_for_write(state, identity, &p.session_id)?;
+            let boundary_id = p.boundary_id.trim();
+            if boundary_id.is_empty() {
+                return Err(RpcError::invalid_params("boundary_id is required"));
+            }
             let Some(oasp) = state.backend.session_oasp_state(&p.session_id) else {
                 return Err(RpcError::not_found(format!(
                     "no active OASP context for session `{}`",
                     p.session_id
                 )));
             };
-            crate::oasp_api::verify_anchor_ownership(state, &oasp, Some(&p.boundary_id), None)
+            crate::oasp_api::verify_anchor_ownership(state, &oasp, Some(boundary_id), None)
                 .await
                 .map_err(crate::oasp_api::ApiError::into_rpc)?;
-            octos_llm::SessionControl::drop_anchor(oasp.provider.as_ref(), &p.boundary_id, p.unpin)
+            octos_llm::SessionControl::drop_anchor(oasp.provider.as_ref(), boundary_id, p.unpin)
                 .await
                 .map_err(|e| RpcError::internal(e.to_string()))?;
-            Ok(json!({ "ok": true, "boundary_id": p.boundary_id }))
+            Ok(json!({ "ok": true, "boundary_id": boundary_id }))
         }
         _ => Err(RpcError::method_not_found(method)),
     }

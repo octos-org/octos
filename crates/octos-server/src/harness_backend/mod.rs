@@ -742,6 +742,11 @@ impl TurnBackend for HarnessTurnBackend {
                         .actor_user_id
                         .clone()
                         .unwrap_or_else(|| crate::auth::SOLO_USER_ID.to_string());
+                    let team_workspace_id = rt_store
+                        .get_session(&req.session_id)
+                        .ok()
+                        .flatten()
+                        .and_then(|s| s.team_workspace_id);
                     agent = agent.with_tools(Arc::new(crate::peers::PeerTools {
                         manager: peers_mgr.clone(),
                         originator_session_id: req.session_id.clone(),
@@ -749,6 +754,7 @@ impl TurnBackend for HarnessTurnBackend {
                         profile_id: owner,
                         actor_is_admin: req.actor_is_admin,
                         workspace_root: ws_path.clone(),
+                        team_workspace_id,
                         board_id,
                     }));
                 } else if let Some((scope_key, peer_slug, tool_set, router)) = host_tool_set {

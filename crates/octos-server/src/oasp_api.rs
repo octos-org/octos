@@ -200,6 +200,23 @@ fn build_checkpoint_summary(st: &SessionOaspState) -> Option<CheckpointSummary> 
     })
 }
 
+/// Check whether `boundary_id` belongs to `oasp_state`'s active `server_ctx_id`.
+pub(crate) async fn is_anchor_owned_by_session(
+    oasp_state: &SessionOaspState,
+    boundary_id: &str,
+) -> Result<bool, String> {
+    let Some(session_ctx) = oasp_state.server_ctx_id.as_deref() else {
+        return Ok(false);
+    };
+    let raw = oasp_state
+        .provider
+        .list_anchors(Some(session_ctx))
+        .await
+        .map_err(|e| format!("failed to verify OASP anchor: {e}"))?
+        .anchors;
+    Ok(raw.iter().any(|anchor| anchor.boundary_id == boundary_id))
+}
+
 /// Verify in multi-user mode that `boundary_id` (and optional `ctx_id`) belongs
 /// to this session's `server_ctx_id`, preventing cross-user anchor inspection or
 /// mutation on a shared inference engine.
@@ -224,13 +241,9 @@ pub(crate) async fn verify_anchor_ownership(
         ));
     }
     if let Some(bid) = boundary_id {
-        let raw = oasp_state
-            .provider
-            .list_anchors(Some(session_ctx))
+        let owned = is_anchor_owned_by_session(oasp_state, bid)
             .await
-            .map_err(|e| ApiError::bad_gateway(format!("failed to verify OASP anchor: {e}")))?
-            .anchors;
-        let owned = raw.iter().any(|anchor| anchor.boundary_id == bid);
+            .map_err(ApiError::bad_gateway)?;
         if !owned {
             return Err(ApiError::forbidden(
                 "OASP anchor does not belong to this session",

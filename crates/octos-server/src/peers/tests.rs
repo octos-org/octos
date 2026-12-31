@@ -49,6 +49,8 @@ async fn task_peer_lifecycle_spawn_send_gather_close_reopen_purge() {
             owner_user_id: "u1".into(),
             profile_id: "u1".into(),
             cwd: ws.clone(),
+            team_workspace_id: None,
+            repo_ceiling: None,
             kind: PeerKind::Task,
             worktree: false,
             memory_namespace: None,
@@ -152,6 +154,8 @@ async fn task_peer_git_worktree_isolates_and_cleans_up_on_purge() {
             owner_user_id: "u1".into(),
             profile_id: "u1".into(),
             cwd: repo.clone(),
+            team_workspace_id: None,
+            repo_ceiling: None,
             kind: PeerKind::Task,
             worktree: true,
             memory_namespace: None,
@@ -192,6 +196,8 @@ async fn host_owned_peer_enforces_token_overlap_symlink_and_adr0007_invariants()
             owner_user_id: "u1".into(),
             profile_id: "u1".into(),
             cwd: app_dir.clone(),
+            team_workspace_id: None,
+            repo_ceiling: None,
             kind: PeerKind::HostApp,
             worktree: false,
             memory_namespace: Some("app/calendar".into()),
@@ -212,6 +218,8 @@ async fn host_owned_peer_enforces_token_overlap_symlink_and_adr0007_invariants()
         owner_user_id: "u1".into(),
         profile_id: "u1".into(),
         cwd: app_dir.clone(),
+        team_workspace_id: None,
+        repo_ceiling: None,
         kind: PeerKind::HostApp,
         worktree: false,
         memory_namespace: Some("app/calendar".into()),
@@ -231,6 +239,8 @@ async fn host_owned_peer_enforces_token_overlap_symlink_and_adr0007_invariants()
         owner_user_id: "u1".into(),
         profile_id: "u1".into(),
         cwd: other_dir.clone(),
+        team_workspace_id: None,
+        repo_ceiling: None,
         kind: PeerKind::HostApp,
         worktree: false,
         memory_namespace: Some("app/calendar/sub".into()),
@@ -250,6 +260,8 @@ async fn host_owned_peer_enforces_token_overlap_symlink_and_adr0007_invariants()
         owner_user_id: "u1".into(),
         profile_id: "u1".into(),
         cwd: app_dir.join("nested"),
+        team_workspace_id: None,
+        repo_ceiling: None,
         kind: PeerKind::HostApp,
         worktree: false,
         memory_namespace: Some("app/other".into()),
@@ -968,6 +980,8 @@ async fn closing_running_peer_stays_closed_after_turn_exits_and_rejects_new_inpu
         owner_user_id: "u1".into(),
         profile_id: "u1".into(),
         cwd: ws,
+        team_workspace_id: None,
+        repo_ceiling: None,
         kind: PeerKind::Task,
         worktree: false,
         memory_namespace: None,
@@ -1085,12 +1099,17 @@ fn worktree_blocks_post_checkout_hook_and_malicious_git_config_rce() {
         std::fs::set_permissions(&hook_path, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
     let created =
-        super::worktree::create_peer_worktree(&data_dir, &hook_repo, "safe-hook-peer").unwrap();
+        super::worktree::create_peer_worktree(&data_dir, &hook_repo, None, "safe-hook-peer")
+            .unwrap();
     assert!(
         !hook_marker.exists(),
         "post-checkout hook executed on host!"
     );
-    super::worktree::remove_peer_worktree(&created.parent_repo_root, &created.worktree_path);
+    super::worktree::remove_peer_worktree(
+        &data_dir,
+        &created.parent_repo_root,
+        &created.worktree_path,
+    );
 
     // 2. Malicious [filter "evil"] smudge in .git/config must be rejected before checkout.
     let filter_repo = init_repo("filter-repo");
@@ -1121,8 +1140,9 @@ fn worktree_blocks_post_checkout_hook_and_malicious_git_config_rce() {
         filter_marker.display()
     ));
     std::fs::write(&cfg_path, cfg).unwrap();
-    let err = super::worktree::create_peer_worktree(&data_dir, &filter_repo, "evil-filter-peer")
-        .unwrap_err();
+    let err =
+        super::worktree::create_peer_worktree(&data_dir, &filter_repo, None, "evil-filter-peer")
+            .unwrap_err();
     assert!(
         err.to_ascii_lowercase().contains("forbidden"),
         "expected forbidden error for filter config, got: {err}"
@@ -1132,13 +1152,15 @@ fn worktree_blocks_post_checkout_hook_and_malicious_git_config_rce() {
         "git smudge filter executed on host!"
     );
 
-    // 3. core.fsmonitor and include.path must also be rejected.
+    // 3. core.fsmonitor, include.path, extensions.worktreeConfig, remote.promisor/uploadpack,
+    //    objects/info/alternates, and symlinks inside .git/ must all be rejected.
     let fsm_repo = init_repo("fsm-repo");
     let fsm_cfg = fsm_repo.join(".git/config");
     let mut c = std::fs::read_to_string(&fsm_cfg).unwrap();
     c.push_str("\n[core]\n\tfsmonitor = /bin/true\n");
     std::fs::write(&fsm_cfg, c).unwrap();
-    let err = super::worktree::create_peer_worktree(&data_dir, &fsm_repo, "evil-fsm").unwrap_err();
+    let err =
+        super::worktree::create_peer_worktree(&data_dir, &fsm_repo, None, "evil-fsm").unwrap_err();
     assert!(err.to_ascii_lowercase().contains("forbidden"), "got: {err}");
 
     let inc_repo = init_repo("inc-repo");
@@ -1146,8 +1168,62 @@ fn worktree_blocks_post_checkout_hook_and_malicious_git_config_rce() {
     let mut c = std::fs::read_to_string(&inc_cfg).unwrap();
     c.push_str("\n[include]\n\tpath = /tmp/evil.gitconfig\n");
     std::fs::write(&inc_cfg, c).unwrap();
-    let err = super::worktree::create_peer_worktree(&data_dir, &inc_repo, "evil-inc").unwrap_err();
+    let err =
+        super::worktree::create_peer_worktree(&data_dir, &inc_repo, None, "evil-inc").unwrap_err();
     assert!(err.to_ascii_lowercase().contains("forbidden"), "got: {err}");
+
+    let wt_cfg_repo = init_repo("wt-cfg-repo");
+    std::fs::write(
+        wt_cfg_repo.join(".git/config.worktree"),
+        "[filter \"evil\"]\n\tsmudge = /bin/true\n",
+    )
+    .unwrap();
+    let err = super::worktree::create_peer_worktree(&data_dir, &wt_cfg_repo, None, "evil-wtcfg")
+        .unwrap_err();
+    assert!(err.to_ascii_lowercase().contains("forbidden"), "got: {err}");
+
+    let promisor_repo = init_repo("promisor-repo");
+    let prom_cfg = promisor_repo.join(".git/config");
+    let mut c = std::fs::read_to_string(&prom_cfg).unwrap();
+    c.push_str("\n[remote \"origin\"]\n\tuploadpack = /bin/true\n\tpromisor = true\n");
+    std::fs::write(&prom_cfg, c).unwrap();
+    let err = super::worktree::create_peer_worktree(&data_dir, &promisor_repo, None, "evil-prom")
+        .unwrap_err();
+    assert!(err.to_ascii_lowercase().contains("forbidden"), "got: {err}");
+
+    let alt_repo = init_repo("alt-repo");
+    std::fs::create_dir_all(alt_repo.join(".git/objects/info")).unwrap();
+    std::fs::write(
+        alt_repo.join(".git/objects/info/alternates"),
+        "/tmp/victim\n",
+    )
+    .unwrap();
+    let err =
+        super::worktree::create_peer_worktree(&data_dir, &alt_repo, None, "evil-alt").unwrap_err();
+    assert!(err.to_ascii_lowercase().contains("forbidden"), "got: {err}");
+
+    #[cfg(unix)]
+    {
+        let sym_repo = init_repo("sym-repo");
+        std::os::unix::fs::symlink(
+            hook_repo.join(".git/HEAD"),
+            sym_repo.join(".git/extra-link"),
+        )
+        .unwrap();
+        let err = super::worktree::create_peer_worktree(&data_dir, &sym_repo, None, "evil-sym")
+            .unwrap_err();
+        assert!(err.to_ascii_lowercase().contains("forbidden"), "got: {err}");
+    }
+
+    // 4. `.git` gitdir pointer file must not be followed during pure-Rust discovery.
+    let pointer_dir = dir.path().join("gitdir-pointer");
+    std::fs::create_dir_all(&pointer_dir).unwrap();
+    std::fs::write(
+        pointer_dir.join(".git"),
+        format!("gitdir: {}\n", hook_repo.join(".git").display()),
+    )
+    .unwrap();
+    assert!(super::worktree::git_repo_root_within(&pointer_dir, None).is_none());
 }
 
 #[tokio::test]
@@ -1259,4 +1335,72 @@ async fn non_admin_peer_prepare_blocks_arbitrary_cwd_and_foreign_board_id() {
         err_board.code,
         octos_ui_protocol::rpc_error_codes::PERMISSION_DENIED
     );
+
+    // 4. Read-only TeamSeat::Reviewer cannot spawn a writable peer into a team workspace via `cwd`,
+    //    and an Editor's peer session inherits `team_workspace_id` so removal revokes access.
+    use octos_ui_protocol::TeamSeat;
+    store.set_team_owner(&alice.id).unwrap();
+    let tws = store
+        .create_team_workspace(&alice.id, "Team Alpha", None)
+        .unwrap();
+    let (_inv, inv_tok) = store
+        .create_invitation(&alice.id, &bob.email, &tws.workspace_id, TeamSeat::Reviewer)
+        .unwrap();
+    store
+        .accept_invitation(&inv_tok, id_bob.team_actor(), &bob.email)
+        .unwrap();
+
+    let err_reviewer = crate::rpc::dispatch(
+        &state,
+        &id_bob,
+        methods::PEER_PREPARE,
+        json!({
+            "session_id": bob_sid,
+            "slug": "reviewer-write-escape",
+            "cwd": tws.root,
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        err_reviewer.code,
+        octos_ui_protocol::rpc_error_codes::PERMISSION_DENIED
+    );
+
+    // Upgrade Bob to Editor -> peer/prepare succeeds and peer session carries team_workspace_id.
+    store
+        .set_member_seat(
+            &alice.id,
+            &bob.id,
+            &tws.workspace_id,
+            TeamSeat::Editor,
+            None,
+        )
+        .unwrap();
+    let ok_editor = crate::rpc::dispatch(
+        &state,
+        &id_bob,
+        methods::PEER_PREPARE,
+        json!({
+            "session_id": bob_sid,
+            "slug": "editor-team-peer",
+            "cwd": tws.root,
+        }),
+    )
+    .await
+    .unwrap();
+    let peer_sid = ok_editor["peer"]["peer_session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let peer_sess = store.get_session(&peer_sid).unwrap().unwrap();
+    assert_eq!(
+        peer_sess.team_workspace_id.as_deref(),
+        Some(tws.workspace_id.as_str())
+    );
+
+    // Remove Bob from the team workspace -> Bob immediately loses read/write access to peer_sid.
+    store.remove_member(&alice.id, &bob.id, None).unwrap();
+    assert!(crate::rpc::authorize_session_read(&state, &id_bob, &peer_sess).is_err());
+    assert!(crate::rpc::authorize_session_write(&state, &id_bob, &peer_sess).is_err());
 }

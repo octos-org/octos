@@ -103,6 +103,17 @@ pub async fn dispatch(
         methods::BOARD_POST => {
             let p: BoardPostParams = parse_params(params)?;
             let _ = load_session_for_write(state, identity, &p.board_id)?;
+            if let Some(aid) = p
+                .oasp_anchor_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                && let Some(oasp) = state.backend.session_oasp_state(&p.board_id)
+            {
+                crate::oasp_api::verify_anchor_ownership(state, &oasp, Some(aid), None)
+                    .await
+                    .map_err(crate::oasp_api::ApiError::into_rpc)?;
+            }
             let actor = p
                 .author
                 .as_deref()
