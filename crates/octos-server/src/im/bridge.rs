@@ -7,12 +7,16 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use eyre::{Result, bail, eyre};
-use octos_ui_protocol::{ApprovalDecision, McpTransport, PermissionProfile, UserRole, events};
+use octos_store::Store;
+use octos_ui_protocol::{
+    ApprovalDecision, McpTransport, PermissionProfile, UserRecord, UserRole, events,
+};
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, Semaphore, mpsc, watch};
 use uuid::Uuid;
 
 use crate::AppState;
+use crate::auth::AuthIdentity;
 use crate::backend::{TurnEvent, TurnHandle, TurnRequest};
 use crate::peers::turn_origin::{TurnOrigin, TurnOriginKind, label_prompt};
 
@@ -21,6 +25,7 @@ use super::store::{ImChannelConfig, ImChannelStore, ImProvider};
 const MAX_CONCURRENT_IM_TURNS: usize = 8;
 const OUTBOUND_TIMEOUT: Duration = Duration::from_secs(20);
 const TELEGRAM_POLL_TIMEOUT_SECS: u64 = 25;
+const MAX_IM_HTTP_RESPONSE_BYTES: usize = 512 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct InboundImMessage {
@@ -53,9 +58,9 @@ pub struct ImBridge {
 }
 
 impl ImBridge {
-    pub fn new(data_dir: &std::path::Path) -> Self {
+    pub fn new(store: Arc<Store>) -> Self {
         Self {
-            store: Arc::new(ImChannelStore::new(data_dir)),
+            store: Arc::new(ImChannelStore::new(store)),
             concurrency: Arc::new(Semaphore::new(MAX_CONCURRENT_IM_TURNS)),
             poller_handles: Mutex::new(HashMap::new()),
         }
@@ -136,20 +141,7 @@ async fn run_telegram_poller(
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     state.im.store.set_polling_active(&channel_id, true);
-    let client = match reqwest::Client::builder()
-        .timeout(Duration::from_secs(TELEGRAM_POLL_TIMEOUT_SECS + 10))
-        .build()
-    {
-        Ok(c) => c,
-        Err(err) => {
-            state
-                .im
-                .store
-                .record_error(&channel_id, format!("HTTP client error: {err}"));
-            state.im.store.set_polling_active(&channel_id, false);
-            return;
-        }
-    };
+    let poll_timeout = Duration::from_secs(TELEGRAM_POLL_TIMEOUT_SECS + 10);
 
     let mut offset: i64 = 0;
     loop {
@@ -167,12 +159,25 @@ async fn run_telegram_poller(
             .bot_token
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .filter(|s| is_safe_telegram_token(s))
             .map(ToOwned::to_owned)
         else {
             break;
         };
-        let base = telegram_api_base(&cfg);
+        let raw_base = telegram_api_base(&cfg);
+        let allow_private = crate::mcp::allow_private_urls(state.config.solo_mode);
+        let (client, base) =
+            match build_safe_im_client(&raw_base, allow_private, poll_timeout).await {
+                Ok(pair) => pair,
+                Err(err) => {
+                    state
+                        .im
+                        .store
+                        .record_error(&channel_id, format!("Telegram poll blocked: {err}"));
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    continue;
+                }
+            };
         let timeout_str = TELEGRAM_POLL_TIMEOUT_SECS.to_string();
         let offset_str = offset.to_string();
         let Ok(url) = url_with_query(
@@ -197,7 +202,7 @@ async fn run_telegram_poller(
 
         match resp {
             Ok(r) if r.status().is_success() => {
-                if let Ok(body) = r.json::<Value>().await
+                if let Ok(body) = read_json_bounded(r).await
                     && let Some(updates) = body.get("result").and_then(Value::as_array)
                 {
                     for upd in updates {
@@ -222,21 +227,18 @@ async fn run_telegram_poller(
             }
             Ok(r) => {
                 let status = r.status();
-                let text = r.text().await.unwrap_or_default();
+                tracing::warn!(channel_id = %channel_id, status = %status, "Telegram getUpdates non-success HTTP status");
                 state.im.store.record_error(
                     &channel_id,
-                    format!(
-                        "Telegram getUpdates HTTP {status}: {}",
-                        truncate_utf8(&text, 200)
-                    ),
+                    format!("Telegram getUpdates failed (HTTP {status})"),
                 );
                 tokio::time::sleep(Duration::from_secs(5)).await;
             }
             Err(err) => {
-                state
-                    .im
-                    .store
-                    .record_error(&channel_id, format!("Telegram poll failed: {err}"));
+                state.im.store.record_error(
+                    &channel_id,
+                    format!("Telegram poll failed: {}", err.without_url()),
+                );
                 tokio::time::sleep(Duration::from_secs(5)).await;
             }
         }
@@ -274,10 +276,14 @@ pub fn im_session_id(cfg: &ImChannelConfig, external_chat_id: &str) -> String {
 fn check_channel_owner_access(
     state: &AppState,
     cfg: &ImChannelConfig,
-) -> Result<(bool, Option<&'static str>)> {
+) -> Result<(Option<UserRecord>, bool, Option<&'static str>)> {
     let owner = state.store.get_user(&cfg.owner_user_id)?;
     if !state.config.solo_mode && owner.is_none() {
-        return Ok((false, Some("IM channel owner account no longer exists")));
+        return Ok((
+            None,
+            false,
+            Some("IM channel owner account no longer exists"),
+        ));
     }
     let owner_is_admin = owner.as_ref().is_some_and(|u| u.role == UserRole::Admin);
     if cfg.permission_profile == PermissionProfile::Full
@@ -285,11 +291,12 @@ fn check_channel_owner_access(
         && !owner_is_admin
     {
         return Ok((
+            owner,
             false,
             Some("IM channel owner no longer holds admin authority for full permission profile"),
         ));
     }
-    Ok((owner_is_admin, None))
+    Ok((owner, owner_is_admin, None))
 }
 
 /// Process a verified inbound IM message through the bound Octos session and
@@ -326,11 +333,39 @@ pub async fn dispatch_inbound_message(
     }
     state.im.store.record_received(&cfg.id);
 
-    let (owner_is_admin, denied_reason) = check_channel_owner_access(state, &cfg)?;
+    let (owner_record, owner_is_admin, denied_reason) = check_channel_owner_access(state, &cfg)?;
     if let Some(reason) = denied_reason {
         state.im.store.record_error(&cfg.id, reason.to_string());
         bail!("{reason}");
     }
+
+    let (workspace_root, team_ws_id) = if state.config.solo_mode || owner_is_admin {
+        let ws = if cfg.workspace_root.trim().is_empty() {
+            state.config.default_workspace.to_string_lossy().to_string()
+        } else {
+            cfg.workspace_root.clone()
+        };
+        (ws, None)
+    } else {
+        let Some(owner) = owner_record else {
+            let reason = "IM channel owner account no longer exists";
+            state.im.store.record_error(&cfg.id, reason.to_string());
+            bail!("{reason}");
+        };
+        let owner_identity = AuthIdentity {
+            user: owner,
+            is_admin_token: false,
+            raw_token: None,
+        };
+        let req_ws = (!cfg.workspace_root.trim().is_empty()).then_some(cfg.workspace_root.as_str());
+        match super::resolve_im_workspace_root(state, &owner_identity, req_ws, req_ws.is_none()) {
+            Ok(pair) => pair,
+            Err(err) => {
+                state.im.store.record_error(&cfg.id, err.message.clone());
+                bail!("{}", err.message);
+            }
+        }
+    };
 
     let _permit = state
         .im
@@ -340,7 +375,7 @@ pub async fn dispatch_inbound_message(
         .await
         .map_err(|_| eyre!("IM bridge semaphore closed"))?;
 
-    let session_id = im_session_id(&cfg, &msg.chat_id);
+    let base_session_id = im_session_id(&cfg, &msg.chat_id);
     let session_title = format!(
         "[{}] {}",
         cfg.provider.display_label(),
@@ -350,20 +385,47 @@ pub async fn dispatch_inbound_message(
             .filter(|s| !s.trim().is_empty())
             .unwrap_or(&cfg.name)
     );
-    let workspace_root = if cfg.workspace_root.trim().is_empty() {
-        state.config.default_workspace.to_string_lossy().to_string()
-    } else {
-        cfg.workspace_root.clone()
-    };
 
-    let (sess, created) = state.store.open_or_create_session(
-        Some(&session_id),
+    let (mut sess, mut created) = state.store.open_or_create_session(
+        Some(&base_session_id),
         &cfg.owner_user_id,
         &cfg.profile_id,
         &workspace_root,
-        None,
+        team_ws_id.as_deref(),
         Some(&session_title),
     )?;
+    if !created
+        && (sess.owner_user_id != cfg.owner_user_id
+            || !same_workspace_path(&sess.workspace_root, &workspace_root)
+            || sess.team_workspace_id != team_ws_id)
+    {
+        // Channel workspace or team-workspace scope changed since the original session was
+        // created (e.g. legacy default workspace or revoked team workspace). Never reuse the
+        // stale session or broadcast new turns under the old `team_workspace_id`.
+        let scoped_session_id = workspace_scoped_im_session_id(
+            &base_session_id,
+            &workspace_root,
+            team_ws_id.as_deref(),
+        );
+        let opened = state.store.open_or_create_session(
+            Some(&scoped_session_id),
+            &cfg.owner_user_id,
+            &cfg.profile_id,
+            &workspace_root,
+            team_ws_id.as_deref(),
+            Some(&session_title),
+        )?;
+        sess = opened.0;
+        created = opened.1;
+    }
+    if sess.owner_user_id != cfg.owner_user_id
+        || !same_workspace_path(&sess.workspace_root, &workspace_root)
+        || sess.team_workspace_id != team_ws_id
+    {
+        let reason = "IM session ownership or workspace scope mismatch";
+        state.im.store.record_error(&cfg.id, reason.to_string());
+        bail!("{reason}");
+    }
     if created && sess.permission_profile != cfg.permission_profile {
         let _ = state
             .store
@@ -410,7 +472,8 @@ pub async fn dispatch_inbound_message(
     let mut delivered_outbound = false;
     let mut outbound_error = None;
     if send_outbound && !reply.trim().is_empty() {
-        match send_platform_reply(&cfg, &msg, &reply).await {
+        let allow_private = crate::mcp::allow_private_urls(state.config.solo_mode);
+        match send_platform_reply(&cfg, &msg, &reply, allow_private).await {
             Ok(()) => {
                 delivered_outbound = true;
                 state.im.store.record_replied(&cfg.id);
@@ -677,10 +740,68 @@ async fn execute_im_turn(
     Ok(final_text.unwrap_or(acc))
 }
 
-fn build_http_client() -> Result<reqwest::Client> {
-    Ok(reqwest::Client::builder()
-        .timeout(OUTBOUND_TIMEOUT)
-        .build()?)
+fn same_workspace_path(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
+fn workspace_scoped_im_session_id(
+    base_session_id: &str,
+    workspace_root: &str,
+    team_workspace_id: Option<&str>,
+) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(workspace_root.as_bytes());
+    hasher.update([0u8]);
+    if let Some(tws) = team_workspace_id {
+        hasher.update(tws.as_bytes());
+    }
+    let hex = super::crypto::hex_lower(&hasher.finalize());
+    format!("{base_session_id}-{}", &hex[..10])
+}
+
+fn is_safe_path_segment(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
+fn is_safe_telegram_token(s: &str) -> bool {
+    !s.is_empty()
+        && !s
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || matches!(b, b'/' | b'\\' | b'?' | b'#'))
+}
+
+async fn build_safe_im_client(
+    raw_base: &str,
+    allow_private: bool,
+    timeout: Duration,
+) -> Result<(reqwest::Client, String)> {
+    let validated = super::validate_im_api_base_url(raw_base, allow_private)
+        .map_err(|e| eyre!("invalid IM api_base_url: {e}"))?;
+    let (client, canonical) = octos_harness::net_guard::build_pinned_http_client(
+        &validated,
+        allow_private,
+        timeout.min(Duration::from_secs(15)),
+        None,
+        Some(timeout),
+    )
+    .await
+    .map_err(|e| eyre!("IM outbound request blocked: {e}"))?;
+    Ok((client, canonical.trim_end_matches('/').to_string()))
+}
+
+async fn read_json_bounded(resp: reqwest::Response) -> Result<Value> {
+    let bytes = crate::mcp::read_bounded_response_bytes(resp, MAX_IM_HTTP_RESPONSE_BYTES).await?;
+    Ok(serde_json::from_slice(&bytes)?)
 }
 
 fn url_with_query(base: &str, params: &[(&str, &str)]) -> Result<String> {
@@ -719,17 +840,6 @@ fn chunk_text(text: &str, max_chars: usize) -> Vec<String> {
         chunks.push(current);
     }
     chunks
-}
-
-fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
-    if s.len() <= max_bytes {
-        return s;
-    }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    &s[..end]
 }
 
 /// Parse an inbound Telegram Update JSON object into a normalized message.
@@ -805,12 +915,13 @@ pub async fn send_platform_reply(
     cfg: &ImChannelConfig,
     inbound: &InboundImMessage,
     reply: &str,
+    allow_private: bool,
 ) -> Result<()> {
     match cfg.provider {
-        ImProvider::Feishu => send_feishu_reply(cfg, inbound, reply).await,
-        ImProvider::Slack => send_slack_reply(cfg, inbound, reply).await,
-        ImProvider::Telegram => send_telegram_reply(cfg, inbound, reply).await,
-        ImProvider::Wecom => send_wecom_reply(cfg, inbound, reply).await,
+        ImProvider::Feishu => send_feishu_reply(cfg, inbound, reply, allow_private).await,
+        ImProvider::Slack => send_slack_reply(cfg, inbound, reply, allow_private).await,
+        ImProvider::Telegram => send_telegram_reply(cfg, inbound, reply, allow_private).await,
+        ImProvider::Wecom => send_wecom_reply(cfg, inbound, reply, allow_private).await,
     }
 }
 
@@ -818,6 +929,7 @@ async fn send_feishu_reply(
     cfg: &ImChannelConfig,
     inbound: &InboundImMessage,
     reply: &str,
+    allow_private: bool,
 ) -> Result<()> {
     let app_id = cfg
         .credentials
@@ -831,41 +943,51 @@ async fn send_feishu_reply(
         .as_deref()
         .filter(|s| !s.is_empty())
         .ok_or_else(|| eyre!("Feishu `app_secret` is not configured"))?;
-    let base = cfg
+    let raw_base = cfg
         .credentials
         .api_base_url
         .as_deref()
         .map(|s| s.trim_end_matches('/'))
         .filter(|s| !s.is_empty())
         .unwrap_or("https://open.feishu.cn");
-    let client = build_http_client()?;
+    let (client, base) = build_safe_im_client(raw_base, allow_private, OUTBOUND_TIMEOUT).await?;
 
-    let token_resp: Value = client
+    let token_http = client
         .post(format!(
             "{base}/open-apis/auth/v3/tenant_access_token/internal"
         ))
         .json(&json!({ "app_id": app_id, "app_secret": app_secret }))
         .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await?;
+        .await
+        .map_err(|e| eyre!("Feishu auth request failed: {}", e.without_url()))?;
+    let token_status = token_http.status();
+    if !token_status.is_success() {
+        bail!("Feishu auth failed (HTTP {token_status})");
+    }
+    let token_resp = read_json_bounded(token_http).await?;
     let token = token_resp
         .get("tenant_access_token")
         .and_then(Value::as_str)
-        .ok_or_else(|| eyre!("Feishu auth response missing tenant_access_token: {token_resp}"))?;
+        .ok_or_else(|| {
+            let code = token_resp.get("code").and_then(Value::as_i64);
+            eyre!("Feishu auth response missing tenant_access_token (code={code:?})")
+        })?;
 
     for (idx, part) in chunk_text(reply, 3600).into_iter().enumerate() {
         let content_json = serde_json::to_string(&json!({ "text": part }))?;
         let resp = if idx == 0
-            && let Some(mid) = inbound.reply_to_message_id.as_deref()
+            && let Some(mid) = inbound
+                .reply_to_message_id
+                .as_deref()
+                .filter(|m| is_safe_path_segment(m))
         {
             client
                 .post(format!("{base}/open-apis/im/v1/messages/{mid}/reply"))
                 .bearer_auth(token)
                 .json(&json!({ "msg_type": "text", "content": content_json }))
                 .send()
-                .await?
+                .await
+                .map_err(|e| eyre!("Feishu reply request failed: {}", e.without_url()))?
         } else {
             let url = url_with_query(
                 &format!("{base}/open-apis/im/v1/messages"),
@@ -880,12 +1002,16 @@ async fn send_feishu_reply(
                     "content": content_json,
                 }))
                 .send()
-                .await?
+                .await
+                .map_err(|e| eyre!("Feishu reply request failed: {}", e.without_url()))?
         };
         let status = resp.status();
-        let val: Value = resp.json().await.unwrap_or_default();
-        if !status.is_success() || val.get("code").and_then(Value::as_i64).unwrap_or(0) != 0 {
-            bail!("Feishu reply failed (HTTP {status}): {val}");
+        let val = read_json_bounded(resp)
+            .await
+            .map_err(|_| eyre!("Feishu reply failed with invalid response (HTTP {status})"))?;
+        let code = val.get("code").and_then(Value::as_i64);
+        if !status.is_success() || code != Some(0) {
+            bail!("Feishu reply failed (HTTP {status}, code={code:?})");
         }
     }
     Ok(())
@@ -895,6 +1021,7 @@ async fn send_slack_reply(
     cfg: &ImChannelConfig,
     inbound: &InboundImMessage,
     reply: &str,
+    allow_private: bool,
 ) -> Result<()> {
     let bot_token = cfg
         .credentials
@@ -902,14 +1029,14 @@ async fn send_slack_reply(
         .as_deref()
         .filter(|s| !s.is_empty())
         .ok_or_else(|| eyre!("Slack `bot_token` is not configured"))?;
-    let base = cfg
+    let raw_base = cfg
         .credentials
         .api_base_url
         .as_deref()
         .map(|s| s.trim_end_matches('/'))
         .filter(|s| !s.is_empty())
         .unwrap_or("https://slack.com/api");
-    let client = build_http_client()?;
+    let (client, base) = build_safe_im_client(raw_base, allow_private, OUTBOUND_TIMEOUT).await?;
 
     for part in chunk_text(reply, 3600) {
         let mut payload = json!({
@@ -928,11 +1055,12 @@ async fn send_slack_reply(
             .bearer_auth(bot_token)
             .json(&payload)
             .send()
-            .await?;
+            .await
+            .map_err(|e| eyre!("Slack chat.postMessage request failed: {}", e.without_url()))?;
         let status = resp.status();
-        let val: Value = resp.json().await.unwrap_or_default();
+        let val = read_json_bounded(resp).await.unwrap_or_default();
         if !status.is_success() || val.get("ok").and_then(Value::as_bool) != Some(true) {
-            bail!("Slack chat.postMessage failed (HTTP {status}): {val}");
+            bail!("Slack chat.postMessage failed (HTTP {status})");
         }
     }
     Ok(())
@@ -942,15 +1070,17 @@ async fn send_telegram_reply(
     cfg: &ImChannelConfig,
     inbound: &InboundImMessage,
     reply: &str,
+    allow_private: bool,
 ) -> Result<()> {
     let bot_token = cfg
         .credentials
         .bot_token
         .as_deref()
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| eyre!("Telegram `bot_token` is not configured"))?;
-    let base = telegram_api_base(cfg);
-    let client = build_http_client()?;
+        .map(str::trim)
+        .filter(|s| is_safe_telegram_token(s))
+        .ok_or_else(|| eyre!("Telegram `bot_token` is not configured or invalid"))?;
+    let raw_base = telegram_api_base(cfg);
+    let (client, base) = build_safe_im_client(&raw_base, allow_private, OUTBOUND_TIMEOUT).await?;
 
     for (idx, part) in chunk_text(reply, 3900).into_iter().enumerate() {
         let mut payload = json!({
@@ -969,11 +1099,13 @@ async fn send_telegram_reply(
             .post(format!("{base}/bot{bot_token}/sendMessage"))
             .json(&payload)
             .send()
-            .await?;
+            .await
+            .map_err(|e| eyre!("Telegram sendMessage request failed: {}", e.without_url()))?;
         let status = resp.status();
-        let val: Value = resp.json().await.unwrap_or_default();
+        let val = read_json_bounded(resp).await.unwrap_or_default();
         if !status.is_success() || val.get("ok").and_then(Value::as_bool) != Some(true) {
-            bail!("Telegram sendMessage failed (HTTP {status}): {val}");
+            let err_code = val.get("error_code").and_then(Value::as_i64);
+            bail!("Telegram sendMessage failed (HTTP {status}, error_code={err_code:?})");
         }
     }
     Ok(())
@@ -983,6 +1115,7 @@ async fn send_wecom_reply(
     cfg: &ImChannelConfig,
     inbound: &InboundImMessage,
     reply: &str,
+    allow_private: bool,
 ) -> Result<()> {
     let corp_id = cfg
         .credentials
@@ -1002,30 +1135,36 @@ async fn send_wecom_reply(
         .as_deref()
         .and_then(|s| s.trim().parse::<i64>().ok())
         .ok_or_else(|| eyre!("WeCom numeric `agent_id` is not configured"))?;
-    let base = cfg
+    let raw_base = cfg
         .credentials
         .api_base_url
         .as_deref()
         .map(|s| s.trim_end_matches('/'))
         .filter(|s| !s.is_empty())
         .unwrap_or("https://qyapi.weixin.qq.com");
-    let client = build_http_client()?;
+    let (client, base) = build_safe_im_client(raw_base, allow_private, OUTBOUND_TIMEOUT).await?;
 
     let token_url = url_with_query(
         &format!("{base}/cgi-bin/gettoken"),
         &[("corpid", corp_id), ("corpsecret", corp_secret)],
     )?;
-    let token_resp: Value = client
+    let token_http = client
         .get(&token_url)
         .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await?;
+        .await
+        .map_err(|e| eyre!("WeCom gettoken request failed: {}", e.without_url()))?;
+    let token_status = token_http.status();
+    if !token_status.is_success() {
+        bail!("WeCom gettoken failed (HTTP {token_status})");
+    }
+    let token_resp = read_json_bounded(token_http).await?;
     let token = token_resp
         .get("access_token")
         .and_then(Value::as_str)
-        .ok_or_else(|| eyre!("WeCom gettoken failed: {token_resp}"))?;
+        .ok_or_else(|| {
+            let errcode = token_resp.get("errcode").and_then(Value::as_i64);
+            eyre!("WeCom gettoken failed (errcode={errcode:?})")
+        })?;
 
     let send_url = url_with_query(
         &format!("{base}/cgi-bin/message/send"),
@@ -1041,11 +1180,15 @@ async fn send_wecom_reply(
                 "text": { "content": part },
             }))
             .send()
-            .await?;
+            .await
+            .map_err(|e| eyre!("WeCom message/send request failed: {}", e.without_url()))?;
         let status = resp.status();
-        let val: Value = resp.json().await.unwrap_or_default();
-        if !status.is_success() || val.get("errcode").and_then(Value::as_i64).unwrap_or(0) != 0 {
-            bail!("WeCom message/send failed (HTTP {status}): {val}");
+        let val = read_json_bounded(resp).await.map_err(|_| {
+            eyre!("WeCom message/send failed with invalid response (HTTP {status})")
+        })?;
+        let errcode = val.get("errcode").and_then(Value::as_i64);
+        if !status.is_success() || errcode != Some(0) {
+            bail!("WeCom message/send failed (HTTP {status}, errcode={errcode:?})");
         }
     }
     Ok(())

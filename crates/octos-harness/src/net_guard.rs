@@ -86,32 +86,41 @@ pub fn validate_and_canonicalize_url_host(
     let Some(host_str) = parsed.host_str().map(ToOwned::to_owned) else {
         return Err("URL must include a host".into());
     };
-    if host_str.is_empty() || host_str.contains('%') {
+    if host_str.is_empty()
+        || host_str.contains('%')
+        || host_str.starts_with('.')
+        || host_str.contains("..")
+    {
         return Err("URL has an invalid host".into());
     }
     if allow_private {
         return Ok(());
     }
     let normalized = host_str.trim_end_matches('.').to_ascii_lowercase();
-    if is_disallowed_hostname(&normalized) {
+    if host_str != normalized {
+        parsed
+            .set_host(Some(&normalized))
+            .map_err(|e| format!("failed to canonicalize host `{host_str}`: {e}"))?;
+    }
+    // Re-validate the canonicalized host AFTER `set_host` so WHATWG IPv4 normalizations
+    // (e.g. decimal/hex/octal/shorthand forms or trailing-dot variants) can never slip past
+    // literal IP or hostname checks.
+    let Some(final_host) = parsed.host_str().map(str::to_ascii_lowercase) else {
+        return Err("URL must include a host".into());
+    };
+    if is_disallowed_hostname(&final_host) {
         return Err(
             "outbound requests to localhost or internal hostnames are not allowed (set OCTOS_ALLOW_PRIVATE_URLS=1 to allow)"
                 .into(),
         );
     }
-    let ip_candidate = normalized.trim_start_matches('[').trim_end_matches(']');
-    if let Ok(ip) = ip_candidate.parse::<IpAddr>() {
-        if is_disallowed_ip(ip) {
-            return Err(format!(
-                "outbound requests to disallowed IP address {ip} (loopback, private, or link-local) are not allowed (set OCTOS_ALLOW_PRIVATE_URLS=1 to allow)"
-            ));
-        }
-        return Ok(());
-    }
-    if host_str != normalized {
-        parsed
-            .set_host(Some(&normalized))
-            .map_err(|e| format!("failed to canonicalize host `{host_str}`: {e}"))?;
+    let ip_candidate = final_host.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = ip_candidate.parse::<IpAddr>()
+        && is_disallowed_ip(ip)
+    {
+        return Err(format!(
+            "outbound requests to disallowed IP address {ip} (loopback, private, or link-local) are not allowed (set OCTOS_ALLOW_PRIVATE_URLS=1 to allow)"
+        ));
     }
     Ok(())
 }
@@ -304,5 +313,27 @@ mod tests {
         let resp = client.get(&canonical).send().await.unwrap();
         assert_eq!(resp.status(), reqwest::StatusCode::FOUND);
         srv.await.unwrap();
+    }
+
+    #[test]
+    fn validate_http_url_static_blocks_multi_dot_and_obfuscated_private_ips() {
+        for bad in [
+            "http://127.1../",
+            "http://2852039166../",
+            "http://169.254.43518../",
+            "http://0x7f000001../",
+            "http://0177.0.0.1../",
+            "http://127.0.0.1./",
+            "http://2852039166/",
+            "http://[::ffff:127.0.0.1]/",
+            "http://.localhost/",
+            "http://localhost../",
+        ] {
+            assert!(
+                validate_http_url_static(bad, false).is_err(),
+                "expected SSRF guard to reject `{bad}`"
+            );
+        }
+        assert!(validate_http_url_static("https://open.feishu.cn/api", false).is_ok());
     }
 }

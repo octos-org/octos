@@ -121,7 +121,7 @@ pub struct AgentConfig {
     /// isolating `exec_command` inside per-tenant Kiri/Docker/Kata/gVisor containers.
     pub container_sandbox: Option<crate::container::ContainerSandboxConfig>,
     /// Optional command-prefix execution policy (`allow_prefixes` / `deny_prefixes`).
-    /// Also merged automatically with `<workspace>/.octos/exec_policy.json`.
+    /// `<workspace>/.octos/exec_policy.json` is automatically merged for `deny_prefixes` only.
     pub exec_policy: crate::exec_policy::ExecPolicyRules,
     /// Maximum consecutive read-only exploration steps before graceful wrap-up.
     /// Resets automatically whenever a mutating tool succeeds or new user input arrives.

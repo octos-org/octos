@@ -31,8 +31,19 @@ const MAX_INLINE_IMAGES_PER_TURN: usize = 8;
 
 struct CachedSession {
     session: Arc<AsyncMutex<SessionState>>,
+    workspace_root: PathBuf,
     profile_id: Option<String>,
     last_used: u64,
+}
+
+fn workspaces_match(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
 }
 
 struct SessionState {
@@ -262,13 +273,18 @@ impl HarnessTurnBackend {
         profile_id: Option<&str>,
     ) -> Result<Arc<AsyncMutex<SessionState>>> {
         let mut evicted = Vec::new();
+        let ws = PathBuf::from(workspace_root);
         let arc = {
             let mut pool = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(existing) = pool.get_mut(session_id) {
-                existing.last_used = self.next_session_tick();
-                return Ok(existing.session.clone());
+                if workspaces_match(&existing.workspace_root, &ws) {
+                    existing.last_used = self.next_session_tick();
+                    return Ok(existing.session.clone());
+                }
+                if let Some(stale) = pool.remove(session_id) {
+                    evicted.push((session_id.to_string(), stale.session));
+                }
             }
-            let ws = PathBuf::from(workspace_root);
             let converted = convert_history(history);
             let session = HarnessSession::new(&ws)?
                 .with_read_roots(skill_read_roots(&ws, self.data_dir.as_deref()))
@@ -299,6 +315,7 @@ impl HarnessTurnBackend {
                 session_id.to_string(),
                 CachedSession {
                     session: arc.clone(),
+                    workspace_root: ws,
                     profile_id: profile_id.map(str::to_owned),
                     last_used: self.next_session_tick(),
                 },

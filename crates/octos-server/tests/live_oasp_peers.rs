@@ -484,8 +484,9 @@ async fn b1_live_session_tree_and_checkpoint_restore() {
 /// Live 16×910B1 native OASP test verifying:
 /// 1. Reusable `.octos/commands/*.md` discovery (`command/list`), preview (`command/expand`),
 ///    and automatic server-side `/cmd` expansion in `turn/start`.
-/// 2. `.octos/exec-policy.toml` prefix allow rules auto-allowing safe commands under
-///    `PermissionProfile::Workspace` without blocking for approval.
+/// 2. Trusted `<data_dir>/exec_policy.json` prefix allow rules auto-allowing safe commands under
+///    `PermissionProfile::Workspace` without blocking for approval (while `<workspace>/.octos/exec_policy.json`
+///    contributes `deny_prefixes` only).
 #[tokio::test]
 #[ignore = "live 16x910B1 native OASP test"]
 async fn b1_live_prompt_commands_and_exec_policy_scope() {
@@ -503,8 +504,13 @@ Read `$1` using `read_file`, then run `echo B1_POLICY_OK` using `exec_command`, 
     )
     .unwrap();
     std::fs::write(
+        data_dir.join("exec_policy.json"),
+        r#"{"allow_prefixes": ["echo"]}"#,
+    )
+    .unwrap();
+    std::fs::write(
         ws.join(".octos/exec_policy.json"),
-        r#"{"allow_prefixes": ["echo"], "deny_prefixes": ["rm"]}"#,
+        r#"{"deny_prefixes": ["rm"]}"#,
     )
     .unwrap();
 

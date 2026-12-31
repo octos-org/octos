@@ -108,6 +108,17 @@ impl Store {
         &self.data_dir
     }
 
+    /// Encrypt a secret at rest using the store's AES-256-GCM master key.
+    pub fn encrypt_secret(&self, plaintext: &str) -> Result<String> {
+        self.master_key.encrypt(plaintext)
+    }
+
+    /// Decrypt an `enc:v1:` secret stored with the store's master key (passing legacy
+    /// unencrypted plaintext values through unchanged).
+    pub fn decrypt_secret(&self, stored: &str) -> Result<String> {
+        self.master_key.decrypt_if_encrypted(stored)
+    }
+
     pub fn sessions_dir(&self) -> PathBuf {
         self.data_dir.join("sessions")
     }
