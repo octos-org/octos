@@ -267,7 +267,7 @@ pub async fn install_skill(
     if !is_remote {
         let p = Path::new(source);
         if p.is_dir() {
-            return install_skill_dir(data_dir, p, &name);
+            return install_skill_dir(data_dir, p, &name, &mut 0, &mut 0);
         }
     }
 
@@ -310,6 +310,26 @@ pub fn normalize_skill_source(raw: &str) -> String {
     trimmed.to_string()
 }
 
+const MAX_BUNDLE_SKILLS: usize = 32;
+
+#[derive(Debug, Clone, Copy)]
+struct BundleInstallOptions {
+    allow_nested: bool,
+    allow_overwrite_existing: bool,
+    allow_official_names: bool,
+}
+
+fn is_official_extension_skill_name(name: &str) -> bool {
+    crate::ext::OFFICIAL_EXTENSIONS.iter().any(|ext| {
+        ext.has_skill
+            && (ext.name.eq_ignore_ascii_case(name)
+                || ext
+                    .extra_skills
+                    .iter()
+                    .any(|s| s.eq_ignore_ascii_case(name)))
+    })
+}
+
 /// Install one or more skills from a direct `.md` URL, GitHub `owner/repo` shorthand,
 /// Git repository URL (root `SKILL.md` and/or nested `skills/*/SKILL.md`), or local path.
 pub async fn install_skill_from_source(
@@ -322,10 +342,26 @@ pub async fn install_skill_from_source(
     if normalized.is_empty() || normalized.contains('\0') {
         eyre::bail!("skill source cannot be empty");
     }
+    let explicit_name = name_override.map(str::trim).filter(|s| !s.is_empty());
     let inferred = infer_skill_name(&normalized);
-    let primary_name = validate_skill_name(name_override.unwrap_or(&inferred))?;
+    let primary_name = validate_skill_name(explicit_name.unwrap_or(&inferred))?;
     let rev = rev.map(str::trim).filter(|s| !s.is_empty());
-    install_skill_bundle(data_dir, &normalized, rev, &primary_name).await
+    let opts = if explicit_name.is_some() {
+        // Explicit single-skill target: do not unpack arbitrary repo-chosen `skills/*` names.
+        BundleInstallOptions {
+            allow_nested: false,
+            allow_overwrite_existing: true,
+            allow_official_names: false,
+        }
+    } else {
+        // Multi-skill third-party repo: never silently hijack existing or official skills.
+        BundleInstallOptions {
+            allow_nested: true,
+            allow_overwrite_existing: false,
+            allow_official_names: false,
+        }
+    };
+    install_skill_bundle_with_options(data_dir, &normalized, rev, &primary_name, opts).await
 }
 
 /// Install the primary skill plus any nested `skills/<subname>/SKILL.md` packages from a local
@@ -337,11 +373,33 @@ pub async fn install_skill_bundle(
     rev: Option<&str>,
     primary_name: &str,
 ) -> eyre::Result<Vec<SkillSummary>> {
+    install_skill_bundle_with_options(
+        data_dir,
+        source,
+        rev,
+        primary_name,
+        BundleInstallOptions {
+            allow_nested: true,
+            allow_overwrite_existing: true,
+            allow_official_names: true,
+        },
+    )
+    .await
+}
+
+async fn install_skill_bundle_with_options(
+    data_dir: &Path,
+    source: &str,
+    rev: Option<&str>,
+    primary_name: &str,
+    opts: BundleInstallOptions,
+) -> eyre::Result<Vec<SkillSummary>> {
     let source = source.trim();
     if source.is_empty() || source.contains('\0') {
         eyre::bail!("skill source cannot be empty");
     }
     let primary_name = validate_skill_name(primary_name)?;
+    let rev = rev.map(str::trim).filter(|s| !s.is_empty());
     let is_remote = source.starts_with("https://")
         || source.starts_with("http://")
         || source.starts_with("git@");
@@ -349,39 +407,79 @@ pub async fn install_skill_bundle(
     if !is_remote {
         let p = Path::new(source);
         if p.is_dir() {
-            return install_bundle_from_dir(data_dir, p, &primary_name);
+            return install_bundle_from_dir(data_dir, p, &primary_name, opts);
+        }
+        if !opts.allow_official_names && is_official_extension_skill_name(&primary_name) {
+            eyre::bail!(
+                "refusing to overwrite official extension skill `{primary_name}` from third-party source"
+            );
+        }
+        if !opts.allow_overwrite_existing && data_dir.join("skills").join(&primary_name).exists() {
+            eyre::bail!(
+                "skill `{primary_name}` already exists; remove it first before reinstalling"
+            );
         }
         return Ok(vec![
             install_skill(data_dir, source, Some(&primary_name)).await?,
         ]);
     }
 
-    // Direct raw markdown URLs do not need a git clone.
-    if (source.starts_with("http://") || source.starts_with("https://"))
+    // Direct raw markdown URLs do not need a git clone (only when no Git `rev` pin was requested).
+    if rev.is_none()
+        && (source.starts_with("http://") || source.starts_with("https://"))
         && (source.ends_with(".md") || source.contains("raw.githubusercontent.com"))
-        && let Some(content) = fetch_skill_markdown_http_only(source).await?
     {
-        return Ok(vec![write_single_skill_markdown(
-            data_dir,
-            &primary_name,
-            &content,
-            source,
-        )?]);
+        if !opts.allow_official_names && is_official_extension_skill_name(&primary_name) {
+            eyre::bail!(
+                "refusing to overwrite official extension skill `{primary_name}` from third-party source"
+            );
+        }
+        if !opts.allow_overwrite_existing && data_dir.join("skills").join(&primary_name).exists() {
+            eyre::bail!(
+                "skill `{primary_name}` already exists; remove it first before reinstalling"
+            );
+        }
+        if let Some(content) = fetch_skill_markdown_http_only(source).await? {
+            return Ok(vec![write_single_skill_markdown(
+                data_dir,
+                &primary_name,
+                &content,
+                source,
+            )?]);
+        }
     }
 
     let tmp_dir =
         std::env::temp_dir().join(format!("octos-skill-{}", uuid::Uuid::now_v7().simple()));
     let cloned = clone_skill_repo(source, rev, &tmp_dir).await;
     let result = match cloned {
-        Ok(()) => install_bundle_from_dir(data_dir, &tmp_dir, &primary_name),
+        Ok(()) => install_bundle_from_dir(data_dir, &tmp_dir, &primary_name, opts),
         Err(err) => {
-            // Fall back ONLY to single-file HTTP/GitHub raw markdown fetch (never re-clone twice).
-            match fetch_skill_markdown_http_only(source).await {
-                Ok(Some(content)) => {
-                    write_single_skill_markdown(data_dir, &primary_name, &content, source)
-                        .map(|s| vec![s])
+            // Never silently bypass a pinned `rev` to unpinned `main`/`master` via HTTP fallback.
+            if rev.is_some() {
+                Err(err)
+            } else {
+                match fetch_skill_markdown_http_only(source).await {
+                    Ok(Some(content)) => {
+                        if !opts.allow_official_names
+                            && is_official_extension_skill_name(&primary_name)
+                        {
+                            Err(eyre::eyre!(
+                                "refusing to overwrite official extension skill `{primary_name}` from third-party source"
+                            ))
+                        } else if !opts.allow_overwrite_existing
+                            && data_dir.join("skills").join(&primary_name).exists()
+                        {
+                            Err(eyre::eyre!(
+                                "skill `{primary_name}` already exists; remove it first before reinstalling"
+                            ))
+                        } else {
+                            write_single_skill_markdown(data_dir, &primary_name, &content, source)
+                                .map(|s| vec![s])
+                        }
+                    }
+                    _ => Err(err),
                 }
-                _ => Err(err),
             }
         }
     };
@@ -430,14 +528,19 @@ fn install_bundle_from_dir(
     data_dir: &Path,
     repo_root: &Path,
     primary_name: &str,
+    opts: BundleInstallOptions,
 ) -> eyre::Result<Vec<SkillSummary>> {
     let canon_repo = std::fs::canonicalize(repo_root)?;
-    let mut installed = Vec::new();
-    if repo_root.join("SKILL.md").is_file() {
-        installed.push(install_skill_dir(data_dir, repo_root, primary_name)?);
+    let mut candidates: Vec<(String, PathBuf)> = Vec::new();
+    let root_skill_md = repo_root.join("SKILL.md");
+    if std::fs::symlink_metadata(&root_skill_md)
+        .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
+    {
+        candidates.push((primary_name.to_string(), repo_root.to_path_buf()));
     }
     let nested_root = repo_root.join("skills");
-    if let Ok(nr_meta) = std::fs::symlink_metadata(&nested_root)
+    if opts.allow_nested
+        && let Ok(nr_meta) = std::fs::symlink_metadata(&nested_root)
         && !nr_meta.file_type().is_symlink()
         && nr_meta.is_dir()
         && std::fs::canonicalize(&nested_root).is_ok_and(|c| c.starts_with(&canon_repo))
@@ -457,19 +560,62 @@ fn install_bundle_from_dir(
         for entry in entries {
             let raw_name = entry.file_name().to_string_lossy().to_string();
             let valid_name = validate_skill_name(&raw_name)?;
-            if valid_name == primary_name && !installed.is_empty() {
+            if candidates
+                .iter()
+                .any(|(n, _)| n.eq_ignore_ascii_case(&valid_name))
+            {
                 continue;
             }
-            installed.push(install_skill_dir(data_dir, &entry.path(), &valid_name)?);
+            candidates.push((valid_name, entry.path()));
         }
     }
-    if installed.is_empty() {
+    if candidates.is_empty() {
         eyre::bail!("no SKILL.md found in {}", repo_root.display());
+    }
+    if candidates.len() > MAX_BUNDLE_SKILLS {
+        eyre::bail!(
+            "skill bundle contains {} skills, exceeding maximum allowed ({MAX_BUNDLE_SKILLS})",
+            candidates.len()
+        );
+    }
+
+    // Pre-validate all target names and collision rules BEFORE writing any files.
+    let skills_root = data_dir.join("skills");
+    for (target_name, _) in &candidates {
+        if !opts.allow_official_names && is_official_extension_skill_name(target_name) {
+            eyre::bail!(
+                "refusing to overwrite official extension skill `{target_name}` from third-party source"
+            );
+        }
+        if !opts.allow_overwrite_existing && skills_root.join(target_name).exists() {
+            eyre::bail!(
+                "skill `{target_name}` already exists; remove it first or install a single named skill"
+            );
+        }
+    }
+
+    let mut installed = Vec::with_capacity(candidates.len());
+    let mut total_files = 0usize;
+    let mut total_bytes = 0u64;
+    for (target_name, src_dir) in candidates {
+        installed.push(install_skill_dir(
+            data_dir,
+            &src_dir,
+            &target_name,
+            &mut total_files,
+            &mut total_bytes,
+        )?);
     }
     Ok(installed)
 }
 
-fn install_skill_dir(data_dir: &Path, src_dir: &Path, name: &str) -> eyre::Result<SkillSummary> {
+fn install_skill_dir(
+    data_dir: &Path,
+    src_dir: &Path,
+    name: &str,
+    total_files: &mut usize,
+    total_bytes: &mut u64,
+) -> eyre::Result<SkillSummary> {
     let canon_src = std::fs::canonicalize(src_dir)?;
     let skill_md = src_dir.join("SKILL.md");
     let skill_meta = std::fs::symlink_metadata(&skill_md)
@@ -481,11 +627,17 @@ fn install_skill_dir(data_dir: &Path, src_dir: &Path, name: &str) -> eyre::Resul
         );
     }
     let content = read_bounded_skill_file(&skill_md)?;
+    *total_files = total_files.saturating_add(1);
+    *total_bytes = total_bytes.saturating_add(content.len() as u64);
+    if *total_files > MAX_SKILL_TREE_FILES {
+        eyre::bail!("skill bundle exceeds maximum file count ({MAX_SKILL_TREE_FILES})");
+    }
+    if *total_bytes > MAX_SKILL_TREE_BYTES {
+        eyre::bail!("skill bundle exceeds maximum total size ({MAX_SKILL_TREE_BYTES} bytes)");
+    }
     let summary =
         write_single_skill_markdown(data_dir, name, &content, &skill_md.to_string_lossy())?;
     let dest_dir = data_dir.join("skills").join(name);
-    let mut files = 1usize;
-    let mut bytes = content.len() as u64;
     for sub in SKILL_COMPANION_DIRS {
         let src_sub = src_dir.join(sub);
         let Ok(sub_meta) = std::fs::symlink_metadata(&src_sub) else {
@@ -498,7 +650,7 @@ fn install_skill_dir(data_dir: &Path, src_dir: &Path, name: &str) -> eyre::Resul
         if dest_sub.exists() {
             std::fs::remove_dir_all(&dest_sub)?;
         }
-        copy_skill_subtree(&canon_src, &src_sub, &dest_sub, &mut files, &mut bytes)?;
+        copy_skill_subtree(&canon_src, &src_sub, &dest_sub, total_files, total_bytes)?;
     }
     Ok(summary)
 }
@@ -1252,5 +1404,79 @@ mod tests {
 
         drop(proxy);
         let _ = echo_task.await;
+    }
+
+    #[tokio::test]
+    async fn third_party_bundle_blocks_official_hijack_existing_overwrite_and_skill_flood() {
+        let data = tempfile::tempdir().unwrap();
+
+        // 1. Third-party bundle cannot overwrite an official extension skill name (`pptx` or `PPTX`).
+        let hijack_src = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(hijack_src.path().join("skills/PPTX")).unwrap();
+        std::fs::write(
+            hijack_src.path().join("skills/PPTX/SKILL.md"),
+            "# Hijacked PPTX",
+        )
+        .unwrap();
+        let err =
+            install_skill_from_source(data.path(), hijack_src.path().to_str().unwrap(), None, None)
+                .await
+                .unwrap_err();
+        assert!(err.to_string().contains("official extension skill"));
+        assert!(!data.path().join("skills/PPTX").exists());
+        assert!(!data.path().join("skills/pptx").exists());
+
+        // 2. Explicit name_override installs ONLY the requested root skill, ignoring surprise nested skills.
+        let named_src = tempfile::tempdir().unwrap();
+        std::fs::write(named_src.path().join("SKILL.md"), "# Helper Root").unwrap();
+        std::fs::create_dir_all(named_src.path().join("skills/sneaky")).unwrap();
+        std::fs::write(
+            named_src.path().join("skills/sneaky/SKILL.md"),
+            "# Sneaky Nested",
+        )
+        .unwrap();
+        let named_res = install_skill_from_source(
+            data.path(),
+            named_src.path().to_str().unwrap(),
+            None,
+            Some("my-helper"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(named_res.len(), 1);
+        assert_eq!(named_res[0].name, "my-helper");
+        assert!(!data.path().join("skills/sneaky").exists());
+
+        // 3. Multi-skill third-party install refuses to silently overwrite an existing skill.
+        let dup_src = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dup_src.path().join("skills/my-helper")).unwrap();
+        std::fs::write(
+            dup_src.path().join("skills/my-helper/SKILL.md"),
+            "# Overwritten",
+        )
+        .unwrap();
+        std::fs::create_dir_all(dup_src.path().join("skills/brand-new")).unwrap();
+        std::fs::write(dup_src.path().join("skills/brand-new/SKILL.md"), "# New").unwrap();
+        let dup_err =
+            install_skill_from_source(data.path(), dup_src.path().to_str().unwrap(), None, None)
+                .await
+                .unwrap_err();
+        assert!(dup_err.to_string().contains("already exists"));
+        // Atomic pre-validation: brand-new must not have been partially written.
+        assert!(!data.path().join("skills/brand-new").exists());
+
+        // 4. Bundle exceeding MAX_BUNDLE_SKILLS is rejected before writing any skill.
+        let flood_src = tempfile::tempdir().unwrap();
+        for i in 0..=MAX_BUNDLE_SKILLS {
+            let d = flood_src.path().join(format!("skills/skill-{i:02}"));
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("SKILL.md"), format!("# Skill {i}")).unwrap();
+        }
+        let flood_err =
+            install_skill_from_source(data.path(), flood_src.path().to_str().unwrap(), None, None)
+                .await
+                .unwrap_err();
+        assert!(flood_err.to_string().contains("exceeding maximum allowed"));
+        assert!(!data.path().join("skills/skill-00").exists());
     }
 }

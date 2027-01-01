@@ -609,6 +609,19 @@ impl Store {
         raw_rows.into_iter().map(|r| self.decode_mcp(r)).collect()
     }
 
+    pub fn list_all_mcp_connectors(&self) -> Result<Vec<McpConnectorConfig>> {
+        let raw_rows = {
+            let conn = self.read_conn();
+            let mut stmt = conn.prepare(
+                "SELECT id, profile_id, name, transport_json, enabled, created_at_ms, updated_at_ms
+                 FROM mcp_connectors ORDER BY created_at_ms ASC",
+            )?;
+            stmt.query_map([], row_to_raw_mcp)?
+                .collect::<std::result::Result<Vec<_>, _>>()?
+        };
+        raw_rows.into_iter().map(|r| self.decode_mcp(r)).collect()
+    }
+
     pub fn update_mcp_connector(
         &self,
         id: &str,
