@@ -1444,7 +1444,7 @@ mod tests {
 
     #[test]
     fn subprocess_env_allowlist_strips_server_secrets() {
-        for secret in [
+        for env_key in [
             "OCTOS_ADMIN_TOKEN",
             "OCTOS_MCP_OAUTH_CLIENT_SECRET",
             "OCTOS_MEDIA_API_KEY",
@@ -1452,8 +1452,11 @@ mod tests {
             "AWS_SECRET_ACCESS_KEY",
             "GITHUB_TOKEN",
         ] {
-            assert!(!is_safe_git_env_key(secret), "git leaked {secret}");
-            assert!(!is_safe_cargo_env_key(secret), "cargo leaked {secret}");
+            assert!(!is_safe_git_env_key(env_key), "git allowlisted {env_key}");
+            assert!(
+                !is_safe_cargo_env_key(env_key),
+                "cargo allowlisted {env_key}"
+            );
         }
         assert!(is_safe_cargo_env_key("CARGO_HOME"));
         assert!(is_safe_cargo_env_key("RUSTUP_HOME"));
