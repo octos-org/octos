@@ -7,9 +7,9 @@ use octos_store::TeamError;
 use octos_ui_protocol::{
     ApprovalRespondParams, CapabilitiesListResult, CapabilitiesPayload, DiffPreviewGetParams,
     DiffWorkspaceGetParams, LoginLinkResponse, McpConnectorCreateParams, McpConnectorIdParams,
-    McpConnectorSetEnabledParams, McpConnectorUpdateParams, McpOAuthCancelParams,
-    McpOAuthCompleteParams, McpOAuthRevokeParams, McpOAuthStartParams, McpTransport,
-    PermissionProfile, PermissionProfileListParams, PermissionProfileSetParams,
+    McpConnectorSetEnabledParams, McpConnectorTestParams, McpConnectorUpdateParams,
+    McpOAuthCancelParams, McpOAuthCompleteParams, McpOAuthRevokeParams, McpOAuthStartParams,
+    McpTransport, PermissionProfile, PermissionProfileListParams, PermissionProfileSetParams,
     ProfileLlmDeleteParams, ProfileLlmSelectParams, ProfileLlmTestParams, ProfileLlmUpsertParams,
     ProfileLocalCreateParams, RpcError, ServerInstanceResult, SessionAppendMessageParams,
     SessionFilesListParams, SessionFilesReadParams, SessionForkParams, SessionHydrateParams,
@@ -1080,6 +1080,81 @@ pub async fn dispatch_with_connection(
                 )
                 .await;
             Ok(json!({ "status": status }))
+        }
+        methods::MCP_CONNECTOR_TEST => {
+            let p: McpConnectorTestParams = parse_params(params)?;
+            let allow_private = allow_private_urls(state.config.solo_mode);
+            if let Some(id) = p.id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                let existing = state
+                    .store
+                    .get_mcp_connector(id)
+                    .map_err(map_store_err)?
+                    .ok_or_else(|| RpcError::not_found("mcp connector not found"))?;
+                let _ = resolve_scoped_profile_id(identity, Some(existing.profile_id.as_str()))?;
+                let stored_oauth = crate::mcp_oauth::has_oauth_record(&state.store, &existing.id);
+                if let Some(mut draft_transport) = p.transport {
+                    // Inherit stored headers on same origin when editing without re-entering secrets.
+                    let mut inherited_auth = false;
+                    if !p.clear_headers
+                        && let McpTransport::Http {
+                            ref url,
+                            ref mut headers,
+                        } = draft_transport
+                        && headers.is_empty()
+                        && let McpTransport::Http {
+                            url: ref existing_url,
+                            headers: ref existing_headers,
+                        } = existing.transport
+                        && urls_share_origin(existing_url, url)
+                    {
+                        if !existing_headers.is_empty() {
+                            *headers = existing_headers.clone();
+                        }
+                        inherited_auth = true;
+                    }
+                    authorize_mcp_transport(state, identity, &draft_transport)?;
+                    let effective_transport = if inherited_auth {
+                        let mut probe_cfg = existing.clone();
+                        probe_cfg.transport = draft_transport;
+                        crate::mcp_oauth::resolve_connector_with_oauth(
+                            &state.store,
+                            probe_cfg,
+                            allow_private,
+                        )
+                        .await
+                        .transport
+                    } else {
+                        draft_transport
+                    };
+                    let result = state
+                        .mcp
+                        .test_transport(
+                            &effective_transport,
+                            allow_private,
+                            inherited_auth && stored_oauth,
+                        )
+                        .await;
+                    Ok(serde_json::to_value(result).unwrap_or_else(|_| json!({})))
+                } else {
+                    authorize_mcp_transport(state, identity, &existing.transport)?;
+                    let result = state
+                        .mcp
+                        .test_saved_connector(&state.store, existing, allow_private)
+                        .await;
+                    Ok(serde_json::to_value(result).unwrap_or_else(|_| json!({})))
+                }
+            } else if let Some(transport) = p.transport {
+                authorize_mcp_transport(state, identity, &transport)?;
+                let result = state
+                    .mcp
+                    .test_transport(&transport, allow_private, false)
+                    .await;
+                Ok(serde_json::to_value(result).unwrap_or_else(|_| json!({})))
+            } else {
+                Err(RpcError::invalid_params(
+                    "either id or transport is required",
+                ))
+            }
         }
         methods::MCP_OAUTH_START => {
             let p: McpOAuthStartParams = parse_params(params)?;

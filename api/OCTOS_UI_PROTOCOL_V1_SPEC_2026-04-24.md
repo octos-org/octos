@@ -1070,7 +1070,7 @@ Runtime, auth, profile, and onboarding inspection (server-handled
   action jobs only)
 - `mcp/status/list`, `tool/status/list` (accepted `UPCR-2026-017`)
 - `mcp/connector/create`, `mcp/connector/update`, `mcp/connector/delete`,
-  `mcp/connector/set_enabled`, `mcp/connector/reconnect`
+  `mcp/connector/set_enabled`, `mcp/connector/reconnect`, `mcp/connector/test`
   (gate `mcp.connector.manage.v1`, UPCR-2026-062)
 - `mcp/chat/set_access`, `mcp/chat/forget_tool` (negotiated `mcp.chat_consent.v1` and `approval.typed.v1`)
 - `mcp/oauth/start`, `mcp/oauth/complete`, `mcp/oauth/cancel`, `mcp/oauth/revoke`
@@ -2555,7 +2555,7 @@ The predecessor update carries `superseded_by` before the successor update with 
   directly
 
 `mcp/connector/create`, `mcp/connector/update`, `mcp/connector/delete`,
-`mcp/connector/set_enabled`, and `mcp/connector/reconnect`
+`mcp/connector/set_enabled`, `mcp/connector/reconnect`, and `mcp/connector/test`
 (UPCR-2026-062, gate `mcp.connector.manage.v1`):
 
 - These methods mutate only the

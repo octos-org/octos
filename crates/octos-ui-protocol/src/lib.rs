@@ -162,6 +162,7 @@ pub mod methods {
     pub const MCP_CONNECTOR_DELETE: &str = "mcp/connector/delete";
     pub const MCP_CONNECTOR_SET_ENABLED: &str = "mcp/connector/set_enabled";
     pub const MCP_CONNECTOR_RECONNECT: &str = "mcp/connector/reconnect";
+    pub const MCP_CONNECTOR_TEST: &str = "mcp/connector/test";
     pub const MCP_OAUTH_START: &str = "mcp/oauth/start";
     pub const MCP_OAUTH_COMPLETE: &str = "mcp/oauth/complete";
     pub const MCP_OAUTH_CANCEL: &str = "mcp/oauth/cancel";
@@ -303,6 +304,7 @@ pub mod methods {
         MCP_CONNECTOR_DELETE,
         MCP_CONNECTOR_SET_ENABLED,
         MCP_CONNECTOR_RECONNECT,
+        MCP_CONNECTOR_TEST,
         MCP_OAUTH_START,
         MCP_OAUTH_COMPLETE,
         MCP_OAUTH_CANCEL,
