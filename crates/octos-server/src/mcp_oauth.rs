@@ -335,6 +335,55 @@ fn is_google_domain_host(host: &str) -> bool {
         || h.ends_with(".googleapis.com")
 }
 
+fn is_google_oauth_server(mcp_url: &str, issuer: &str, endpoint: &str) -> bool {
+    let mcp_is_google = Url::parse(mcp_url.trim())
+        .ok()
+        .and_then(|u| u.host_str().map(is_google_domain_host))
+        .unwrap_or(false);
+    mcp_is_google
+        && (url_host_is(issuer, "accounts.google.com")
+            || url_host_is(endpoint, "accounts.google.com")
+            || url_host_is(endpoint, "oauth2.googleapis.com"))
+}
+
+/// Google Workspace MCP PRMs list both umbrella scopes (`drive`, `documents`, `spreadsheets`,
+/// `calendar`, `https://mail.google.com/`) and every granular sub-scope (e.g. `drive.readonly`,
+/// `gmail.labels.create`). Keep every distinct umbrella scope while dropping narrower sub-scopes
+/// already subsumed by an umbrella scope in the same list.
+fn select_google_scopes(scopes: &[String]) -> Option<String> {
+    let mut unique: Vec<&str> = Vec::new();
+    for raw in scopes {
+        let s = raw.trim();
+        if !s.is_empty() && !unique.contains(&s) {
+            unique.push(s);
+        }
+    }
+    if unique.is_empty() {
+        return None;
+    }
+    let has_full_mail = unique.contains(&"https://mail.google.com/");
+    let selected: Vec<&str> = unique
+        .iter()
+        .copied()
+        .filter(|&scope| {
+            if has_full_mail && scope.starts_with("https://www.googleapis.com/auth/gmail.") {
+                return false;
+            }
+            !unique.iter().any(|&other| {
+                other != scope
+                    && scope
+                        .strip_prefix(other)
+                        .is_some_and(|rest| rest.starts_with('.'))
+            })
+        })
+        .collect();
+    if selected.is_empty() {
+        Some(unique.join(" "))
+    } else {
+        Some(selected.join(" "))
+    }
+}
+
 fn mcp_host_matches_pattern(mcp_host: &str, pattern: &str) -> bool {
     let p = pattern.trim().to_ascii_lowercase();
     if p.is_empty() {
@@ -1025,19 +1074,11 @@ impl McpOAuthManager {
         let state = random_urlsafe_token();
         let code_verifier = random_urlsafe_token();
         let code_challenge = pkce_s256_challenge(&code_verifier);
-        let mcp_is_google = Url::parse(url.trim())
-            .ok()
-            .and_then(|u| u.host_str().map(is_google_domain_host))
-            .unwrap_or(false);
-        let is_google_as = mcp_is_google
-            && (url_host_is(&meta.issuer, "accounts.google.com")
-                || url_host_is(&meta.authorization_endpoint, "accounts.google.com"));
+        let is_google_as = is_google_oauth_server(url, &meta.issuer, &meta.authorization_endpoint);
         let scope = if meta.scopes.is_empty() {
             None
-        } else if is_google_as && meta.scopes.len() > 3 {
-            // Google's MCP PRM lists both the umbrella scope and every granular sub-scope;
-            // request the primary umbrella scope to keep the consent screen clean.
-            Some(meta.scopes[0].clone())
+        } else if is_google_as {
+            select_google_scopes(&meta.scopes)
         } else {
             Some(meta.scopes.join(" "))
         };
@@ -1260,8 +1301,10 @@ impl McpOAuthManager {
             ("redirect_uri", flow.redirect_uri.clone()),
             ("client_id", flow.client_id.clone()),
             ("code_verifier", flow.code_verifier.clone()),
-            ("resource", flow.resource_url.clone()),
         ];
+        if !is_google_oauth_server(&flow.connector_url, &flow.issuer, &flow.token_endpoint) {
+            form.push(("resource", flow.resource_url.clone()));
+        }
         if let Some(ref secret) = flow.client_secret {
             form.push(("client_secret", secret.clone()));
         }
@@ -1521,12 +1564,18 @@ async fn refresh_oauth_record(
     .await
     .map_err(|msg| eyre!(msg))?;
 
+    let bound_url = record
+        .connector_url
+        .as_deref()
+        .unwrap_or(&record.resource_url);
     let mut form: Vec<(&str, String)> = vec![
         ("grant_type", "refresh_token".to_string()),
         ("refresh_token", rt.clone()),
         ("client_id", record.client_id.clone()),
-        ("resource", record.resource_url.clone()),
     ];
+    if !is_google_oauth_server(bound_url, &record.issuer, &record.token_endpoint) {
+        form.push(("resource", record.resource_url.clone()));
+    }
     if let Some(ref secret) = record.client_secret {
         form.push(("client_secret", secret.clone()));
     }
@@ -2294,5 +2343,91 @@ mod tests {
         );
 
         srv.abort();
+    }
+
+    #[test]
+    fn select_google_scopes_keeps_all_umbrella_scopes_for_workspace_mcps() {
+        let to_vec = |xs: &[&str]| xs.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+
+        // Gmail: full mail scope subsumes granular gmail.* sub-scopes.
+        let gmail = to_vec(&[
+            "https://mail.google.com/",
+            "https://www.googleapis.com/auth/gmail.compose",
+            "https://www.googleapis.com/auth/gmail.readonly",
+            "https://www.googleapis.com/auth/gmail.send",
+        ]);
+        assert_eq!(
+            select_google_scopes(&gmail).as_deref(),
+            Some("https://mail.google.com/")
+        );
+
+        // Drive: drive subsumes drive.readonly and drive.file.
+        let drive = to_vec(&[
+            "https://www.googleapis.com/auth/drive",
+            "https://www.googleapis.com/auth/drive.readonly",
+            "https://www.googleapis.com/auth/drive.file",
+        ]);
+        assert_eq!(
+            select_google_scopes(&drive).as_deref(),
+            Some("https://www.googleapis.com/auth/drive")
+        );
+
+        // Docs: must keep BOTH drive AND documents (not just drive.readonly at index 0!).
+        let docs = to_vec(&[
+            "https://www.googleapis.com/auth/drive.readonly",
+            "https://www.googleapis.com/auth/documents.readonly",
+            "https://www.googleapis.com/auth/drive",
+            "https://www.googleapis.com/auth/drive.file",
+            "https://www.googleapis.com/auth/documents",
+        ]);
+        assert_eq!(
+            select_google_scopes(&docs).as_deref(),
+            Some("https://www.googleapis.com/auth/drive https://www.googleapis.com/auth/documents")
+        );
+
+        // Sheets: must keep BOTH drive AND spreadsheets.
+        let sheets = to_vec(&[
+            "https://www.googleapis.com/auth/drive.readonly",
+            "https://www.googleapis.com/auth/spreadsheets.readonly",
+            "https://www.googleapis.com/auth/drive",
+            "https://www.googleapis.com/auth/drive.file",
+            "https://www.googleapis.com/auth/spreadsheets",
+        ]);
+        assert_eq!(
+            select_google_scopes(&sheets).as_deref(),
+            Some(
+                "https://www.googleapis.com/auth/drive https://www.googleapis.com/auth/spreadsheets"
+            )
+        );
+
+        // Calendar: calendar subsumes calendar.events / calendar.readonly / etc.
+        let calendar = to_vec(&[
+            "https://www.googleapis.com/auth/calendar",
+            "https://www.googleapis.com/auth/calendar.events",
+            "https://www.googleapis.com/auth/calendar.readonly",
+        ]);
+        assert_eq!(
+            select_google_scopes(&calendar).as_deref(),
+            Some("https://www.googleapis.com/auth/calendar")
+        );
+    }
+
+    #[test]
+    fn is_google_oauth_server_matches_auth_and_token_endpoints() {
+        assert!(is_google_oauth_server(
+            "https://drivemcp.googleapis.com/mcp/v1",
+            "https://accounts.google.com",
+            "https://oauth2.googleapis.com/token"
+        ));
+        assert!(is_google_oauth_server(
+            "https://gmailmcp.googleapis.com/mcp/v1",
+            "https://accounts.google.com/",
+            "https://accounts.google.com/o/oauth2/v2/auth"
+        ));
+        assert!(!is_google_oauth_server(
+            "https://evil.example/mcp",
+            "https://accounts.google.com",
+            "https://oauth2.googleapis.com/token"
+        ));
     }
 }
