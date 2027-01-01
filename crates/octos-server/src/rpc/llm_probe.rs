@@ -150,22 +150,6 @@ pub(super) fn validate_team_workspace_custom_root(
     Ok(resolved.to_string_lossy().to_string())
 }
 
-pub(super) fn urls_share_origin(a: &str, b: &str) -> bool {
-    let Ok(ua) = url::Url::parse(a.trim()) else {
-        return false;
-    };
-    let Ok(ub) = url::Url::parse(b.trim()) else {
-        return false;
-    };
-    ua.scheme() == ub.scheme()
-        && ua.host() == ub.host()
-        && ua.port_or_known_default() == ub.port_or_known_default()
-        && ua.username().is_empty()
-        && ub.username().is_empty()
-        && ua.password().is_none()
-        && ub.password().is_none()
-}
-
 pub(super) fn urls_match_for_credential_reuse(a: &str, b: &str) -> bool {
     let Ok(ua) = url::Url::parse(a.trim()) else {
         return false;

@@ -247,28 +247,74 @@ impl HttpProbeError {
     }
 }
 
+fn extract_sse_event_json(event_block: &str) -> Option<Value> {
+    let mut data_lines = Vec::new();
+    for raw_line in event_block.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if let Some(rest) = line.strip_prefix("data:") {
+            data_lines.push(rest.strip_prefix(' ').unwrap_or(rest));
+        }
+    }
+    if data_lines.is_empty() {
+        return None;
+    }
+    let payload = data_lines.join("\n");
+    let trimmed = payload.trim();
+    if trimmed.is_empty() || trimmed == "[DONE]" {
+        return None;
+    }
+    serde_json::from_str::<Value>(trimmed).ok()
+}
+
+fn is_matching_jsonrpc_response(val: &Value, expected_id: Option<u64>) -> bool {
+    if val.get("result").is_none() && val.get("error").is_none() {
+        return false;
+    }
+    match expected_id {
+        Some(id) => {
+            val.get("id").and_then(Value::as_u64) == Some(id)
+                || val.get("id").is_none_or(Value::is_null)
+        }
+        None => true,
+    }
+}
+
+fn find_sse_event_boundary(buf: &[u8]) -> Option<(usize, usize)> {
+    let mut i = 0;
+    while i + 1 < buf.len() {
+        if buf[i] == b'\n' && buf[i + 1] == b'\n' {
+            return Some((i, i + 2));
+        }
+        if i + 3 < buf.len()
+            && buf[i] == b'\r'
+            && buf[i + 1] == b'\n'
+            && buf[i + 2] == b'\r'
+            && buf[i + 3] == b'\n'
+        {
+            return Some((i, i + 4));
+        }
+        i += 1;
+    }
+    None
+}
+
 /// Extract a JSON-RPC payload from either plain `application/json` or Streamable HTTP
-/// `text/event-stream` (`data: {...}`) responses.
+/// `text/event-stream` responses (supporting multi-line `data:` blocks).
+#[cfg(test)]
 fn parse_mcp_http_payload(content_type: &str, bytes: &[u8]) -> eyre::Result<Value> {
     if content_type
         .to_ascii_lowercase()
         .contains("text/event-stream")
     {
         let text = std::str::from_utf8(bytes)?;
+        let normalized = text.replace("\r\n", "\n");
         let mut last_json: Option<Value> = None;
-        for line in text.lines() {
-            let trimmed = line.trim();
-            if let Some(data) = trimmed.strip_prefix("data:") {
-                let payload = data.trim();
-                if payload.is_empty() || payload == "[DONE]" {
-                    continue;
+        for block in normalized.split("\n\n") {
+            if let Some(val) = extract_sse_event_json(block) {
+                if is_matching_jsonrpc_response(&val, None) {
+                    return Ok(val);
                 }
-                if let Ok(val) = serde_json::from_str::<Value>(payload) {
-                    if val.get("result").is_some() || val.get("error").is_some() {
-                        return Ok(val);
-                    }
-                    last_json = Some(val);
-                }
+                last_json = Some(val);
             }
         }
         return last_json.ok_or_else(|| eyre::eyre!("empty MCP SSE response"));
@@ -276,9 +322,90 @@ fn parse_mcp_http_payload(content_type: &str, bytes: &[u8]) -> eyre::Result<Valu
     Ok(serde_json::from_slice(bytes)?)
 }
 
+/// Read an MCP HTTP response incrementally so keep-alive `text/event-stream` servers return as
+/// soon as the target JSON-RPC response event arrives instead of blocking until EOF/timeout.
+async fn read_mcp_http_payload(
+    mut resp: reqwest::Response,
+    content_type: &str,
+    expected_id: Option<u64>,
+    max_bytes: usize,
+) -> eyre::Result<Value> {
+    if content_type
+        .to_ascii_lowercase()
+        .contains("text/event-stream")
+    {
+        let mut buf: Vec<u8> = Vec::new();
+        let mut total_bytes: usize = 0;
+        let mut last_json: Option<Value> = None;
+        while let Some(chunk) = resp.chunk().await? {
+            total_bytes = total_bytes.saturating_add(chunk.len());
+            if total_bytes > max_bytes {
+                eyre::bail!("MCP SSE response exceeded safety limit ({max_bytes} bytes)");
+            }
+            buf.extend_from_slice(&chunk);
+            while let Some((end, next)) = find_sse_event_boundary(&buf) {
+                let block_text = std::str::from_utf8(&buf[..end])?;
+                let parsed = extract_sse_event_json(block_text);
+                buf.drain(..next);
+                if let Some(val) = parsed {
+                    if is_matching_jsonrpc_response(&val, expected_id) {
+                        return Ok(val);
+                    }
+                    last_json = Some(val);
+                }
+            }
+        }
+        if !buf.is_empty() {
+            let block_text = std::str::from_utf8(&buf)?;
+            if let Some(val) = extract_sse_event_json(block_text) {
+                if is_matching_jsonrpc_response(&val, expected_id) {
+                    return Ok(val);
+                }
+                last_json = Some(val);
+            }
+        }
+        return last_json.ok_or_else(|| eyre::eyre!("empty MCP SSE response"));
+    }
+    let body_bytes = read_bounded_response_bytes(resp, max_bytes).await?;
+    Ok(serde_json::from_slice(&body_bytes)?)
+}
+
+fn validate_jsonrpc_response(val: &Value, step: &str) -> Result<(), HttpProbeError> {
+    if let Some(err) = val.get("error") {
+        let code = err.get("code").and_then(Value::as_i64);
+        let msg = err
+            .get("message")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let detail = match (code, msg) {
+            (Some(c), Some(m)) => format!("code {c}: {m}"),
+            (Some(c), None) => format!("code {c}"),
+            (None, Some(m)) => m.to_string(),
+            (None, None) => "error object returned".to_string(),
+        };
+        let clean: String = detail
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .take(256)
+            .collect();
+        return Err(HttpProbeError::other(format!(
+            "MCP {step} returned JSON-RPC error ({})",
+            clean.trim()
+        )));
+    }
+    if val.get("result").is_none() {
+        return Err(HttpProbeError::other(format!(
+            "MCP {step} response missing JSON-RPC result"
+        )));
+    }
+    Ok(())
+}
+
 /// Tracks live connection status and discovered tools for configured external MCP servers.
 pub struct McpManager {
     cache: RwLock<HashMap<String, CachedMcpState>>,
+    oauth: Arc<crate::mcp_oauth::McpOAuthManager>,
 }
 
 impl Default for McpManager {
@@ -289,8 +416,13 @@ impl Default for McpManager {
 
 impl McpManager {
     pub fn new() -> Self {
+        Self::new_with_oauth(Arc::new(crate::mcp_oauth::McpOAuthManager::new()))
+    }
+
+    pub fn new_with_oauth(oauth: Arc<crate::mcp_oauth::McpOAuthManager>) -> Self {
         Self {
             cache: RwLock::new(HashMap::new()),
+            oauth,
         }
     }
 
@@ -368,12 +500,10 @@ impl McpManager {
             };
         }
 
-        let effective = crate::mcp_oauth::resolve_connector_with_oauth(
-            store,
-            connector.clone(),
-            allow_private_urls,
-        )
-        .await;
+        let effective = self
+            .oauth
+            .resolve_connector_with_oauth(store, connector.clone(), allow_private_urls)
+            .await;
 
         let has_explicit_auth = matches!(
             &effective.transport,
@@ -532,12 +662,10 @@ impl McpManager {
         allow_private_urls: bool,
     ) -> McpConnectorTestResult {
         let stored_oauth = crate::mcp_oauth::has_oauth_record(store, &connector.id);
-        let effective = crate::mcp_oauth::resolve_connector_with_oauth(
-            store,
-            connector.clone(),
-            allow_private_urls,
-        )
-        .await;
+        let effective = self
+            .oauth
+            .resolve_connector_with_oauth(store, connector.clone(), allow_private_urls)
+            .await;
         let result = self
             .test_transport(&effective.transport, allow_private_urls, stored_oauth)
             .await;
@@ -623,6 +751,16 @@ impl McpManager {
             .get("mcp-session-id")
             .and_then(|v| v.to_str().ok())
             .map(ToOwned::to_owned);
+        let init_ct = resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("application/json")
+            .to_string();
+        let init_val = read_mcp_http_payload(resp, &init_ct, Some(1), MAX_PROBE_RESPONSE_BYTES)
+            .await
+            .map_err(|e| HttpProbeError::other(format!("MCP HTTP initialize failed: {e}")))?;
+        validate_jsonrpc_response(&init_val, "initialize")?;
 
         // Best-effort MCP Streamable HTTP `notifications/initialized`.
         let mut notif_req = http
@@ -681,11 +819,11 @@ impl McpManager {
             .and_then(|v| v.to_str().ok())
             .unwrap_or("application/json")
             .to_string();
-        let body_bytes = read_bounded_response_bytes(list_resp, MAX_PROBE_RESPONSE_BYTES)
-            .await
-            .map_err(|e| HttpProbeError::other(e.to_string()))?;
-        let val = parse_mcp_http_payload(&content_type, &body_bytes)
-            .map_err(|e| HttpProbeError::other(e.to_string()))?;
+        let val =
+            read_mcp_http_payload(list_resp, &content_type, Some(2), MAX_PROBE_RESPONSE_BYTES)
+                .await
+                .map_err(|e| HttpProbeError::other(e.to_string()))?;
+        validate_jsonrpc_response(&val, "tools/list")?;
         Ok(parse_mcp_tools(&val))
     }
 
@@ -779,11 +917,14 @@ impl McpManager {
             .await?;
         stdin.flush().await?;
 
-        let _ = tokio::time::timeout(
+        let init_line = tokio::time::timeout(
             octos_harness::McpManager::INITIALIZE_TIMEOUT,
             read_bounded_line(&mut reader, MAX_STDIO_PROBE_LINE_BYTES),
         )
-        .await??;
+        .await??
+        .ok_or_else(|| eyre::eyre!("MCP server closed stdout during initialize"))?;
+        let init_val: Value = serde_json::from_str(&init_line)?;
+        validate_jsonrpc_response(&init_val, "initialize").map_err(|e| eyre::eyre!(e.message))?;
 
         let list = json!({
             "jsonrpc": "2.0",
@@ -804,6 +945,7 @@ impl McpManager {
         .ok_or_else(|| eyre::eyre!("MCP server closed stdout"))?;
         let _ = child.kill().await;
         let val: Value = serde_json::from_str(&line)?;
+        validate_jsonrpc_response(&val, "tools/list").map_err(|e| eyre::eyre!(e.message))?;
         Ok(parse_mcp_tools(&val))
     }
 }
@@ -844,6 +986,12 @@ fn parse_mcp_tools(val: &Value) -> Vec<McpToolInfo> {
 
 pub fn new_shared_mcp_manager() -> Arc<McpManager> {
     Arc::new(McpManager::new())
+}
+
+pub fn new_shared_mcp_manager_with_oauth(
+    oauth: Arc<crate::mcp_oauth::McpOAuthManager>,
+) -> Arc<McpManager> {
+    Arc::new(McpManager::new_with_oauth(oauth))
 }
 
 #[test]
@@ -923,6 +1071,133 @@ mod test_probe_tests {
         assert_eq!(auth_res.state, "auth_required");
         assert_eq!(auth_res.oauth, Some(true));
         assert_eq!(auth_res.authorization.as_deref(), Some("required"));
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn probe_http_handles_keepalive_multiline_sse_and_rejects_jsonrpc_errors() {
+        use axum::body::Body;
+        use axum::http::header::CONTENT_TYPE;
+        use axum::response::Response;
+
+        let app = Router::new()
+            .route(
+                "/sse-keepalive",
+                post(|Json(body): Json<Value>| async move {
+                    let method = body["method"].as_str().unwrap_or("");
+                    let id = body["id"].as_u64().unwrap_or(1);
+                    let chunk = match method {
+                        "initialize" => format!(
+                            "event: message\ndata: {{\"jsonrpc\":\"2.0\",\"id\":{id},\ndata: \"result\":{{\"protocolVersion\":\"2025-03-26\"}}}}\n\n"
+                        ),
+                        "tools/list" => format!(
+                            "event: message\ndata: {{\"jsonrpc\":\"2.0\",\"id\":{id},\ndata: \"result\":{{\"tools\":[{{\"name\":\"sse_tool\"}}]}}}}\n\n"
+                        ),
+                        _ => "event: message\ndata: {}\n\n".to_string(),
+                    };
+                    let stream = futures::stream::once(async move { Ok::<_, std::io::Error>(chunk) })
+                        .chain(futures::stream::pending());
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(CONTENT_TYPE, "text/event-stream")
+                        .body(Body::from_stream(stream))
+                        .unwrap()
+                }),
+            )
+            .route(
+                "/jsonrpc-error",
+                post(|Json(body): Json<Value>| async move {
+                    let method = body["method"].as_str().unwrap_or("");
+                    let payload = match method {
+                        "initialize" => json!({
+                            "jsonrpc": "2.0",
+                            "id": body["id"],
+                            "result": { "protocolVersion": "2025-03-26" }
+                        }),
+                        "tools/list" => json!({
+                            "jsonrpc": "2.0",
+                            "id": body["id"],
+                            "error": { "code": -32001, "message": "Invalid token" }
+                        }),
+                        _ => json!({ "jsonrpc": "2.0", "result": {} }),
+                    };
+                    (StatusCode::OK, axum::Json(payload))
+                }),
+            )
+            .route(
+                "/not-mcp",
+                post(|| async { (StatusCode::OK, axum::Json(json!({ "hello": "world" }))) }),
+            );
+
+        use futures::StreamExt as _;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let mgr = McpManager::new();
+        // Keep-alive multi-line SSE must finish promptly without waiting for EOF/10s timeout.
+        let sse_res = tokio::time::timeout(
+            Duration::from_secs(3),
+            mgr.test_transport(
+                &McpTransport::Http {
+                    url: format!("http://{addr}/sse-keepalive"),
+                    headers: BTreeMap::new(),
+                },
+                true,
+                false,
+            ),
+        )
+        .await
+        .expect("keep-alive SSE probe must not hang");
+        assert!(sse_res.ok, "expected SSE ok: {sse_res:?}");
+        assert_eq!(sse_res.tool_count, 1);
+        assert_eq!(sse_res.tools[0].name, "sse_tool");
+
+        // JSON-RPC error payload on HTTP 200 must report error, not connected.
+        let err_res = mgr
+            .test_transport(
+                &McpTransport::Http {
+                    url: format!("http://{addr}/jsonrpc-error"),
+                    headers: BTreeMap::new(),
+                },
+                true,
+                false,
+            )
+            .await;
+        assert!(!err_res.ok, "JSON-RPC error must fail probe: {err_res:?}");
+        assert_eq!(err_res.state, "error");
+        assert!(
+            err_res
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("Invalid token")
+        );
+
+        // Non-MCP HTTP 200 JSON without result must report error, not connected.
+        let non_mcp = mgr
+            .test_transport(
+                &McpTransport::Http {
+                    url: format!("http://{addr}/not-mcp"),
+                    headers: BTreeMap::new(),
+                },
+                true,
+                false,
+            )
+            .await;
+        assert!(!non_mcp.ok, "non-MCP HTTP 200 must fail probe: {non_mcp:?}");
+        assert_eq!(non_mcp.state, "error");
+
+        // Multi-line SSE parser direct unit check.
+        let parsed = parse_mcp_http_payload(
+            "text/event-stream",
+            b"data: {\"jsonrpc\":\"2.0\",\"id\":2,\ndata: \"result\":{\"tools\":[]}}\n\n",
+        )
+        .unwrap();
+        assert!(parsed.get("result").is_some());
 
         server.abort();
     }

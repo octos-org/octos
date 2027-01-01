@@ -455,17 +455,20 @@ pub(crate) async fn start_turn(
         .list_mcp_connectors(&sess.profile_id)
         .unwrap_or_default()
         .into_iter()
-        .filter(|c| match &c.transport {
-            McpTransport::Stdio { .. } => state.config.solo_mode || identity.is_admin(),
-            McpTransport::Http { url, .. } => validate_http_url_static(url, allow_private).is_ok(),
+        .filter(|c| {
+            c.enabled
+                && match &c.transport {
+                    McpTransport::Stdio { .. } => state.config.solo_mode || identity.is_admin(),
+                    McpTransport::Http { url, .. } => {
+                        validate_http_url_static(url, allow_private).is_ok()
+                    }
+                }
         })
         .collect();
-    let mcp_connectors = crate::mcp_oauth::resolve_connectors_with_oauth(
-        &state.store,
-        raw_mcp_connectors,
-        allow_private,
-    )
-    .await;
+    let mcp_connectors = state
+        .mcp_oauth
+        .resolve_connectors_with_oauth(&state.store, raw_mcp_connectors, allow_private)
+        .await;
 
     let approval_scopes: Vec<String> = match state.store.list_approval_scopes(&sess.session_id) {
         Ok(scopes) => scopes.into_iter().map(|s| s.scope).collect(),

@@ -715,19 +715,27 @@ async fn execute_im_turn(
     let mut routes = routes.into_iter();
     let llm_route = routes.next();
     let can_use_privileged = state.config.solo_mode || owner_is_admin;
+    let allow_private = crate::mcp::allow_private_urls(state.config.solo_mode);
     let raw_mcp_connectors: Vec<_> = state
         .store
         .list_mcp_connectors(&cfg.profile_id)
         .unwrap_or_default()
         .into_iter()
-        .filter(|c| can_use_privileged || !matches!(c.transport, McpTransport::Stdio { .. }))
+        .filter(|c| {
+            c.enabled
+                && match &c.transport {
+                    McpTransport::Stdio { .. } => can_use_privileged,
+                    McpTransport::Http { url, .. } => {
+                        octos_harness::net_guard::validate_http_url_static(url, allow_private)
+                            .is_ok()
+                    }
+                }
+        })
         .collect();
-    let mcp_connectors = crate::mcp_oauth::resolve_connectors_with_oauth(
-        &state.store,
-        raw_mcp_connectors,
-        crate::mcp::allow_private_urls(state.config.solo_mode),
-    )
-    .await;
+    let mcp_connectors = state
+        .mcp_oauth
+        .resolve_connectors_with_oauth(&state.store, raw_mcp_connectors, allow_private)
+        .await;
 
     let (ev_tx, mut ev_rx) = mpsc::channel::<TurnEvent>(128);
     let req = TurnRequest {

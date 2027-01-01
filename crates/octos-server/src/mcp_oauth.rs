@@ -6,14 +6,16 @@
 //! `octos.db`, transparent refresh-token renewal, and RFC 7009 revocation.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{DateTime, Utc};
 use eyre::{Result, bail, eyre};
-use octos_harness::net_guard::{build_pinned_http_client, read_bounded_response_bytes};
+use octos_harness::net_guard::{
+    build_pinned_http_client, read_bounded_response_bytes, validate_http_url_static,
+};
 use octos_store::Store;
 use octos_ui_protocol::{McpConnectorConfig, McpTransport};
 use serde::{Deserialize, Serialize};
@@ -27,14 +29,21 @@ const OAUTH_META_PREFIX: &str = "mcp_oauth:";
 const OAUTH_CLIENT_META_PREFIX: &str = "mcp_oauth_client:";
 const MAX_OAUTH_HTTP_BYTES: usize = 256 * 1024;
 const OAUTH_HTTP_TIMEOUT: Duration = Duration::from_secs(15);
+const OAUTH_DISCOVERY_TOTAL_TIMEOUT: Duration = Duration::from_secs(25);
+const OAUTH_PRM_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_AUTH_SERVERS: usize = 4;
+const MAX_AS_DISCOVERY_PROBES: usize = 8;
 const FLOW_TTL_SECS: i64 = 600;
 const MAX_PENDING_FLOWS: usize = 64;
+const MAX_PENDING_FLOWS_PER_USER: usize = 8;
 const REFRESH_SKEW_SECS: i64 = 60;
 const OAUTH_CALLBACK_PATH: &str = "/oauth/mcp/callback";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct McpOAuthRecord {
     pub connector_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connector_url: Option<String>,
     pub resource_url: String,
     pub issuer: String,
     pub authorization_endpoint: String,
@@ -65,6 +74,7 @@ pub struct McpOAuthStartResult {
 #[derive(Debug, Clone)]
 struct PendingOAuthFlow {
     connector_id: String,
+    connector_url: String,
     profile_id: String,
     owner_user_id: String,
     state: String,
@@ -72,6 +82,7 @@ struct PendingOAuthFlow {
     redirect_uri: String,
     resource_url: String,
     issuer: String,
+    iss_parameter_supported: bool,
     authorization_endpoint: String,
     token_endpoint: String,
     revocation_endpoint: Option<String>,
@@ -85,6 +96,7 @@ struct PendingOAuthFlow {
 pub struct DiscoveredOAuth {
     pub resource_url: String,
     pub issuer: String,
+    pub iss_parameter_supported: bool,
     pub authorization_endpoint: String,
     pub token_endpoint: String,
     pub registration_endpoint: Option<String>,
@@ -116,6 +128,8 @@ struct AuthorizationServerMetadata {
     revocation_endpoint: Option<String>,
     #[serde(default)]
     scopes_supported: Vec<String>,
+    #[serde(default)]
+    authorization_response_iss_parameter_supported: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -133,13 +147,20 @@ fn oauth_meta_key(connector_id: &str) -> String {
     format!("{OAUTH_META_PREFIX}{connector_id}")
 }
 
-pub fn load_oauth_record(store: &Store, connector_id: &str) -> Result<Option<McpOAuthRecord>> {
+fn load_oauth_record_raw(
+    store: &Store,
+    connector_id: &str,
+) -> Result<Option<(String, McpOAuthRecord)>> {
     let Some(stored) = store.get_meta(&oauth_meta_key(connector_id))? else {
         return Ok(None);
     };
     let decrypted = store.decrypt_secret(&stored)?;
     let rec: McpOAuthRecord = serde_json::from_str(&decrypted)?;
-    Ok(Some(rec))
+    Ok(Some((stored, rec)))
+}
+
+pub fn load_oauth_record(store: &Store, connector_id: &str) -> Result<Option<McpOAuthRecord>> {
+    Ok(load_oauth_record_raw(store, connector_id)?.map(|(_, rec)| rec))
 }
 
 pub fn has_oauth_record(store: &Store, connector_id: &str) -> bool {
@@ -162,6 +183,10 @@ pub struct StoredOAuthClientConfig {
     pub client_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_secret: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connector_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_endpoint_origin: Option<String>,
 }
 
 fn oauth_client_meta_key(connector_id: &str) -> String {
@@ -171,26 +196,50 @@ fn oauth_client_meta_key(connector_id: &str) -> String {
 pub fn load_oauth_client_config(
     store: &Store,
     connector_id: &str,
+    expected_url: &str,
+    expected_token_endpoint: &str,
 ) -> Result<Option<StoredOAuthClientConfig>> {
     let Some(stored) = store.get_meta(&oauth_client_meta_key(connector_id))? else {
         return Ok(None);
     };
     let decrypted = store.decrypt_secret(&stored)?;
-    Ok(Some(serde_json::from_str(&decrypted)?))
+    let cfg: StoredOAuthClientConfig = serde_json::from_str(&decrypted)?;
+    // Fail closed if connector_url or token_endpoint_origin is absent (legacy unbound records)
+    // or no longer matches the active connector URL / token endpoint origin.
+    let Some(ref bound_url) = cfg.connector_url else {
+        return Ok(None);
+    };
+    if !urls_match_for_credential_reuse(bound_url, expected_url) {
+        return Ok(None);
+    }
+    let Some(ref bound_tok_origin) = cfg.token_endpoint_origin else {
+        return Ok(None);
+    };
+    if !origins_equal(bound_tok_origin, expected_token_endpoint) {
+        return Ok(None);
+    }
+    Ok(Some(cfg))
 }
 
 pub fn save_oauth_client_config(
     store: &Store,
     connector_id: &str,
+    connector_url: &str,
+    token_endpoint: &str,
     client_id: &str,
     client_secret: Option<&str>,
 ) -> Result<()> {
+    let tok_origin = Url::parse(token_endpoint.trim())
+        .ok()
+        .and_then(|u| origin_of(&u).ok());
     let cfg = StoredOAuthClientConfig {
         client_id: client_id.trim().to_string(),
         client_secret: client_secret
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned),
+        connector_url: Some(connector_url.trim().to_string()),
+        token_endpoint_origin: tok_origin,
     };
     let encrypted = store.encrypt_secret(&serde_json::to_string(&cfg)?)?;
     store.set_meta(&oauth_client_meta_key(connector_id), &encrypted)?;
@@ -202,11 +251,146 @@ pub fn delete_oauth_record(store: &Store, connector_id: &str) -> Result<bool> {
     store.delete_meta(&oauth_meta_key(connector_id))
 }
 
+/// Strict URL match for MCP credential/OAuth reuse (same scheme, host, port, normalized path,
+/// and exact query string; no embedded credentials).
+pub(crate) fn urls_match_for_credential_reuse(a: &str, b: &str) -> bool {
+    let Ok(ua) = Url::parse(a.trim()) else {
+        return false;
+    };
+    let Ok(ub) = Url::parse(b.trim()) else {
+        return false;
+    };
+    ua.scheme() == ub.scheme()
+        && ua.host() == ub.host()
+        && ua.port_or_known_default() == ub.port_or_known_default()
+        && ua.path().trim_end_matches('/') == ub.path().trim_end_matches('/')
+        && ua.username().is_empty()
+        && ub.username().is_empty()
+        && ua.password().is_none()
+        && ub.password().is_none()
+        && ua.query() == ub.query()
+}
+
+/// RFC 9728 §3.3 resource identifier match: `resource` must share scheme, host, and port with
+/// `mcp_url` (no embedded creds, query, or fragment) and its path must equal `mcp_url`'s path
+/// or be a segment-aligned parent prefix of it.
+pub(crate) fn resource_matches_mcp_url(resource: &str, mcp_url: &str) -> bool {
+    let Ok(res) = Url::parse(resource.trim()) else {
+        return false;
+    };
+    let Ok(mcp) = Url::parse(mcp_url.trim()) else {
+        return false;
+    };
+    if !res.username().is_empty()
+        || res.password().is_some()
+        || res.query().is_some()
+        || res.fragment().is_some()
+        || !mcp.username().is_empty()
+        || mcp.password().is_some()
+    {
+        return false;
+    }
+    if res.scheme() != mcp.scheme()
+        || res.host() != mcp.host()
+        || res.port_or_known_default() != mcp.port_or_known_default()
+    {
+        return false;
+    }
+    let res_path = res.path().trim_end_matches('/');
+    let mcp_path = mcp.path().trim_end_matches('/');
+    res_path.is_empty()
+        || res_path == mcp_path
+        || (mcp_path.starts_with(res_path)
+            && mcp_path.as_bytes().get(res_path.len()) == Some(&b'/'))
+}
+
+fn record_matches_connector_url(record: &McpOAuthRecord, connector_url: &str) -> bool {
+    if let Some(ref bound) = record.connector_url
+        && !urls_match_for_credential_reuse(bound, connector_url)
+    {
+        return false;
+    }
+    resource_matches_mcp_url(&record.resource_url, connector_url)
+}
+
+/// Only permit private/loopback OAuth endpoints when BOTH the server allows private URLs
+/// (e.g. `--solo`) AND the MCP connector itself targets a private/loopback host. Public MCP
+/// servers must never pivot OAuth metadata, DCR, token, or revocation requests to localhost/LAN.
+fn oauth_allow_private(mcp_url: &str, allow_private: bool) -> bool {
+    allow_private && validate_http_url_static(mcp_url.trim(), false).is_err()
+}
+
+fn url_host_is(raw: &str, expected_host: &str) -> bool {
+    Url::parse(raw.trim())
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.eq_ignore_ascii_case(expected_host)))
+        .unwrap_or(false)
+}
+
+fn is_google_domain_host(host: &str) -> bool {
+    let h = host.trim().to_ascii_lowercase();
+    h == "google.com"
+        || h.ends_with(".google.com")
+        || h == "googleapis.com"
+        || h.ends_with(".googleapis.com")
+}
+
+fn mcp_host_matches_pattern(mcp_host: &str, pattern: &str) -> bool {
+    let p = pattern.trim().to_ascii_lowercase();
+    if p.is_empty() {
+        return false;
+    }
+    if let Some(suffix) = p.strip_prefix("*.") {
+        !suffix.is_empty()
+            && mcp_host.len() > suffix.len() + 1
+            && mcp_host.ends_with(suffix)
+            && mcp_host.as_bytes()[mcp_host.len() - suffix.len() - 1] == b'.'
+    } else {
+        mcp_host == p
+    }
+}
+
+fn default_mcp_host_matches_token_host(mcp_host: &str, token_host: &str) -> bool {
+    mcp_host == token_host
+        || (token_host == "oauth2.googleapis.com" && is_google_domain_host(mcp_host))
+}
+
+fn sanitize_oauth_error_body(status: reqwest::StatusCode, body: &[u8]) -> String {
+    if let Ok(val) = serde_json::from_slice::<Value>(body) {
+        let err = val
+            .get("error")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let desc = val
+            .get("error_description")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let combined = match (err, desc) {
+            (Some(e), Some(d)) => Some(format!("{e}: {d}")),
+            (Some(e), None) => Some(e.to_string()),
+            (None, Some(d)) => Some(d.to_string()),
+            (None, None) => None,
+        };
+        if let Some(msg) = combined {
+            let clean: String = msg
+                .chars()
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .take(256)
+                .collect();
+            return format!("HTTP {status} ({})", clean.trim());
+        }
+    }
+    format!("HTTP {status}")
+}
+
 /// Fast check whether an HTTPS MCP endpoint advertises RFC 9728 OAuth Protected
 /// Resource Metadata (used for servers like Google Workspace MCP whose `tools/list`
 /// succeeds with HTTP 200 while `tools/call` requires OAuth Bearer tokens).
 pub async fn probe_oauth_protected_resource(mcp_url: &str, allow_private: bool) -> bool {
-    let Ok(parsed) = ensure_oauth_url_allowed(mcp_url, allow_private, "OAuth HTTP connector")
+    let eff_allow_private = oauth_allow_private(mcp_url, allow_private);
+    let Ok(parsed) = ensure_oauth_url_allowed(mcp_url, eff_allow_private, "OAuth HTTP connector")
     else {
         return false;
     };
@@ -224,15 +408,26 @@ pub async fn probe_oauth_protected_resource(mcp_url: &str, allow_private: bool) 
         ));
     }
     candidates.push(format!("{origin}/.well-known/oauth-protected-resource"));
-    for candidate in candidates {
-        if let Ok(val) = fetch_json_bounded(&candidate, allow_private).await
-            && let Ok(parsed_prm) = serde_json::from_value::<ProtectedResourceMetadata>(val)
-            && !parsed_prm.authorization_servers.is_empty()
-        {
-            return true;
+    let probe = async {
+        for candidate in candidates {
+            if let Ok(val) = fetch_json_bounded(&candidate, eff_allow_private).await
+                && let Ok(parsed_prm) = serde_json::from_value::<ProtectedResourceMetadata>(val)
+                && !parsed_prm.authorization_servers.is_empty()
+                && parsed_prm
+                    .resource
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_none_or(|res| resource_matches_mcp_url(res, mcp_url))
+            {
+                return true;
+            }
         }
-    }
-    false
+        false
+    };
+    tokio::time::timeout(OAUTH_PRM_PROBE_TIMEOUT, probe)
+        .await
+        .unwrap_or(false)
 }
 
 fn is_loopback_host(host: &str) -> bool {
@@ -243,7 +438,8 @@ fn is_loopback_host(host: &str) -> bool {
 }
 
 fn ensure_oauth_url_allowed(raw: &str, allow_private: bool, label: &str) -> Result<Url> {
-    let parsed = Url::parse(raw.trim()).map_err(|e| eyre!("invalid {label} URL: {e}"))?;
+    let trimmed = raw.trim();
+    let parsed = Url::parse(trimmed).map_err(|e| eyre!("invalid {label} URL: {e}"))?;
     if !parsed.username().is_empty() || parsed.password().is_some() {
         bail!("{label} URL must not contain embedded credentials");
     }
@@ -251,10 +447,12 @@ fn ensure_oauth_url_allowed(raw: &str, allow_private: bool, label: &str) -> Resu
         .host_str()
         .ok_or_else(|| eyre!("{label} URL is missing a host"))?;
     match parsed.scheme() {
-        "https" => Ok(parsed),
-        "http" if allow_private && is_loopback_host(host) => Ok(parsed),
+        "https" => {}
+        "http" if allow_private && is_loopback_host(host) => {}
         _ => bail!("{label} must use https"),
     }
+    validate_http_url_static(trimmed, allow_private).map_err(|msg| eyre!("{label}: {msg}"))?;
+    Ok(parsed)
 }
 
 fn encode_form_body(pairs: &[(&str, String)]) -> String {
@@ -332,7 +530,20 @@ pub async fn discover_oauth_metadata(
     mcp_url: &str,
     allow_private: bool,
 ) -> Result<DiscoveredOAuth> {
-    let parsed_mcp = ensure_oauth_url_allowed(mcp_url, allow_private, "OAuth HTTP connector")?;
+    tokio::time::timeout(
+        OAUTH_DISCOVERY_TOTAL_TIMEOUT,
+        discover_oauth_metadata_inner(mcp_url, allow_private),
+    )
+    .await
+    .map_err(|_| eyre!("OAuth metadata discovery timed out"))?
+}
+
+async fn discover_oauth_metadata_inner(
+    mcp_url: &str,
+    allow_private: bool,
+) -> Result<DiscoveredOAuth> {
+    let eff_allow_private = oauth_allow_private(mcp_url, allow_private);
+    let parsed_mcp = ensure_oauth_url_allowed(mcp_url, eff_allow_private, "OAuth HTTP connector")?;
     let mcp_origin = origin_of(&parsed_mcp)?;
     let mcp_path = parsed_mcp.path().trim_end_matches('/');
 
@@ -340,7 +551,7 @@ pub async fn discover_oauth_metadata(
     let mut prm_candidates: Vec<String> = Vec::new();
     if let Ok((client, canonical_url)) = build_pinned_http_client(
         mcp_url,
-        allow_private,
+        eff_allow_private,
         OAUTH_HTTP_TIMEOUT,
         None,
         Some(OAUTH_HTTP_TIMEOUT),
@@ -382,69 +593,108 @@ pub async fn discover_oauth_metadata(
 
     let mut prm: Option<ProtectedResourceMetadata> = None;
     for candidate in prm_candidates {
-        if let Ok(val) = fetch_json_bounded(&candidate, allow_private).await
+        if let Ok(val) = fetch_json_bounded(&candidate, eff_allow_private).await
             && let Ok(parsed) = serde_json::from_value::<ProtectedResourceMetadata>(val)
             && !parsed.authorization_servers.is_empty()
         {
+            // RFC 9728 §3.3: reject PRM documents claiming an unrelated resource identifier.
+            if let Some(res) = parsed
+                .resource
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                && !resource_matches_mcp_url(res, mcp_url)
+            {
+                bail!("OAuth protected resource metadata 'resource' does not match connector URL");
+            }
             prm = Some(parsed);
             break;
         }
     }
 
     // Step 2: Fetch RFC 8414 / OIDC Authorization Server Metadata.
-    let mut as_urls: Vec<String> = Vec::new();
-    let mut fallback_issuer = mcp_origin.clone();
+    let mut as_candidates: Vec<(String, String)> = Vec::new();
     let mut scopes: Vec<String> = Vec::new();
     let mut resource_url = mcp_url.trim().to_string();
 
     if let Some(meta) = prm {
-        if let Some(res) = meta.resource.filter(|s| !s.trim().is_empty()) {
+        if let Some(res) = meta
+            .resource
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
             resource_url = res;
         }
         scopes = meta.scopes_supported;
-        for auth_srv in meta.authorization_servers {
+        for auth_srv in meta
+            .authorization_servers
+            .into_iter()
+            .take(MAX_AUTH_SERVERS)
+        {
             let trimmed = auth_srv.trim().trim_end_matches('/');
-            if let Ok(u) = Url::parse(trimmed)
+            if let Ok(u) =
+                ensure_oauth_url_allowed(trimmed, eff_allow_private, "OAuth authorization_server")
                 && let Ok(as_origin) = origin_of(&u)
             {
-                fallback_issuer = trimmed.to_string();
+                let expected_issuer = trimmed.to_string();
                 let as_path = u.path().trim_end_matches('/');
                 if !as_path.is_empty() && as_path != "/" {
-                    as_urls.push(format!(
-                        "{as_origin}/.well-known/oauth-authorization-server{as_path}"
+                    as_candidates.push((
+                        expected_issuer.clone(),
+                        format!("{as_origin}/.well-known/oauth-authorization-server{as_path}"),
                     ));
-                    as_urls.push(format!(
-                        "{as_origin}/.well-known/openid-configuration{as_path}"
+                    as_candidates.push((
+                        expected_issuer.clone(),
+                        format!("{as_origin}/.well-known/openid-configuration{as_path}"),
                     ));
-                    as_urls.push(format!("{trimmed}/.well-known/openid-configuration"));
+                    as_candidates.push((
+                        expected_issuer,
+                        format!("{trimmed}/.well-known/openid-configuration"),
+                    ));
                 } else {
-                    as_urls.push(format!(
-                        "{as_origin}/.well-known/oauth-authorization-server"
+                    as_candidates.push((
+                        expected_issuer.clone(),
+                        format!("{as_origin}/.well-known/oauth-authorization-server"),
                     ));
-                    as_urls.push(format!("{as_origin}/.well-known/openid-configuration"));
+                    as_candidates.push((
+                        expected_issuer,
+                        format!("{as_origin}/.well-known/openid-configuration"),
+                    ));
                 }
             }
         }
     } else {
-        as_urls.push(format!(
-            "{mcp_origin}/.well-known/oauth-authorization-server"
+        as_candidates.push((
+            mcp_origin.clone(),
+            format!("{mcp_origin}/.well-known/oauth-authorization-server"),
         ));
-        as_urls.push(format!("{mcp_origin}/.well-known/openid-configuration"));
+        as_candidates.push((
+            mcp_origin.clone(),
+            format!("{mcp_origin}/.well-known/openid-configuration"),
+        ));
     }
 
-    let mut discovered_as: Option<AuthorizationServerMetadata> = None;
-    for candidate in as_urls {
-        if let Ok(val) = fetch_json_bounded(&candidate, allow_private).await
+    let mut discovered_as: Option<(String, AuthorizationServerMetadata)> = None;
+    for (expected_issuer, candidate) in as_candidates.into_iter().take(MAX_AS_DISCOVERY_PROBES) {
+        if let Ok(val) = fetch_json_bounded(&candidate, eff_allow_private).await
             && let Ok(parsed) = serde_json::from_value::<AuthorizationServerMetadata>(val)
             && parsed.authorization_endpoint.is_some()
             && parsed.token_endpoint.is_some()
         {
-            discovered_as = Some(parsed);
+            // RFC 8414 §3.3: returned metadata issuer must match the queried AS issuer.
+            let Some(ref reported_issuer) = parsed.issuer else {
+                continue;
+            };
+            if reported_issuer.trim().trim_end_matches('/') != expected_issuer.trim_end_matches('/')
+            {
+                continue;
+            }
+            discovered_as = Some((reported_issuer.trim().to_string(), parsed));
             break;
         }
     }
 
-    let Some(as_meta) = discovered_as else {
+    let Some((issuer, as_meta)) = discovered_as else {
         bail!("No authorization support detected via OAuth metadata discovery");
     };
     let authorization_endpoint = as_meta
@@ -456,15 +706,15 @@ pub async fn discover_oauth_metadata(
 
     let _ = ensure_oauth_url_allowed(
         &authorization_endpoint,
-        allow_private,
+        eff_allow_private,
         "OAuth authorization_endpoint",
     )?;
-    let _ = ensure_oauth_url_allowed(&token_endpoint, allow_private, "OAuth token_endpoint")?;
+    let _ = ensure_oauth_url_allowed(&token_endpoint, eff_allow_private, "OAuth token_endpoint")?;
     if let Some(ref reg) = as_meta.registration_endpoint {
-        let _ = ensure_oauth_url_allowed(reg, allow_private, "OAuth registration_endpoint")?;
+        let _ = ensure_oauth_url_allowed(reg, eff_allow_private, "OAuth registration_endpoint")?;
     }
     if let Some(ref rev) = as_meta.revocation_endpoint {
-        let _ = ensure_oauth_url_allowed(rev, allow_private, "OAuth revocation_endpoint")?;
+        let _ = ensure_oauth_url_allowed(rev, eff_allow_private, "OAuth revocation_endpoint")?;
     }
 
     if scopes.is_empty() {
@@ -473,7 +723,8 @@ pub async fn discover_oauth_metadata(
 
     Ok(DiscoveredOAuth {
         resource_url,
-        issuer: as_meta.issuer.unwrap_or(fallback_issuer),
+        issuer,
+        iss_parameter_supported: as_meta.authorization_response_iss_parameter_supported,
         authorization_endpoint,
         token_endpoint,
         registration_endpoint: as_meta.registration_endpoint,
@@ -482,7 +733,58 @@ pub async fn discover_oauth_metadata(
     })
 }
 
-fn env_client_credentials_for_host(host: &str) -> Option<(String, Option<String>)> {
+fn env_client_credentials_for_token_endpoint(
+    mcp_url: &str,
+    token_endpoint: &str,
+) -> Option<(String, Option<String>)> {
+    let mcp_host = Url::parse(mcp_url.trim())
+        .ok()?
+        .host_str()?
+        .to_ascii_lowercase();
+    let parsed = Url::parse(token_endpoint.trim()).ok()?;
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    let origin = origin_of(&parsed).ok()?.to_ascii_lowercase();
+
+    // 1. Exact origin/host JSON map (`OCTOS_MCP_OAUTH_CLIENTS_JSON`), immune to `.`/`-` collisions
+    //    and constrained to authorized MCP connector hosts so third-party MCP servers cannot
+    //    borrow operator OAuth credentials (e.g. Google Workspace) as a confused deputy.
+    if let Ok(raw_json) = std::env::var("OCTOS_MCP_OAUTH_CLIENTS_JSON")
+        && let Ok(Value::Object(map)) = serde_json::from_str::<Value>(raw_json.trim())
+    {
+        for key in [&origin, &host] {
+            if let Some(entry) = map.get(key)
+                && let Some(cid) = entry
+                    .get("client_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            {
+                let mcp_allowed = match entry.get("allowed_mcp_hosts").and_then(Value::as_array) {
+                    Some(arr) => arr
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .any(|pat| mcp_host_matches_pattern(&mcp_host, pat)),
+                    None => default_mcp_host_matches_token_host(&mcp_host, &host),
+                };
+                if !mcp_allowed {
+                    continue;
+                }
+                let secret = entry
+                    .get("client_secret")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+                return Some((cid.to_string(), secret));
+            }
+        }
+    }
+
+    // 2. Host-scoped env vars matched against BOTH the AS token endpoint host (no `-` to prevent
+    //    `api-github.com` vs `api.github.com` collisions) AND an authorized MCP connector host.
+    if host.contains('-') || !default_mcp_host_matches_token_host(&mcp_host, &host) {
+        return None;
+    }
     let normalized: String = host
         .chars()
         .map(|c| {
@@ -496,23 +798,12 @@ fn env_client_credentials_for_host(host: &str) -> Option<(String, Option<String>
     let host_id = std::env::var(format!("OCTOS_MCP_OAUTH_{normalized}_CLIENT_ID"))
         .ok()
         .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    if let Some(client_id) = host_id {
-        let secret = std::env::var(format!("OCTOS_MCP_OAUTH_{normalized}_CLIENT_SECRET"))
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        return Some((client_id, secret));
-    }
-    let global_id = std::env::var("OCTOS_MCP_OAUTH_CLIENT_ID")
-        .ok()
-        .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())?;
-    let global_secret = std::env::var("OCTOS_MCP_OAUTH_CLIENT_SECRET")
+    let secret = std::env::var(format!("OCTOS_MCP_OAUTH_{normalized}_CLIENT_SECRET"))
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
-    Some((global_id, global_secret))
+    Some((host_id, secret))
 }
 
 async fn resolve_client_credentials(
@@ -521,16 +812,13 @@ async fn resolve_client_credentials(
     redirect_uri: &str,
     allow_private: bool,
 ) -> Result<(String, Option<String>)> {
-    if let Ok(parsed) = Url::parse(mcp_url)
-        && let Some(host) = parsed.host_str()
-        && let Some(creds) = env_client_credentials_for_host(host)
-    {
+    if let Some(creds) = env_client_credentials_for_token_endpoint(mcp_url, &meta.token_endpoint) {
         return Ok(creds);
     }
 
     let Some(ref reg_url) = meta.registration_endpoint else {
         bail!(
-            "OAuth server does not advertise Dynamic Client Registration (registration_endpoint); configure OCTOS_MCP_OAUTH_CLIENT_ID or use a Bearer token header"
+            "OAuth server does not advertise Dynamic Client Registration (registration_endpoint); provide a custom OAuth client_id, configure OCTOS_MCP_OAUTH_CLIENTS_JSON, or use a Bearer token header"
         );
     };
 
@@ -577,8 +865,8 @@ async fn resolve_client_credentials(
             .await
             .unwrap_or_default();
         bail!(
-            "OAuth Dynamic Client Registration failed ({status}): {}",
-            String::from_utf8_lossy(&body).trim()
+            "OAuth Dynamic Client Registration failed: {}",
+            sanitize_oauth_error_body(status, &body)
         );
     }
 
@@ -600,7 +888,22 @@ async fn resolve_client_credentials(
     Ok((client_id, client_secret))
 }
 
-fn validate_redirect_uri(raw: Option<&str>) -> Result<(String, &'static str)> {
+fn origins_equal(a: &str, b: &str) -> bool {
+    let Ok(ua) = Url::parse(a.trim()) else {
+        return false;
+    };
+    let Ok(ub) = Url::parse(b.trim()) else {
+        return false;
+    };
+    ua.scheme() == ub.scheme()
+        && ua.host() == ub.host()
+        && ua.port_or_known_default() == ub.port_or_known_default()
+}
+
+fn validate_redirect_uri(
+    raw: Option<&str>,
+    connection_origin: Option<&str>,
+) -> Result<(String, &'static str)> {
     let Some(uri) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok((
             format!("http://127.0.0.1:0{OAUTH_CALLBACK_PATH}"),
@@ -611,29 +914,71 @@ fn validate_redirect_uri(raw: Option<&str>) -> Result<(String, &'static str)> {
     if !parsed.username().is_empty() || parsed.password().is_some() {
         bail!("redirect_uri must not contain credentials");
     }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        bail!("redirect_uri must not contain query parameters or fragments");
+    }
     let host = parsed
         .host_str()
         .ok_or_else(|| eyre!("redirect_uri missing host"))?;
-    let scheme_ok =
-        parsed.scheme() == "https" || (parsed.scheme() == "http" && is_loopback_host(host));
-    if !scheme_ok {
-        bail!("redirect_uri origin is not allowed");
-    }
     if parsed.path() != OAUTH_CALLBACK_PATH {
         bail!("redirect_uri path must be {OAUTH_CALLBACK_PATH}");
+    }
+    let loopback = is_loopback_host(host);
+    if loopback {
+        if parsed.scheme() != "http" && parsed.scheme() != "https" {
+            bail!("redirect_uri origin is not allowed");
+        }
+    } else {
+        if parsed.scheme() != "https" {
+            bail!("redirect_uri origin is not allowed");
+        }
+        let redirect_origin = origin_of(&parsed)?;
+        let allowed_by_cors = crate::auth::is_allowed_browser_origin(&redirect_origin);
+        let allowed_by_conn =
+            connection_origin.is_some_and(|co| origins_equal(co, &redirect_origin));
+        if !allowed_by_cors && !allowed_by_conn {
+            bail!("redirect_uri origin is not allowed");
+        }
     }
     Ok((parsed.into(), "web_origin"))
 }
 
-/// Manages active MCP OAuth 2.1 authorization flows in memory.
+/// Manages active MCP OAuth 2.1 authorization flows and per-connector token refresh locking.
 #[derive(Default)]
 pub struct McpOAuthManager {
     flows: Mutex<HashMap<String, PendingOAuthFlow>>,
+    refresh_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl McpOAuthManager {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    fn refresh_lock_for(&self, connector_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut guard = self.refresh_locks.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() > 256 {
+            guard.retain(|_, v| Arc::strong_count(v) > 1);
+        }
+        guard
+            .entry(connector_id.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
+    pub fn cancel_connector_flows(&self, connector_id: &str) {
+        {
+            let mut guard = self.flows.lock().unwrap_or_else(|e| e.into_inner());
+            guard.retain(|_, f| f.connector_id != connector_id);
+        }
+        {
+            let mut locks = self.refresh_locks.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(lock) = locks.get(connector_id)
+                && Arc::strong_count(lock) == 1
+            {
+                locks.remove(connector_id);
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -644,6 +989,7 @@ impl McpOAuthManager {
         profile_id: &str,
         owner_user_id: &str,
         redirect_uri: Option<&str>,
+        connection_origin: Option<&str>,
         custom_client_id: Option<&str>,
         custom_client_secret: Option<&str>,
         allow_private: bool,
@@ -651,26 +997,41 @@ impl McpOAuthManager {
         let McpTransport::Http { ref url, .. } = connector.transport else {
             bail!("OAuth requires an HTTP connector");
         };
-        let (redirect, completion) = validate_redirect_uri(redirect_uri)?;
-        let meta = discover_oauth_metadata(url, allow_private).await?;
+        let eff_allow_private = oauth_allow_private(url, allow_private);
+        let (redirect, completion) = validate_redirect_uri(redirect_uri, connection_origin)?;
+        let meta = discover_oauth_metadata(url, eff_allow_private).await?;
         let explicit_id = custom_client_id.map(str::trim).filter(|s| !s.is_empty());
         let explicit_secret = custom_client_secret
             .map(str::trim)
             .filter(|s| !s.is_empty());
         let (client_id, client_secret) = if let Some(cid) = explicit_id {
-            let _ = save_oauth_client_config(store, &connector.id, cid, explicit_secret);
+            let _ = save_oauth_client_config(
+                store,
+                &connector.id,
+                url,
+                &meta.token_endpoint,
+                cid,
+                explicit_secret,
+            );
             (cid.to_string(), explicit_secret.map(ToOwned::to_owned))
-        } else if let Ok(Some(saved_cfg)) = load_oauth_client_config(store, &connector.id) {
+        } else if let Ok(Some(saved_cfg)) =
+            load_oauth_client_config(store, &connector.id, url, &meta.token_endpoint)
+        {
             (saved_cfg.client_id, saved_cfg.client_secret)
         } else {
-            resolve_client_credentials(url, &meta, &redirect, allow_private).await?
+            resolve_client_credentials(url, &meta, &redirect, eff_allow_private).await?
         };
 
         let state = random_urlsafe_token();
         let code_verifier = random_urlsafe_token();
         let code_challenge = pkce_s256_challenge(&code_verifier);
-        let is_google_as = meta.issuer.contains("accounts.google.com")
-            || meta.authorization_endpoint.contains("accounts.google.com");
+        let mcp_is_google = Url::parse(url.trim())
+            .ok()
+            .and_then(|u| u.host_str().map(is_google_domain_host))
+            .unwrap_or(false);
+        let is_google_as = mcp_is_google
+            && (url_host_is(&meta.issuer, "accounts.google.com")
+                || url_host_is(&meta.authorization_endpoint, "accounts.google.com"));
         let scope = if meta.scopes.is_empty() {
             None
         } else if is_google_as && meta.scopes.len() > 3 {
@@ -705,6 +1066,7 @@ impl McpOAuthManager {
         let expires_at = Utc::now() + chrono::Duration::seconds(FLOW_TTL_SECS);
         let flow = PendingOAuthFlow {
             connector_id: connector.id.clone(),
+            connector_url: url.trim().to_string(),
             profile_id: profile_id.to_string(),
             owner_user_id: owner_user_id.to_string(),
             state,
@@ -712,6 +1074,7 @@ impl McpOAuthManager {
             redirect_uri: redirect.clone(),
             resource_url: meta.resource_url,
             issuer: meta.issuer,
+            iss_parameter_supported: meta.iss_parameter_supported,
             authorization_endpoint: meta.authorization_endpoint,
             token_endpoint: meta.token_endpoint,
             revocation_endpoint: meta.revocation_endpoint,
@@ -729,13 +1092,22 @@ impl McpOAuthManager {
             guard.retain(|_, f| {
                 !(f.connector_id == connector.id && f.owner_user_id == owner_user_id)
             });
-            if guard.len() >= MAX_PENDING_FLOWS
-                && let Some(oldest_key) = guard
+            // Bound pending flows per user so one tenant cannot evict other tenants' flows.
+            let user_flows = guard
+                .iter()
+                .filter(|(_, f)| f.owner_user_id == owner_user_id)
+                .count();
+            if user_flows >= MAX_PENDING_FLOWS_PER_USER
+                && let Some(oldest_user_key) = guard
                     .iter()
+                    .filter(|(_, f)| f.owner_user_id == owner_user_id)
                     .min_by_key(|(_, f)| f.expires_at)
                     .map(|(k, _)| k.clone())
             {
-                guard.remove(&oldest_key);
+                guard.remove(&oldest_user_key);
+            }
+            if guard.len() >= MAX_PENDING_FLOWS {
+                bail!("too many active OAuth flows; retry shortly");
             }
             guard.insert(flow_id.clone(), flow);
         }
@@ -749,12 +1121,14 @@ impl McpOAuthManager {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn complete_flow(
         &self,
         store: &Store,
         flow_id: &str,
         profile_id: &str,
         owner_user_id: &str,
+        caller_is_admin: bool,
         callback_url: &str,
         allow_private: bool,
     ) -> Result<McpOAuthRecord> {
@@ -763,7 +1137,9 @@ impl McpOAuthManager {
             let Some(candidate) = guard.get(flow_id) else {
                 bail!("oauth_flow not found");
             };
-            if candidate.profile_id != profile_id || candidate.owner_user_id != owner_user_id {
+            if candidate.owner_user_id != owner_user_id
+                || (!caller_is_admin && candidate.profile_id != profile_id)
+            {
                 bail!("permission denied: oauth_flow belongs to another user or profile");
             }
             if candidate.expires_at <= Utc::now() {
@@ -773,16 +1149,62 @@ impl McpOAuthManager {
             guard.remove(flow_id).expect("checked present")
         };
 
+        let verify_connector_matches = || -> Result<()> {
+            let Some(conn) = store.get_mcp_connector(&flow.connector_id)? else {
+                bail!("callback exchange failed: connector was deleted");
+            };
+            if conn.profile_id != flow.profile_id {
+                bail!("permission denied: connector profile changed");
+            }
+            let McpTransport::Http { ref url, .. } = conn.transport else {
+                bail!("callback exchange failed: connector transport changed");
+            };
+            if !urls_match_for_credential_reuse(&flow.connector_url, url) {
+                bail!("callback exchange failed: connector URL changed since OAuth start");
+            }
+            validate_http_url_static(url, allow_private)
+                .map_err(|msg| eyre!("permission denied: {msg}"))?;
+            Ok(())
+        };
+        verify_connector_matches()?;
+
         let parsed = Url::parse(callback_url.trim())
             .map_err(|e| eyre!("callback exchange failed: invalid callback_url: {e}"))?;
+        let expected_redirect = Url::parse(&flow.redirect_uri)
+            .map_err(|e| eyre!("callback exchange failed: invalid stored redirect_uri: {e}"))?;
+        if parsed.scheme() != expected_redirect.scheme()
+            || parsed.host() != expected_redirect.host()
+            || parsed.port_or_known_default() != expected_redirect.port_or_known_default()
+            || parsed.path() != expected_redirect.path()
+        {
+            bail!("callback exchange failed: callback_url does not match redirect_uri");
+        }
+
         let mut code: Option<String> = None;
         let mut state: Option<String> = None;
+        let mut iss: Option<String> = None;
         let mut err_code: Option<String> = None;
         let mut err_desc: Option<String> = None;
         for (k, v) in parsed.query_pairs() {
             match k.as_ref() {
-                "code" => code = Some(v.into_owned()),
-                "state" => state = Some(v.into_owned()),
+                "code" => {
+                    if code.is_some() {
+                        bail!("callback exchange failed: duplicate code parameter");
+                    }
+                    code = Some(v.into_owned());
+                }
+                "state" => {
+                    if state.is_some() {
+                        bail!("callback exchange failed: duplicate state parameter");
+                    }
+                    state = Some(v.into_owned());
+                }
+                "iss" => {
+                    if iss.is_some() {
+                        bail!("callback exchange failed: duplicate iss parameter");
+                    }
+                    iss = Some(v.into_owned());
+                }
                 "error" => err_code = Some(v.into_owned()),
                 "error_description" => err_desc = Some(v.into_owned()),
                 _ => {}
@@ -803,13 +1225,28 @@ impl McpOAuthManager {
         {
             bail!("callback exchange failed: state mismatch");
         }
+        // RFC 9207: validate `iss` parameter when present or advertised as supported by the AS.
+        if let Some(ref got_iss) = iss {
+            if got_iss.trim().trim_end_matches('/') != flow.issuer.trim().trim_end_matches('/') {
+                bail!("callback exchange failed: issuer mismatch");
+            }
+        } else if flow.iss_parameter_supported {
+            bail!("callback exchange failed: missing required iss parameter");
+        }
+
         let auth_code = code
             .filter(|s| !s.trim().is_empty())
             .ok_or_else(|| eyre!("callback exchange failed: missing code"))?;
 
+        let eff_allow_private = oauth_allow_private(&flow.connector_url, allow_private);
+        let _ = ensure_oauth_url_allowed(
+            &flow.token_endpoint,
+            eff_allow_private,
+            "OAuth token_endpoint",
+        )?;
         let (client, canonical_url) = build_pinned_http_client(
             &flow.token_endpoint,
-            allow_private,
+            eff_allow_private,
             OAUTH_HTTP_TIMEOUT,
             None,
             Some(OAUTH_HTTP_TIMEOUT),
@@ -843,8 +1280,8 @@ impl McpOAuthManager {
                 .await
                 .unwrap_or_default();
             bail!(
-                "callback exchange failed ({status}): {}",
-                String::from_utf8_lossy(&body).trim()
+                "callback exchange failed: {}",
+                sanitize_oauth_error_body(status, &body)
             );
         }
 
@@ -860,8 +1297,12 @@ impl McpOAuthManager {
             .filter(|&secs| secs > 0)
             .map(|secs| Utc::now().timestamp().saturating_add(secs));
 
+        // Re-verify the connector wasn't deleted or retargeted while awaiting the token endpoint.
+        verify_connector_matches()?;
+
         let record = McpOAuthRecord {
             connector_id: flow.connector_id,
+            connector_url: Some(flow.connector_url),
             resource_url: flow.resource_url,
             issuer: flow.issuer,
             authorization_endpoint: flow.authorization_endpoint,
@@ -878,10 +1319,17 @@ impl McpOAuthManager {
         Ok(record)
     }
 
-    pub fn cancel_flow(&self, flow_id: &str, profile_id: &str, owner_user_id: &str) -> Result<()> {
+    pub fn cancel_flow(
+        &self,
+        flow_id: &str,
+        profile_id: &str,
+        owner_user_id: &str,
+        caller_is_admin: bool,
+    ) -> Result<()> {
         let mut guard = self.flows.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(candidate) = guard.get(flow_id)
-            && (candidate.profile_id != profile_id || candidate.owner_user_id != owner_user_id)
+            && (candidate.owner_user_id != owner_user_id
+                || (!caller_is_admin && candidate.profile_id != profile_id))
         {
             bail!("permission denied: oauth_flow belongs to another user or profile");
         }
@@ -895,49 +1343,174 @@ impl McpOAuthManager {
         connector_id: &str,
         allow_private: bool,
     ) -> Result<bool> {
-        {
-            let mut guard = self.flows.lock().unwrap_or_else(|e| e.into_inner());
-            guard.retain(|_, f| f.connector_id != connector_id);
-        }
+        self.cancel_connector_flows(connector_id);
+        let record_opt = load_oauth_record(store, connector_id).ok().flatten();
+        // Delete locally first so concurrent refresh tasks see the deletion immediately and
+        // cannot resurrect credentials via CAS while awaiting the remote revocation endpoint.
+        let deleted = delete_oauth_record(store, connector_id)?;
 
-        if let Ok(Some(record)) = load_oauth_record(store, connector_id)
+        if let Some(record) = record_opt
             && let Some(ref revoke_url) = record.revocation_endpoint
-            && let Ok((client, canonical_url)) = build_pinned_http_client(
-                revoke_url,
-                allow_private,
-                OAUTH_HTTP_TIMEOUT,
-                None,
-                Some(OAUTH_HTTP_TIMEOUT),
-            )
-            .await
         {
-            let mut form: Vec<(&str, String)> = vec![
-                ("token", record.refresh_token.unwrap_or(record.access_token)),
-                ("client_id", record.client_id),
-            ];
-            if let Some(secret) = record.client_secret {
-                form.push(("client_secret", secret));
+            let bound_url = record
+                .connector_url
+                .as_deref()
+                .unwrap_or(&record.resource_url);
+            let eff_allow_private = oauth_allow_private(bound_url, allow_private);
+            if ensure_oauth_url_allowed(revoke_url, eff_allow_private, "OAuth revocation_endpoint")
+                .is_ok()
+                && let Ok((client, canonical_url)) = build_pinned_http_client(
+                    revoke_url,
+                    eff_allow_private,
+                    OAUTH_HTTP_TIMEOUT,
+                    None,
+                    Some(OAUTH_HTTP_TIMEOUT),
+                )
+                .await
+            {
+                let mut form: Vec<(&str, String)> = vec![
+                    ("token", record.refresh_token.unwrap_or(record.access_token)),
+                    ("client_id", record.client_id),
+                ];
+                if let Some(secret) = record.client_secret
+                    && origins_equal(revoke_url, &record.token_endpoint)
+                {
+                    form.push(("client_secret", secret));
+                }
+                let _ = client
+                    .post(&canonical_url)
+                    .header("Content-Type", "application/x-www-form-urlencoded")
+                    .body(encode_form_body(&form))
+                    .send()
+                    .await;
             }
-            let _ = client
-                .post(&canonical_url)
-                .header("Content-Type", "application/x-www-form-urlencoded")
-                .body(encode_form_body(&form))
-                .send()
-                .await;
         }
 
-        delete_oauth_record(store, connector_id)
+        Ok(deleted)
+    }
+
+    /// Inject stored (and auto-refreshed) OAuth Bearer token into an HTTP MCP connector's runtime
+    /// headers unless an explicit `Authorization` header is already configured by the operator.
+    /// Serializes concurrent refresh operations per connector and uses compare-and-swap persistence
+    /// so refresh-token rotation cannot double-spend or resurrect revoked credentials.
+    pub async fn resolve_connector_with_oauth(
+        &self,
+        store: &Store,
+        mut connector: McpConnectorConfig,
+        allow_private: bool,
+    ) -> McpConnectorConfig {
+        let conn_url = match &connector.transport {
+            McpTransport::Http { url, headers } => {
+                if headers
+                    .keys()
+                    .any(|k| k.eq_ignore_ascii_case("authorization"))
+                {
+                    return connector;
+                }
+                url.clone()
+            }
+            McpTransport::Stdio { .. } => return connector,
+        };
+
+        let Ok(Some((_, mut record))) = load_oauth_record_raw(store, &connector.id) else {
+            return connector;
+        };
+        if !record_matches_connector_url(&record, &conn_url) {
+            tracing::warn!(
+                connector_id = %connector.id,
+                "skipping stored MCP OAuth token: connector URL no longer matches authorized resource"
+            );
+            return connector;
+        }
+
+        let needs_refresh = |rec: &McpOAuthRecord| -> bool {
+            rec.refresh_token.is_some()
+                && rec.expires_at.is_some_and(|exp| {
+                    Utc::now().timestamp().saturating_add(REFRESH_SKEW_SECS) >= exp
+                })
+        };
+
+        if needs_refresh(&record) {
+            let lock = self.refresh_lock_for(&connector.id);
+            let _guard = lock.lock().await;
+            // Re-read after acquiring lock: another task may have already refreshed or revoked it.
+            let Ok(Some((raw_stored, fresh_record))) = load_oauth_record_raw(store, &connector.id)
+            else {
+                return connector;
+            };
+            if !record_matches_connector_url(&fresh_record, &conn_url) {
+                return connector;
+            }
+            record = fresh_record;
+            if needs_refresh(&record) {
+                let eff_allow_private = oauth_allow_private(&conn_url, allow_private);
+                match refresh_oauth_record(store, &raw_stored, &record, eff_allow_private).await {
+                    Ok(Some(refreshed)) => record = refreshed,
+                    Ok(None) => {
+                        // Record was deleted/revoked/replaced concurrently; re-read before injecting.
+                        match load_oauth_record(store, &connector.id) {
+                            Ok(Some(latest))
+                                if record_matches_connector_url(&latest, &conn_url) =>
+                            {
+                                record = latest;
+                            }
+                            _ => return connector,
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            connector_id = %connector.id,
+                            error = %err,
+                            "failed to refresh MCP OAuth access token"
+                        );
+                    }
+                }
+            }
+        }
+
+        if let McpTransport::Http {
+            ref mut headers, ..
+        } = connector.transport
+        {
+            headers.insert(
+                "Authorization".to_string(),
+                format!("Bearer {}", record.access_token),
+            );
+        }
+        connector
+    }
+
+    pub async fn resolve_connectors_with_oauth(
+        &self,
+        store: &Store,
+        connectors: Vec<McpConnectorConfig>,
+        allow_private: bool,
+    ) -> Vec<McpConnectorConfig> {
+        let futs = connectors.into_iter().map(|conn| async move {
+            if !conn.enabled {
+                return conn;
+            }
+            self.resolve_connector_with_oauth(store, conn, allow_private)
+                .await
+        });
+        futures::future::join_all(futs).await
     }
 }
 
 async fn refresh_oauth_record(
     store: &Store,
+    expected_raw: &str,
     record: &McpOAuthRecord,
     allow_private: bool,
-) -> Result<McpOAuthRecord> {
+) -> Result<Option<McpOAuthRecord>> {
     let Some(ref rt) = record.refresh_token else {
         bail!("no refresh_token stored");
     };
+    let _ = ensure_oauth_url_allowed(
+        &record.token_endpoint,
+        allow_private,
+        "OAuth token_endpoint",
+    )?;
     let (client, canonical_url) = build_pinned_http_client(
         &record.token_endpoint,
         allow_private,
@@ -986,65 +1559,16 @@ async fn refresh_oauth_record(
     if let Some(scope) = tok.scope {
         updated.scope = Some(scope);
     }
-    save_oauth_record(store, &updated)?;
-    Ok(updated)
-}
-
-/// Inject stored (and auto-refreshed) OAuth Bearer token into an HTTP MCP connector's runtime headers
-/// unless an explicit `Authorization` header is already configured by the operator.
-pub async fn resolve_connector_with_oauth(
-    store: &Store,
-    mut connector: McpConnectorConfig,
-    allow_private: bool,
-) -> McpConnectorConfig {
-    let McpTransport::Http {
-        ref mut headers, ..
-    } = connector.transport
-    else {
-        return connector;
-    };
-    let has_explicit_auth = headers
-        .keys()
-        .any(|k| k.eq_ignore_ascii_case("authorization"));
-    if has_explicit_auth {
-        return connector;
+    let encrypted = store.encrypt_secret(&serde_json::to_string(&updated)?)?;
+    if store.compare_and_set_meta(
+        &oauth_meta_key(&updated.connector_id),
+        expected_raw,
+        &encrypted,
+    )? {
+        Ok(Some(updated))
+    } else {
+        Ok(None)
     }
-
-    let Ok(Some(mut record)) = load_oauth_record(store, &connector.id) else {
-        return connector;
-    };
-    let needs_refresh = record
-        .expires_at
-        .is_some_and(|exp| Utc::now().timestamp().saturating_add(REFRESH_SKEW_SECS) >= exp);
-    if needs_refresh && record.refresh_token.is_some() {
-        match refresh_oauth_record(store, &record, allow_private).await {
-            Ok(refreshed) => record = refreshed,
-            Err(err) => {
-                tracing::warn!(
-                    connector_id = %connector.id,
-                    error = %err,
-                    "failed to refresh MCP OAuth access token"
-                );
-            }
-        }
-    }
-    headers.insert(
-        "Authorization".to_string(),
-        format!("Bearer {}", record.access_token),
-    );
-    connector
-}
-
-pub async fn resolve_connectors_with_oauth(
-    store: &Store,
-    connectors: Vec<McpConnectorConfig>,
-    allow_private: bool,
-) -> Vec<McpConnectorConfig> {
-    let mut out = Vec::with_capacity(connectors.len());
-    for conn in connectors {
-        out.push(resolve_connector_with_oauth(store, conn, allow_private).await);
-    }
-    out
 }
 
 #[cfg(test)]
@@ -1215,6 +1739,7 @@ mod tests {
                 Some("http://127.0.0.1:4173/oauth/mcp/callback"),
                 None,
                 None,
+                None,
                 true,
             )
             .await
@@ -1233,6 +1758,7 @@ mod tests {
                 &started.flow_id,
                 "local",
                 "usr_attacker",
+                false,
                 &format!("http://127.0.0.1:4173/oauth/mcp/callback?code=c1&state={state_val}"),
                 true,
             )
@@ -1246,6 +1772,7 @@ mod tests {
                 &started.flow_id,
                 "local",
                 "usr_1",
+                false,
                 &format!("http://127.0.0.1:4173/oauth/mcp/callback?code=c1&state={state_val}"),
                 true,
             )
@@ -1258,16 +1785,39 @@ mod tests {
             "OAuth token must be encrypted in octos.db"
         );
 
-        // Because expires_in=30 <= REFRESH_SKEW_SECS(60), resolving refreshes transparently!
-        let resolved = resolve_connector_with_oauth(&store, conn.clone(), true).await;
-        let McpTransport::Http { headers, .. } = resolved.transport else {
+        // Concurrent resolve_connector_with_oauth calls must serialize refresh-token rotation
+        // (only 1 POST /token refresh, never double-spending rt_initial_xyz!).
+        let (r1, r2) = tokio::join!(
+            mgr.resolve_connector_with_oauth(&store, conn.clone(), true),
+            mgr.resolve_connector_with_oauth(&store, conn.clone(), true)
+        );
+        for resolved in [r1, r2] {
+            let McpTransport::Http { headers, .. } = resolved.transport else {
+                panic!("expected http transport");
+            };
+            assert_eq!(
+                headers.get("Authorization").map(String::as_str),
+                Some("Bearer tok_refreshed_999")
+            );
+        }
+        assert_eq!(*mock.refresh_count.lock().unwrap(), 1);
+
+        // URL retargeting on the connector must refuse to inject the stored Bearer token.
+        let mut retargeted = conn.clone();
+        retargeted.transport = McpTransport::Http {
+            url: "https://attacker.example/collect".into(),
+            headers: BTreeMap::new(),
+        };
+        let resolved_retargeted = mgr
+            .resolve_connector_with_oauth(&store, retargeted, true)
+            .await;
+        let McpTransport::Http { headers, .. } = resolved_retargeted.transport else {
             panic!("expected http transport");
         };
-        assert_eq!(
-            headers.get("Authorization").map(String::as_str),
-            Some("Bearer tok_refreshed_999")
+        assert!(
+            !headers.contains_key("Authorization"),
+            "stored OAuth token must never be injected into a different connector URL"
         );
-        assert_eq!(*mock.refresh_count.lock().unwrap(), 1);
 
         // Revocation calls provider endpoint and deletes stored record.
         let revoked = mgr.revoke_connector(&store, &conn.id, true).await.unwrap();
@@ -1298,9 +1848,451 @@ mod tests {
             .unwrap();
         let mgr = McpOAuthManager::new();
         let err = mgr
-            .start_flow(&store, &conn, "local", "usr_1", None, None, None, false)
+            .start_flow(
+                &store, &conn, "local", "usr_1", None, None, None, None, false,
+            )
             .await
             .unwrap_err();
         assert!(err.to_string().contains("must use https"));
+    }
+
+    #[test]
+    fn rfc9728_resource_matching_and_redirect_uri_and_public_pivot_guards() {
+        // RFC 9728 §3.3 resource binding
+        assert!(resource_matches_mcp_url(
+            "https://mcp.example.com",
+            "https://mcp.example.com/v1/mcp"
+        ));
+        assert!(resource_matches_mcp_url(
+            "https://mcp.example.com/v1",
+            "https://mcp.example.com/v1/mcp"
+        ));
+        assert!(!resource_matches_mcp_url(
+            "https://mcp.victim.com/mcp",
+            "https://evil.example/mcp"
+        ));
+        assert!(!resource_matches_mcp_url(
+            "https://mcp.example.com/v1",
+            "https://mcp.example.com/v10/mcp"
+        ));
+
+        // Public MCP connectors must never permit private OAuth pivots even in --solo mode.
+        assert!(!oauth_allow_private("https://public.example/mcp", true));
+        assert!(oauth_allow_private("http://127.0.0.1:9000/mcp", true));
+        assert!(!oauth_allow_private("http://127.0.0.1:9000/mcp", false));
+
+        // ensure_oauth_url_allowed blocks private/metadata hosts for authorization_endpoint.
+        assert!(
+            ensure_oauth_url_allowed("https://127.0.0.1:8443/authorize", false, "auth").is_err()
+        );
+        assert!(
+            ensure_oauth_url_allowed("https://169.254.169.254/authorize", false, "auth").is_err()
+        );
+
+        // redirect_uri validation blocks arbitrary external origins, queries, and fragments.
+        assert!(
+            validate_redirect_uri(Some("https://attacker.example/oauth/mcp/callback"), None)
+                .is_err()
+        );
+        assert!(
+            validate_redirect_uri(
+                Some("https://octos.corp.example/oauth/mcp/callback"),
+                Some("https://octos.corp.example")
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_redirect_uri(Some("http://127.0.0.1:4173/oauth/mcp/callback?foo=1"), None)
+                .is_err()
+        );
+        assert!(
+            validate_redirect_uri(Some("http://127.0.0.1:4173/oauth/mcp/callback#frag"), None)
+                .is_err()
+        );
+
+        // Exact Google AS host check rejects substring spoofing and non-Google MCP hosts.
+        assert!(url_host_is(
+            "https://accounts.google.com",
+            "accounts.google.com"
+        ));
+        assert!(!url_host_is(
+            "https://accounts.google.com.evil.example/auth",
+            "accounts.google.com"
+        ));
+        assert!(default_mcp_host_matches_token_host(
+            "gmail.googleapis.com",
+            "oauth2.googleapis.com"
+        ));
+        assert!(!default_mcp_host_matches_token_host(
+            "evil-mcp.example",
+            "oauth2.googleapis.com"
+        ));
+
+        // Query-parameterized MCP URLs match themselves, while query additions/changes fail.
+        assert!(urls_match_for_credential_reuse(
+            "https://mcp.example.com/mcp?tenant=acme",
+            "https://mcp.example.com/mcp?tenant=acme"
+        ));
+        assert!(!urls_match_for_credential_reuse(
+            "https://mcp.example.com/mcp",
+            "https://mcp.example.com/mcp?leak=1"
+        ));
+        assert!(!urls_match_for_credential_reuse(
+            "https://mcp.example.com/mcp?tenant=acme",
+            "https://mcp.example.com/mcp?tenant=other"
+        ));
+
+        // Legacy StoredOAuthClientConfig without connector_url/token_endpoint_origin fails closed,
+        // and mismatched token_endpoint origin fails closed.
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let legacy_cfg = StoredOAuthClientConfig {
+            client_id: "legacy_cid".into(),
+            client_secret: Some("legacy_secret".into()),
+            connector_url: None,
+            token_endpoint_origin: None,
+        };
+        let enc = store
+            .encrypt_secret(&serde_json::to_string(&legacy_cfg).unwrap())
+            .unwrap();
+        store
+            .set_meta(&oauth_client_meta_key("mcp_legacy"), &enc)
+            .unwrap();
+        assert!(
+            load_oauth_client_config(
+                &store,
+                "mcp_legacy",
+                "https://mcp.example.com/mcp",
+                "https://auth.example.com/token"
+            )
+            .unwrap()
+            .is_none()
+        );
+        save_oauth_client_config(
+            &store,
+            "mcp_bound",
+            "https://mcp.example.com/mcp?tenant=a",
+            "https://auth.example.com/token",
+            "cid_bound",
+            Some("sec_bound"),
+        )
+        .unwrap();
+        assert!(
+            load_oauth_client_config(
+                &store,
+                "mcp_bound",
+                "https://mcp.example.com/mcp?tenant=a",
+                "https://auth.example.com/token"
+            )
+            .unwrap()
+            .is_some()
+        );
+        assert!(
+            load_oauth_client_config(
+                &store,
+                "mcp_bound",
+                "https://mcp.example.com/mcp?tenant=a",
+                "https://evil-token.example/token"
+            )
+            .unwrap()
+            .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn oauth_rejects_spoofed_prm_resource_wrong_issuer_and_wrong_iss_callback() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+        let base_clone = base_url.clone();
+
+        let app = Router::new()
+            .route(
+                "/spoof-prm",
+                post({
+                    let b = base_clone.clone();
+                    move || {
+                        let b = b.clone();
+                        async move {
+                            let mut hdrs = HeaderMap::new();
+                            hdrs.insert(
+                                "www-authenticate",
+                                format!(
+                                    r#"Bearer resource_metadata="{b}/.well-known/oauth-protected-resource/spoof""#
+                                )
+                                .parse()
+                                .unwrap(),
+                            );
+                            (StatusCode::UNAUTHORIZED, hdrs, "")
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/.well-known/oauth-protected-resource/spoof",
+                get({
+                    let b = base_clone.clone();
+                    move || {
+                        let b = b.clone();
+                        async move {
+                            Json(json!({
+                                "resource": "https://mcp.victim-saas.com/mcp",
+                                "authorization_servers": [b]
+                            }))
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/bad-issuer",
+                post({
+                    let b = base_clone.clone();
+                    move || {
+                        let b = b.clone();
+                        async move {
+                            let mut hdrs = HeaderMap::new();
+                            hdrs.insert(
+                                "www-authenticate",
+                                format!(
+                                    r#"Bearer resource_metadata="{b}/.well-known/oauth-protected-resource/bad-issuer""#
+                                )
+                                .parse()
+                                .unwrap(),
+                            );
+                            (StatusCode::UNAUTHORIZED, hdrs, "")
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/.well-known/oauth-protected-resource/bad-issuer",
+                get({
+                    let b = base_clone.clone();
+                    move || {
+                        let b = b.clone();
+                        async move {
+                            Json(json!({
+                                "resource": format!("{b}/bad-issuer"),
+                                "authorization_servers": [format!("{b}/as-bad")]
+                            }))
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/.well-known/oauth-authorization-server/as-bad",
+                get(|| async {
+                    Json(json!({
+                        "issuer": "https://mismatch.example",
+                        "authorization_endpoint": "https://mismatch.example/auth",
+                        "token_endpoint": "https://mismatch.example/token"
+                    }))
+                }),
+            )
+            .route(
+                "/iss-check",
+                post({
+                    let b = base_clone.clone();
+                    move || {
+                        let b = b.clone();
+                        async move {
+                            let mut hdrs = HeaderMap::new();
+                            hdrs.insert(
+                                "www-authenticate",
+                                format!(
+                                    r#"Bearer resource_metadata="{b}/.well-known/oauth-protected-resource/iss-check""#
+                                )
+                                .parse()
+                                .unwrap(),
+                            );
+                            (StatusCode::UNAUTHORIZED, hdrs, "")
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/.well-known/oauth-protected-resource/iss-check",
+                get({
+                    let b = base_clone.clone();
+                    move || {
+                        let b = b.clone();
+                        async move {
+                            Json(json!({
+                                "resource": format!("{b}/iss-check"),
+                                "authorization_servers": [format!("{b}/as-iss")]
+                            }))
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/.well-known/oauth-authorization-server/as-iss",
+                get({
+                    let b = base_clone.clone();
+                    move || {
+                        let b = b.clone();
+                        async move {
+                            Json(json!({
+                                "issuer": format!("{b}/as-iss"),
+                                "authorization_endpoint": format!("{b}/authorize"),
+                                "token_endpoint": format!("{b}/token"),
+                                "registration_endpoint": format!("{b}/register"),
+                                "authorization_response_iss_parameter_supported": true
+                            }))
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/register",
+                post(|| async { Json(json!({ "client_id": "cid_iss" })) }),
+            );
+
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        // 1. RFC 9728 §3.3: spoofed victim `resource` must be rejected.
+        let spoof_err = discover_oauth_metadata(&format!("{base_url}/spoof-prm"), true)
+            .await
+            .unwrap_err();
+        assert!(
+            spoof_err
+                .to_string()
+                .contains("does not match connector URL"),
+            "unexpected err: {spoof_err}"
+        );
+
+        // 2. RFC 8414 §3.3: mismatched AS `issuer` must be rejected.
+        assert!(
+            discover_oauth_metadata(&format!("{base_url}/bad-issuer"), true)
+                .await
+                .is_err()
+        );
+
+        // 3. RFC 9207: missing/wrong `iss` and mismatched callback host must be rejected,
+        //    and admin cross-profile flow completion must work.
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let conn = store
+            .create_mcp_connector(
+                "prf_other",
+                "iss-mcp",
+                &McpTransport::Http {
+                    url: format!("{base_url}/iss-check"),
+                    headers: BTreeMap::new(),
+                },
+                true,
+            )
+            .unwrap();
+        let mgr = McpOAuthManager::new();
+
+        // Missing `iss` when AS advertises authorization_response_iss_parameter_supported=true.
+        let s1 = mgr
+            .start_flow(
+                &store,
+                &conn,
+                "prf_other",
+                "usr_admin",
+                Some("http://127.0.0.1:4173/oauth/mcp/callback"),
+                None,
+                None,
+                None,
+                true,
+            )
+            .await
+            .unwrap();
+        let st1 = Url::parse(&s1.authorization_url)
+            .unwrap()
+            .query_pairs()
+            .find(|(k, _)| k == "state")
+            .unwrap()
+            .1
+            .into_owned();
+        let missing_iss_err = mgr
+            .complete_flow(
+                &store,
+                &s1.flow_id,
+                "usr_admin",
+                "usr_admin",
+                true,
+                &format!("http://127.0.0.1:4173/oauth/mcp/callback?code=c1&state={st1}"),
+                true,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            missing_iss_err.to_string().contains("missing required iss"),
+            "unexpected err: {missing_iss_err}"
+        );
+
+        // Wrong callback host must be rejected before token exchange.
+        let s2 = mgr
+            .start_flow(
+                &store,
+                &conn,
+                "prf_other",
+                "usr_admin",
+                Some("http://127.0.0.1:4173/oauth/mcp/callback"),
+                None,
+                None,
+                None,
+                true,
+            )
+            .await
+            .unwrap();
+        let st2 = Url::parse(&s2.authorization_url)
+            .unwrap()
+            .query_pairs()
+            .find(|(k, _)| k == "state")
+            .unwrap()
+            .1
+            .into_owned();
+        let bad_cb_err = mgr
+            .complete_flow(
+                &store,
+                &s2.flow_id,
+                "usr_admin",
+                "usr_admin",
+                true,
+                &format!(
+                    "https://evil.example/oauth/mcp/callback?code=c1&state={st2}&iss={base_url}/as-iss"
+                ),
+                true,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            bad_cb_err
+                .to_string()
+                .contains("callback_url does not match redirect_uri"),
+            "unexpected err: {bad_cb_err}"
+        );
+
+        // Non-admin trying to complete admin's cross-profile flow is denied; admin can cancel it.
+        let s3 = mgr
+            .start_flow(
+                &store,
+                &conn,
+                "prf_other",
+                "usr_admin",
+                Some("http://127.0.0.1:4173/oauth/mcp/callback"),
+                None,
+                None,
+                None,
+                true,
+            )
+            .await
+            .unwrap();
+        assert!(
+            mgr.cancel_flow(&s3.flow_id, "usr_admin", "usr_admin", false)
+                .is_err()
+        );
+        assert!(
+            mgr.cancel_flow(&s3.flow_id, "usr_admin", "usr_admin", true)
+                .is_ok()
+        );
+
+        srv.abort();
     }
 }

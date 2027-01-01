@@ -153,6 +153,15 @@ impl Store {
         Ok(())
     }
 
+    pub fn compare_and_set_meta(&self, key: &str, expected: &str, value: &str) -> Result<bool> {
+        let conn = self.lock_conn();
+        let rows = conn.execute(
+            "UPDATE kv_meta SET value = ?2, updated_at_ms = ?3 WHERE key = ?1 AND value = ?4",
+            params![key, value, now_ms(), expected],
+        )?;
+        Ok(rows > 0)
+    }
+
     pub fn delete_meta(&self, key: &str) -> Result<bool> {
         let conn = self.lock_conn();
         let rows = conn.execute("DELETE FROM kv_meta WHERE key = ?1", params![key])?;

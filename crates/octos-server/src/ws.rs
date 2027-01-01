@@ -32,6 +32,12 @@ pub async fn ws_upgrade(
     if let Err(status) = require_allowed_origin_if_present(&headers) {
         return (status, "origin not allowed").into_response();
     }
+    let verified_origin = headers
+        .get(axum::http::header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
 
     let wants_bearer_proto = headers
         .get(SEC_WEBSOCKET_PROTOCOL)
@@ -47,7 +53,7 @@ pub async fn ws_upgrade(
         ws
     };
 
-    ws.on_upgrade(move |socket| handle_socket(socket, state, identity))
+    ws.on_upgrade(move |socket| handle_socket(socket, state, identity, verified_origin))
 }
 
 fn revalidate_ws_identity(
@@ -221,7 +227,12 @@ pub(crate) fn update_authorized_subscriptions_from_rpc(
     }
 }
 
-async fn handle_socket(socket: WebSocket, state: Arc<AppState>, identity: AuthIdentity) {
+async fn handle_socket(
+    socket: WebSocket,
+    state: Arc<AppState>,
+    identity: AuthIdentity,
+    verified_origin: Option<String>,
+) {
     let (mut ws_tx, mut ws_rx) = socket.split();
     let (out_tx, mut out_rx) = mpsc::channel::<String>(256);
     let subscribed_sessions: Arc<RwLock<HashSet<String>>> = Arc::new(RwLock::new(HashSet::new()));
@@ -406,6 +417,7 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, identity: AuthId
         let out_cl = out_tx.clone();
         let subs_cl = subscribed_sessions.clone();
         let conn_cl = connection_id.clone();
+        let origin_cl = verified_origin.clone();
         let Ok(permit) = inflight_sem.clone().try_acquire_owned() else {
             let err = RpcError::new(
                 octos_ui_protocol::rpc_error_codes::UNAVAILABLE,
@@ -429,10 +441,11 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, identity: AuthId
                     return;
                 }
             };
-            let reply_text = match crate::rpc::dispatch_with_connection(
+            let reply_text = match crate::rpc::dispatch_with_connection_and_origin(
                 &state_cl,
                 &fresh_identity,
                 Some(&conn_cl),
+                origin_cl.as_deref(),
                 &method,
                 params,
             )
