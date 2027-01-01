@@ -2828,6 +2828,52 @@
       "context_window": 1048576,
       "max_output": 131072,
       "default": true
+    },
+    {
+      "provider": "aiapi-network/deepseek-v4.1-flash",
+      "supports_vision": true,
+      "supports_tools": true,
+      "type": "fast",
+      "stability": 1.0,
+      "tool_avg_ms": 0,
+      "p95_ms": 0,
+      "score": 0.0,
+      "ds_output": 0,
+      "cost_in": 0.0648,
+      "cost_out": 0.2304,
+      "context_window": 1048576,
+      "max_output": 384000,
+      "default": true
+    },
+    {
+      "provider": "aiapi-network/glm-5.3-flash",
+      "supports_vision": true,
+      "supports_tools": true,
+      "type": "fast",
+      "stability": 1.0,
+      "tool_avg_ms": 0,
+      "p95_ms": 0,
+      "score": 0.0,
+      "ds_output": 0,
+      "cost_in": 0.039,
+      "cost_out": 0.13,
+      "context_window": 1048576,
+      "max_output": 131072
+    },
+    {
+      "provider": "aiapi-network/gpt-6.1-terra",
+      "supports_vision": true,
+      "supports_tools": true,
+      "type": "strong",
+      "stability": 1.0,
+      "tool_avg_ms": 0,
+      "p95_ms": 0,
+      "score": 0.0,
+      "ds_output": 0,
+      "cost_in": 0.75,
+      "cost_out": 3.75,
+      "context_window": 1050000,
+      "max_output": 128000
     }
   ]
 }
