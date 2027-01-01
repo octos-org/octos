@@ -1169,10 +1169,13 @@ pub async fn dispatch_with_connection(
             let started = state
                 .mcp_oauth
                 .start_flow(
+                    &state.store,
                     &connector,
                     profile_id,
                     &identity.user.id,
                     p.redirect_uri.as_deref(),
+                    p.client_id.as_deref(),
+                    p.client_secret.as_deref(),
                     allow_private_urls(state.config.solo_mode),
                 )
                 .await
