@@ -201,6 +201,22 @@ impl Drop for HubTurnClear {
     }
 }
 
+fn permission_rank(p: PermissionProfile) -> u8 {
+    match p {
+        PermissionProfile::ReadOnly => 0,
+        PermissionProfile::Sandbox => 1,
+        PermissionProfile::Full => 2,
+    }
+}
+
+fn min_permission(a: PermissionProfile, b: PermissionProfile) -> PermissionProfile {
+    if permission_rank(a) <= permission_rank(b) {
+        a
+    } else {
+        b
+    }
+}
+
 fn check_single_goal_principal(
     state: &AppState,
     user_id: &str,
@@ -412,20 +428,19 @@ async fn execute_goal_turn(
             let Some(current) = state.store.get_goal(&goal.id).map_err(store_err)? else {
                 return Ok(goal);
             };
-            let is_cancelled = matches!(current.status, GoalStatus::Paused | GoalStatus::Cancelled)
-                || err.contains("interrupted")
-                || err.contains("cancelled");
+            let goal_halted = matches!(current.status, GoalStatus::Paused | GoalStatus::Cancelled);
+            let run_cancelled = goal_halted || slot_handle.is_cancelled();
             if let Some(ref run) = run_record {
                 let _ = state.store.finish_goal_run(
                     &run.id,
-                    if is_cancelled { "cancelled" } else { "failed" },
+                    if run_cancelled { "cancelled" } else { "failed" },
                     None,
                     None,
                     Some(&err),
                     &[],
                 );
             }
-            if is_cancelled {
+            if goal_halted {
                 return Ok(current);
             }
             state
@@ -438,18 +453,19 @@ async fn execute_goal_turn(
             let Some(current) = state.store.get_goal(&goal.id).map_err(store_err)? else {
                 return Ok(goal);
             };
-            let is_cancelled = matches!(current.status, GoalStatus::Paused | GoalStatus::Cancelled);
+            let goal_halted = matches!(current.status, GoalStatus::Paused | GoalStatus::Cancelled);
+            let run_cancelled = goal_halted || slot_handle.is_cancelled();
             if let Some(ref run) = run_record {
                 let _ = state.store.finish_goal_run(
                     &run.id,
-                    if is_cancelled { "cancelled" } else { "failed" },
+                    if run_cancelled { "cancelled" } else { "failed" },
                     None,
                     None,
                     Some("goal turn ended without terminal event"),
                     &[],
                 );
             }
-            if is_cancelled {
+            if goal_halted {
                 return Ok(current);
             }
             state
@@ -1002,6 +1018,15 @@ pub async fn handle_goal_create(
     identity: &AuthIdentity,
     p: GoalCreateParams,
 ) -> Result<Value, RpcError> {
+    handle_goal_create_with_permission_cap(state, identity, p, None).await
+}
+
+pub(crate) async fn handle_goal_create_with_permission_cap(
+    state: &Arc<AppState>,
+    identity: &AuthIdentity,
+    p: GoalCreateParams,
+    max_permission: Option<PermissionProfile>,
+) -> Result<Value, RpcError> {
     let profile_id = p.profile_id.unwrap_or_else(|| identity.user.id.clone());
     if !identity.is_admin() && profile_id != identity.user.id {
         return Err(RpcError::permission_denied(
@@ -1022,6 +1047,13 @@ pub async fn handle_goal_create(
         if !identity.is_admin() && sess.owner_user_id != identity.user.id {
             return Err(RpcError::permission_denied(
                 "cannot bind a goal to a session owned by another user",
+            ));
+        }
+        if let Some(cap) = max_permission
+            && permission_rank(sess.permission_profile) > permission_rank(cap)
+        {
+            return Err(RpcError::permission_denied(
+                "cannot bind a goal to a session with higher permissions than the current turn",
             ));
         }
         (sess.workspace_root, sess.session_id)
@@ -1088,19 +1120,35 @@ pub async fn handle_goal_create(
                 Some(&format!("Goal: {}", p.title.trim())),
             )
             .map_err(store_err)?;
-        if let Some(ch) = delivery_channel.as_ref() {
-            let desired_perm = match ch.permission_profile {
-                PermissionProfile::Full if !state.config.solo_mode && !identity.is_admin() => {
+        let mut desired_perm = if let Some(ch) = delivery_channel.as_ref() {
+            let target_is_admin = if profile_id == identity.user.id {
+                identity.is_admin()
+            } else {
+                state
+                    .store
+                    .get_user(&profile_id)
+                    .map_err(store_err)?
+                    .is_some_and(|u| u.role == UserRole::Admin)
+            };
+            match ch.permission_profile {
+                PermissionProfile::Full
+                    if !state.config.solo_mode && !(identity.is_admin() && target_is_admin) =>
+                {
                     PermissionProfile::Sandbox
                 }
                 other => other,
-            };
-            if desired_perm != sess.permission_profile {
-                state
-                    .store
-                    .update_session_permission(&sess.session_id, desired_perm)
-                    .map_err(store_err)?;
             }
+        } else {
+            sess.permission_profile
+        };
+        if let Some(cap) = max_permission {
+            desired_perm = min_permission(desired_perm, cap);
+        }
+        if desired_perm != sess.permission_profile {
+            state
+                .store
+                .update_session_permission(&sess.session_id, desired_perm)
+                .map_err(store_err)?;
         }
         (ws, sess.session_id)
     };
@@ -1239,17 +1287,12 @@ pub async fn handle_goal_redeliver(
     let _ = authorize_delivery_channel(state, identity, Some(&channel_id))?;
 
     let run = if let Some(ref rid) = p.run_id {
-        let found = state
+        state
             .store
             .get_goal_run(rid)
             .map_err(store_err)?
-            .ok_or_else(|| RpcError::not_found(format!("goal run not found: {rid}")))?;
-        if found.goal_id != goal.id {
-            return Err(RpcError::permission_denied(
-                "run does not belong to specified goal",
-            ));
-        }
-        found
+            .filter(|r| r.goal_id == goal.id)
+            .ok_or_else(|| RpcError::not_found(format!("goal run not found: {rid}")))?
     } else {
         state
             .store
@@ -1272,6 +1315,10 @@ pub async fn handle_goal_redeliver(
         .get_session(&goal.session_id)
         .map_err(store_err)?
         .ok_or_else(|| RpcError::not_found(format!("session not found: {}", goal.session_id)))?;
+
+    if let Some(reason) = check_goal_owner_access(state, &goal, &sess)? {
+        return Err(RpcError::permission_denied(reason));
+    }
 
     let attached: Vec<(String, String, Option<String>)> = run
         .deliverables

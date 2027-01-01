@@ -1601,3 +1601,253 @@ async fn recurring_cron_goal_inherits_im_permission_and_survives_goal_complete_m
 
     srv.abort();
 }
+
+#[tokio::test]
+async fn admin_creating_goal_for_non_admin_clamps_full_channel_to_sandbox() {
+    let (dir, st) = mk_state();
+    let admin = st
+        .store
+        .create_user("admin-target@octos.test", "Admin", UserRole::Admin)
+        .unwrap();
+    let regular = st
+        .store
+        .create_user("regular-target@octos.test", "Regular", UserRole::User)
+        .unwrap();
+    let reg_ws = st.store.personal_workspace_dir(&regular.id).unwrap();
+    std::fs::create_dir_all(&reg_ws).unwrap();
+
+    let full_ch = st
+        .im
+        .store
+        .insert(crate::im::ImChannelConfig {
+            id: "im_admin_full_for_user".into(),
+            owner_user_id: admin.id.clone(),
+            profile_id: admin.id.clone(),
+            provider: crate::im::ImProvider::Telegram,
+            name: "Admin Full TG".into(),
+            enabled: true,
+            workspace_root: dir.path().to_string_lossy().to_string(),
+            permission_profile: PermissionProfile::Full,
+            require_mention_in_groups: true,
+            polling_enabled: false,
+            allowed_senders: vec![],
+            credentials: crate::im::ImCredentials::default(),
+            recent_chats: vec![],
+            generation: 1,
+            webhook_secret_path: "sec_af".into(),
+            created_at: 0,
+            updated_at: 0,
+        })
+        .unwrap();
+
+    let created = dispatch(
+        &st,
+        &mk_id(admin),
+        methods::GOAL_CREATE,
+        json!({
+            "title": "Delegated User Goal",
+            "prompt": "Check status",
+            "profile_id": regular.id,
+            "workspace_root": reg_ws.to_string_lossy().to_string(),
+            "cron_expr": "0 9 * * *",
+            "delivery_channel_id": full_ch.id,
+        }),
+    )
+    .await
+    .unwrap();
+    let goal: GoalRecord = serde_json::from_value(created["goal"].clone()).unwrap();
+    let sess = st.store.get_session(&goal.session_id).unwrap().unwrap();
+    assert_eq!(sess.owner_user_id, regular.id);
+    assert_eq!(sess.permission_profile, PermissionProfile::Sandbox);
+}
+
+#[tokio::test]
+async fn goal_redeliver_checks_owner_access_and_hides_cross_goal_run_ids() {
+    let (dir, st) = mk_state();
+    let owner = st
+        .store
+        .create_user("demoted@octos.test", "Demoted", UserRole::Admin)
+        .unwrap();
+    let ch = st
+        .im
+        .store
+        .insert(crate::im::ImChannelConfig {
+            id: "im_demoted_tg".into(),
+            owner_user_id: owner.id.clone(),
+            profile_id: owner.id.clone(),
+            provider: crate::im::ImProvider::Telegram,
+            name: "Demoted TG".into(),
+            enabled: true,
+            workspace_root: dir.path().to_string_lossy().to_string(),
+            permission_profile: PermissionProfile::Full,
+            require_mention_in_groups: true,
+            polling_enabled: false,
+            allowed_senders: vec![],
+            credentials: crate::im::ImCredentials::default(),
+            recent_chats: vec![],
+            generation: 1,
+            webhook_secret_path: "sec_dem".into(),
+            created_at: 0,
+            updated_at: 0,
+        })
+        .unwrap();
+
+    let created1 = dispatch(
+        &st,
+        &mk_id(owner.clone()),
+        methods::GOAL_CREATE,
+        json!({
+            "title": "Full Goal 1",
+            "prompt": "Run report",
+            "delivery_channel_id": ch.id,
+            "delivery_chat_id": "12345",
+        }),
+    )
+    .await
+    .unwrap();
+    let goal1: GoalRecord = serde_json::from_value(created1["goal"].clone()).unwrap();
+    let created2 = dispatch(
+        &st,
+        &mk_id(owner.clone()),
+        methods::GOAL_CREATE,
+        json!({
+            "title": "Full Goal 2",
+            "prompt": "Run other report",
+            "delivery_channel_id": ch.id,
+            "delivery_chat_id": "12345",
+        }),
+    )
+    .await
+    .unwrap();
+    let goal2: GoalRecord = serde_json::from_value(created2["goal"].clone()).unwrap();
+
+    let run1 = st.store.start_goal_run(&goal1.id, "trn_1", 1).unwrap();
+    st.store
+        .finish_goal_run(
+            &run1.id,
+            "succeeded",
+            Some("ok"),
+            Some("Output 1"),
+            None,
+            &[],
+        )
+        .unwrap();
+    let run2 = st.store.start_goal_run(&goal2.id, "trn_2", 1).unwrap();
+    st.store
+        .finish_goal_run(
+            &run2.id,
+            "succeeded",
+            Some("ok"),
+            Some("Output 2"),
+            None,
+            &[],
+        )
+        .unwrap();
+
+    // Cross-goal run_id must return not_found (-32001) instead of leaking existence.
+    let cross_err = dispatch(
+        &st,
+        &mk_id(owner.clone()),
+        methods::GOAL_REDELIVER,
+        json!({ "goal_id": goal1.id, "run_id": run2.id }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(cross_err.code, -32001);
+
+    // Demote owner from Admin to User: goal/redeliver on Full-permission goal must be denied.
+    st.store
+        .update_user_role(&owner.id, UserRole::User)
+        .unwrap();
+    let demoted_user = st.store.get_user(&owner.id).unwrap().unwrap();
+    let demoted_err = dispatch(
+        &st,
+        &mk_id(demoted_user),
+        methods::GOAL_REDELIVER,
+        json!({ "goal_id": goal1.id, "run_id": run1.id }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(demoted_err.code, -32003);
+}
+
+#[tokio::test]
+async fn error_containing_cancelled_or_interrupted_marks_active_goal_failed() {
+    struct ErrorTextBackend(&'static str);
+
+    #[async_trait]
+    impl TurnBackend for ErrorTextBackend {
+        async fn start_turn(
+            &self,
+            req: TurnRequest,
+            events: mpsc::Sender<TurnEvent>,
+        ) -> eyre::Result<TurnHandle> {
+            let msg = self.0.to_string();
+            let handle = TurnHandle::new(req.turn_id);
+            tokio::spawn(async move {
+                let _ = events.send(TurnEvent::Started).await;
+                let _ = events
+                    .send(TurnEvent::Error {
+                        message: msg,
+                        tool_calls: Vec::new(),
+                        usage: None,
+                    })
+                    .await;
+            });
+            Ok(handle)
+        }
+        async fn respond_approval(
+            &self,
+            _: &str,
+            _: &str,
+            _: ApprovalDecision,
+        ) -> eyre::Result<()> {
+            Ok(())
+        }
+        async fn respond_user_question(&self, _: &str, _: &str, _: Value) -> eyre::Result<()> {
+            Ok(())
+        }
+        async fn list_builtin_tools(&self) -> Vec<ToolStatusItem> {
+            Vec::new()
+        }
+    }
+
+    for err_msg in [
+        "upstream request cancelled by gateway",
+        "stream connection interrupted by peer",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("workspace");
+        std::fs::create_dir_all(&ws).unwrap();
+        let store = Arc::new(Store::open(dir.path()).unwrap());
+        let st = crate::AppState::new(
+            ServerConfig::new("127.0.0.1:0".parse().unwrap(), false, ws),
+            store,
+            Arc::new(ErrorTextBackend(err_msg)),
+        );
+        let owner = st
+            .store
+            .create_user("err-owner@octos.test", "Owner", UserRole::Admin)
+            .unwrap();
+        let created = dispatch(
+            &st,
+            &mk_id(owner),
+            methods::GOAL_CREATE,
+            json!({
+                "title": "Recurring Cron",
+                "prompt": "Check health",
+                "cron_expr": "* * * * *",
+            }),
+        )
+        .await
+        .unwrap();
+        let goal: GoalRecord = serde_json::from_value(created["goal"].clone()).unwrap();
+
+        let after = run_goal_once(&st, &goal.id, None).await.unwrap();
+        assert_eq!(after.status, GoalStatus::Failed);
+        assert_eq!(after.last_error.as_deref(), Some(err_msg));
+        let runs = st.store.list_goal_runs(&goal.id, 5).unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].status, "failed");
+    }
+}
