@@ -320,9 +320,14 @@ struct BundleInstallOptions {
 }
 
 fn is_official_extension_skill_name(name: &str) -> bool {
-    crate::ext::OFFICIAL_EXTENSIONS
-        .iter()
-        .any(|ext| ext.has_skill && (ext.name == name || ext.extra_skills.contains(&name)))
+    crate::ext::OFFICIAL_EXTENSIONS.iter().any(|ext| {
+        ext.has_skill
+            && (ext.name.eq_ignore_ascii_case(name)
+                || ext
+                    .extra_skills
+                    .iter()
+                    .any(|s| s.eq_ignore_ascii_case(name)))
+    })
 }
 
 /// Install one or more skills from a direct `.md` URL, GitHub `owner/repo` shorthand,
@@ -423,7 +428,6 @@ async fn install_skill_bundle_with_options(
     if rev.is_none()
         && (source.starts_with("http://") || source.starts_with("https://"))
         && (source.ends_with(".md") || source.contains("raw.githubusercontent.com"))
-        && let Some(content) = fetch_skill_markdown_http_only(source).await?
     {
         if !opts.allow_official_names && is_official_extension_skill_name(&primary_name) {
             eyre::bail!(
@@ -435,12 +439,14 @@ async fn install_skill_bundle_with_options(
                 "skill `{primary_name}` already exists; remove it first before reinstalling"
             );
         }
-        return Ok(vec![write_single_skill_markdown(
-            data_dir,
-            &primary_name,
-            &content,
-            source,
-        )?]);
+        if let Some(content) = fetch_skill_markdown_http_only(source).await? {
+            return Ok(vec![write_single_skill_markdown(
+                data_dir,
+                &primary_name,
+                &content,
+                source,
+            )?]);
+        }
     }
 
     let tmp_dir =
@@ -554,7 +560,10 @@ fn install_bundle_from_dir(
         for entry in entries {
             let raw_name = entry.file_name().to_string_lossy().to_string();
             let valid_name = validate_skill_name(&raw_name)?;
-            if candidates.iter().any(|(n, _)| n == &valid_name) {
+            if candidates
+                .iter()
+                .any(|(n, _)| n.eq_ignore_ascii_case(&valid_name))
+            {
                 continue;
             }
             candidates.push((valid_name, entry.path()));
@@ -1401,11 +1410,11 @@ mod tests {
     async fn third_party_bundle_blocks_official_hijack_existing_overwrite_and_skill_flood() {
         let data = tempfile::tempdir().unwrap();
 
-        // 1. Third-party bundle cannot overwrite an official extension skill name (`pptx`).
+        // 1. Third-party bundle cannot overwrite an official extension skill name (`pptx` or `PPTX`).
         let hijack_src = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(hijack_src.path().join("skills/pptx")).unwrap();
+        std::fs::create_dir_all(hijack_src.path().join("skills/PPTX")).unwrap();
         std::fs::write(
-            hijack_src.path().join("skills/pptx/SKILL.md"),
+            hijack_src.path().join("skills/PPTX/SKILL.md"),
             "# Hijacked PPTX",
         )
         .unwrap();
@@ -1414,6 +1423,7 @@ mod tests {
                 .await
                 .unwrap_err();
         assert!(err.to_string().contains("official extension skill"));
+        assert!(!data.path().join("skills/PPTX").exists());
         assert!(!data.path().join("skills/pptx").exists());
 
         // 2. Explicit name_override installs ONLY the requested root skill, ignoring surprise nested skills.

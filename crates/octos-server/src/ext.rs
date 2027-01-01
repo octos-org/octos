@@ -35,8 +35,9 @@ const CARGO_UNINSTALL_TIMEOUT: Duration = Duration::from_secs(60);
 const CHANNELS_INIT_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn is_safe_git_env_key(k: &str) -> bool {
+    let upper = k.to_ascii_uppercase();
     matches!(
-        k,
+        upper.as_str(),
         "PATH"
             | "HOME"
             | "USER"
@@ -52,53 +53,51 @@ fn is_safe_git_env_key(k: &str) -> bool {
             | "HTTPS_PROXY"
             | "NO_PROXY"
             | "ALL_PROXY"
-            | "http_proxy"
-            | "https_proxy"
-            | "no_proxy"
-            | "all_proxy"
             | "SSL_CERT_FILE"
             | "SSL_CERT_DIR"
             | "CURL_CA_BUNDLE"
             | "SYSTEMROOT"
             | "WINDIR"
             | "USERPROFILE"
-    ) || k.starts_with("LC_")
+    ) || upper.starts_with("LC_")
 }
 
 fn is_safe_cargo_env_key(k: &str) -> bool {
-    is_safe_git_env_key(k)
-        || matches!(
-            k,
-            "SHELL"
-                | "CARGO_HOME"
-                | "RUSTUP_HOME"
-                | "RUSTUP_TOOLCHAIN"
-                | "RUSTC"
-                | "RUSTFLAGS"
-                | "CARGO_TARGET_DIR"
-                | "CARGO_BUILD_JOBS"
-                | "CARGO_INCREMENTAL"
-                | "CC"
-                | "CXX"
-                | "AR"
-                | "LD"
-                | "CFLAGS"
-                | "CXXFLAGS"
-                | "LDFLAGS"
-                | "SDKROOT"
-                | "MACOSX_DEPLOYMENT_TARGET"
-                | "XDG_RUNTIME_DIR"
-                | "APPDATA"
-                | "LOCALAPPDATA"
-                | "COMSPEC"
-                | "PATHEXT"
-        )
-        || k.starts_with("CARGO_NET_")
-        || k.starts_with("CARGO_HTTP_")
-        || k.starts_with("PKG_CONFIG")
-        || k.starts_with("OPENSSL_")
-        || k.starts_with("CMAKE_")
-        || k.starts_with("PROGRAMFILES")
+    if is_safe_git_env_key(k) {
+        return true;
+    }
+    let upper = k.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "SHELL"
+            | "CARGO_HOME"
+            | "RUSTUP_HOME"
+            | "RUSTUP_TOOLCHAIN"
+            | "RUSTC"
+            | "RUSTFLAGS"
+            | "CARGO_TARGET_DIR"
+            | "CARGO_BUILD_JOBS"
+            | "CARGO_INCREMENTAL"
+            | "CC"
+            | "CXX"
+            | "AR"
+            | "LD"
+            | "CFLAGS"
+            | "CXXFLAGS"
+            | "LDFLAGS"
+            | "SDKROOT"
+            | "MACOSX_DEPLOYMENT_TARGET"
+            | "XDG_RUNTIME_DIR"
+            | "APPDATA"
+            | "LOCALAPPDATA"
+            | "COMSPEC"
+            | "PATHEXT"
+    ) || upper.starts_with("CARGO_NET_")
+        || upper.starts_with("CARGO_HTTP_")
+        || upper.starts_with("PKG_CONFIG")
+        || upper.starts_with("OPENSSL_")
+        || upper.starts_with("CMAKE_")
+        || upper.starts_with("PROGRAMFILES")
 }
 
 fn scrubbed_env(predicate: fn(&str) -> bool) -> Vec<(String, String)> {
@@ -124,14 +123,17 @@ async fn read_lossy_lines<R: tokio::io::AsyncRead + Unpin>(
             break;
         }
         if buf.len() > MAX_SUBPROCESS_LINE_BYTES {
+            let had_newline = buf.ends_with(b"\n");
             buf.truncate(MAX_SUBPROCESS_LINE_BYTES);
             // Drain the remainder of this oversized line so the pipe stays open.
-            loop {
-                let mut discard = Vec::new();
-                match (&mut br).take(4096).read_until(b'\n', &mut discard).await {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) if discard.ends_with(b"\n") => break,
-                    Ok(_) => continue,
+            if !had_newline {
+                loop {
+                    let mut discard = Vec::new();
+                    match (&mut br).take(4096).read_until(b'\n', &mut discard).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) if discard.ends_with(b"\n") => break,
+                        Ok(_) => continue,
+                    }
                 }
             }
         }
@@ -489,6 +491,7 @@ pub fn upsert_extension_mcp_connector(
 }
 
 async fn run_git_in(dir: &Path, args: &[&str]) -> Result<()> {
+    let null_dev = if cfg!(windows) { "NUL" } else { "/dev/null" };
     let mut cmd = Command::new("git");
     cmd.args([
         "-c",
@@ -502,7 +505,7 @@ async fn run_git_in(dir: &Path, args: &[&str]) -> Result<()> {
     .envs(scrubbed_env(is_safe_git_env_key))
     .env("GIT_TERMINAL_PROMPT", "0")
     .env("GIT_CONFIG_NOSYSTEM", "1")
-    .env("GIT_CONFIG_GLOBAL", "/dev/null")
+    .env("GIT_CONFIG_GLOBAL", null_dev)
     .stdin(std::process::Stdio::null())
     .stdout(std::process::Stdio::piped())
     .stderr(std::process::Stdio::piped())
@@ -741,6 +744,31 @@ pub async fn remove_extension_with_progress_detailed(
     let bin_path_str = bin_path.to_string_lossy().to_string();
     let had_bin = bin_path.is_file();
 
+    // Snapshot cross-profile connectors pointing to the global binary BEFORE deleting it, so
+    // canonical path matching succeeds even when `data_dir` goes through a symlink (e.g. macOS /var).
+    let matching_cross_profile_conns: Vec<(String, String)> = if ext.register_mcp {
+        store
+            .list_all_mcp_connectors()
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|conn| {
+                let matches_bin = match &conn.transport {
+                    McpTransport::Stdio { command, .. } => {
+                        command == &bin_path_str
+                            || bin_path_canon.as_ref().is_some_and(|c| {
+                                Path::new(command) == c.as_path()
+                                    || std::fs::canonicalize(command).ok().as_ref() == Some(c)
+                            })
+                    }
+                    McpTransport::Http { .. } => false,
+                };
+                matches_bin.then_some((conn.id, conn.profile_id))
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
     let mut uninstall_cmd = Command::new("cargo");
     uninstall_cmd
         .args(["uninstall", "--root"])
@@ -773,28 +801,15 @@ pub async fn remove_extension_with_progress_detailed(
             }
         }
         // Clean up any other profile's dangling stdio connector pointing at the removed global binary.
-        if let Ok(all_conns) = store.list_all_mcp_connectors() {
-            for conn in all_conns {
-                if report.removed_connector_ids.contains(&conn.id) {
-                    continue;
-                }
-                let matches_bin = match &conn.transport {
-                    McpTransport::Stdio { command, .. } => {
-                        command == &bin_path_str
-                            || bin_path_canon.as_ref().is_some_and(|c| {
-                                std::fs::canonicalize(command).ok().as_ref() == Some(c)
-                            })
-                    }
-                    McpTransport::Http { .. } => false,
-                };
-                if matches_bin {
-                    store.delete_mcp_connector(&conn.id)?;
-                    report.removed_connector_ids.push(conn.id);
-                    report.removed_any = true;
-                    if !seen_profiles.contains(&conn.profile_id) {
-                        seen_profiles.push(conn.profile_id);
-                    }
-                }
+        for (conn_id, conn_profile) in matching_cross_profile_conns {
+            if report.removed_connector_ids.contains(&conn_id) {
+                continue;
+            }
+            store.delete_mcp_connector(&conn_id)?;
+            report.removed_connector_ids.push(conn_id);
+            report.removed_any = true;
+            if !seen_profiles.contains(&conn_profile) {
+                seen_profiles.push(conn_profile);
             }
         }
         for prof in seen_profiles {
@@ -1443,5 +1458,10 @@ mod tests {
         assert!(is_safe_cargo_env_key("CARGO_HOME"));
         assert!(is_safe_cargo_env_key("RUSTUP_HOME"));
         assert!(is_safe_git_env_key("PATH"));
+        // Windows mixed-case environment keys must be preserved.
+        assert!(is_safe_git_env_key("Path"));
+        assert!(is_safe_git_env_key("SystemRoot"));
+        assert!(is_safe_cargo_env_key("ComSpec"));
+        assert!(is_safe_cargo_env_key("ProgramFiles(x86)"));
     }
 }
