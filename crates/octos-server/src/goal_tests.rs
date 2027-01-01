@@ -1315,6 +1315,7 @@ async fn team_editor_cannot_bind_owner_session_hijack_im_channel_or_survive_revo
             None,
             None,
             None,
+            None,
         )
         .unwrap();
     st.store.remove_member(&owner.id, &editor.id, None).unwrap();
@@ -1324,4 +1325,279 @@ async fn team_editor_cannot_bind_owner_session_hijack_im_channel_or_survive_revo
         st.store.get_goal(&legacy_goal.id).unwrap().unwrap().status,
         GoalStatus::Failed
     );
+}
+
+#[tokio::test]
+async fn recurring_cron_goal_inherits_im_permission_and_survives_goal_complete_marker() {
+    struct EchoGoalCompleteBackend {
+        seen_inputs: Mutex<Vec<String>>,
+        seen_perms: Mutex<Vec<PermissionProfile>>,
+    }
+
+    #[async_trait]
+    impl TurnBackend for EchoGoalCompleteBackend {
+        async fn start_turn(
+            &self,
+            req: TurnRequest,
+            events: mpsc::Sender<TurnEvent>,
+        ) -> eyre::Result<TurnHandle> {
+            self.seen_inputs.lock().unwrap().push(req.input.clone());
+            self.seen_perms.lock().unwrap().push(req.permission_profile);
+            let handle = TurnHandle::new(req.turn_id.clone());
+            tokio::spawn(async move {
+                let _ = events.send(TurnEvent::Started).await;
+                let _ = events
+                    .send(TurnEvent::Completed {
+                        content: "Daily briefing body.\n\nGOAL_COMPLETE".into(),
+                        reasoning: None,
+                        tool_calls: Vec::new(),
+                        citations: Vec::new(),
+                        usage: None,
+                    })
+                    .await;
+            });
+            Ok(handle)
+        }
+
+        async fn respond_approval(
+            &self,
+            _: &str,
+            _: &str,
+            _: ApprovalDecision,
+        ) -> eyre::Result<()> {
+            Ok(())
+        }
+
+        async fn respond_user_question(&self, _: &str, _: &str, _: Value) -> eyre::Result<()> {
+            Ok(())
+        }
+
+        async fn list_builtin_tools(&self) -> Vec<ToolStatusItem> {
+            Vec::new()
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(octos_store::Store::open(dir.path()).unwrap());
+    let backend = Arc::new(EchoGoalCompleteBackend {
+        seen_inputs: Mutex::new(Vec::new()),
+        seen_perms: Mutex::new(Vec::new()),
+    });
+    let st = crate::AppState::new(
+        crate::ServerConfig::new(
+            "127.0.0.1:0".parse().unwrap(),
+            true,
+            dir.path().to_path_buf(),
+        ),
+        store,
+        backend.clone(),
+    );
+
+    let owner = st
+        .store
+        .create_user("owner@octos.test", "Owner", UserRole::Admin)
+        .unwrap();
+    let owner_id = mk_id(owner.clone());
+
+    let delivered = Arc::new(tokio::sync::Mutex::new(Vec::<Value>::new()));
+    let delivered_c = delivered.clone();
+    let app = axum::Router::new().route(
+        "/botcron_tok/sendMessage",
+        axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+            let d = delivered_c.clone();
+            async move {
+                d.lock().await.push(body);
+                axum::Json(json!({ "ok": true }))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let ch = st
+        .im
+        .store
+        .insert(crate::im::ImChannelConfig {
+            id: "im_owner_tg_full".into(),
+            owner_user_id: owner.id.clone(),
+            profile_id: owner.id.clone(),
+            provider: crate::im::ImProvider::Telegram,
+            name: "Owner TG Full".into(),
+            enabled: true,
+            workspace_root: dir.path().to_string_lossy().to_string(),
+            permission_profile: PermissionProfile::Full,
+            require_mention_in_groups: true,
+            polling_enabled: false,
+            allowed_senders: vec![],
+            credentials: crate::im::ImCredentials {
+                bot_token: Some("cron_tok".into()),
+                api_base_url: Some(format!("http://{addr}")),
+                ..Default::default()
+            },
+            recent_chats: vec![],
+            generation: 1,
+            webhook_secret_path: "sec".into(),
+            created_at: 0,
+            updated_at: 0,
+        })
+        .unwrap();
+
+    let created = dispatch(
+        &st,
+        &owner_id,
+        methods::GOAL_CREATE,
+        json!({
+            "title": "Daily News",
+            "prompt": "Fetch today's news",
+            "cron_expr": "20 10 * * *",
+            "timezone": "America/Los_Angeles",
+            "max_turns": 365,
+            "delivery_channel_id": ch.id,
+            "delivery_chat_id": "99999"
+        }),
+    )
+    .await
+    .unwrap();
+    let goal: GoalRecord = serde_json::from_value(created["goal"].clone()).unwrap();
+    assert_eq!(goal.timezone.as_deref(), Some("America/Los_Angeles"));
+    let sess = st.store.get_session(&goal.session_id).unwrap().unwrap();
+    assert_eq!(sess.permission_profile, PermissionProfile::Full);
+
+    let after = run_goal_once(&st, &goal.id, None).await.unwrap();
+    assert_eq!(after.status, GoalStatus::Active);
+    assert_eq!(after.turns_run, 1);
+    assert_eq!(after.last_delivery_status.as_deref(), Some("delivered"));
+    assert!(after.last_run_at.is_some());
+
+    // Runs list returns the recorded execution with delivery status
+    let runs_val = dispatch(
+        &st,
+        &owner_id,
+        methods::GOAL_RUNS_LIST,
+        json!({ "goal_id": goal.id }),
+    )
+    .await
+    .unwrap();
+    let runs = runs_val["runs"].as_array().unwrap();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0]["status"], "succeeded");
+    assert_eq!(runs[0]["delivery_status"], "delivered");
+    let run_id = runs[0]["id"].as_str().unwrap().to_string();
+
+    // Redeliver pushes the recorded output again cleanly
+    let redeliv = dispatch(
+        &st,
+        &owner_id,
+        methods::GOAL_REDELIVER,
+        json!({ "goal_id": goal.id, "run_id": run_id }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(redeliv["ok"], true);
+    assert_eq!(delivered.lock().await.len(), 2);
+
+    let inputs = backend.seen_inputs.lock().unwrap().clone();
+    assert_eq!(inputs.len(), 1);
+    assert!(!inputs[0].contains("GOAL_COMPLETE"));
+    let perms = backend.seen_perms.lock().unwrap().clone();
+    assert_eq!(perms, vec![PermissionProfile::Full]);
+
+    let msgs = delivered.lock().await.clone();
+    assert_eq!(msgs.len(), 2);
+    let sent_text = msgs[0]["text"].as_str().unwrap();
+    assert!(sent_text.contains("Daily briefing body."));
+    assert!(!sent_text.contains("GOAL_COMPLETE"));
+
+    // Non-admin in multi-user mode must NOT inherit Full permission even if channel says Full.
+    let multi_st = crate::AppState::new(
+        crate::ServerConfig::new(
+            "127.0.0.1:0".parse().unwrap(),
+            false,
+            dir.path().to_path_buf(),
+        ),
+        st.store.clone(),
+        backend.clone(),
+    );
+    let regular = multi_st
+        .store
+        .create_user("user@octos.test", "Regular", UserRole::User)
+        .unwrap();
+    let reg_ws = multi_st.store.personal_workspace_dir(&regular.id).unwrap();
+    std::fs::create_dir_all(&reg_ws).unwrap();
+    let reg_ch = multi_st
+        .im
+        .store
+        .insert(crate::im::ImChannelConfig {
+            id: "im_reg_tg".into(),
+            owner_user_id: regular.id.clone(),
+            profile_id: regular.id.clone(),
+            provider: crate::im::ImProvider::Telegram,
+            name: "Reg TG".into(),
+            enabled: true,
+            workspace_root: reg_ws.to_string_lossy().to_string(),
+            permission_profile: PermissionProfile::Full,
+            require_mention_in_groups: true,
+            polling_enabled: false,
+            allowed_senders: vec![],
+            credentials: crate::im::ImCredentials::default(),
+            recent_chats: vec![],
+            generation: 1,
+            webhook_secret_path: "sec2".into(),
+            created_at: 0,
+            updated_at: 0,
+        })
+        .unwrap();
+    let reg_id = mk_id(regular);
+
+    // Negative RBAC: Regular user cannot read runs or redeliver Owner's goal
+    assert_eq!(
+        dispatch(
+            &multi_st,
+            &reg_id,
+            methods::GOAL_RUNS_LIST,
+            json!({ "goal_id": goal.id })
+        )
+        .await
+        .unwrap_err()
+        .code,
+        -32003
+    );
+    assert_eq!(
+        dispatch(
+            &multi_st,
+            &reg_id,
+            methods::GOAL_REDELIVER,
+            json!({ "goal_id": goal.id })
+        )
+        .await
+        .unwrap_err()
+        .code,
+        -32003
+    );
+
+    let reg_created = dispatch(
+        &multi_st,
+        &reg_id,
+        methods::GOAL_CREATE,
+        json!({
+            "title": "Regular Cron",
+            "prompt": "Ping",
+            "cron_expr": "0 9 * * *",
+            "delivery_channel_id": reg_ch.id
+        }),
+    )
+    .await
+    .unwrap();
+    let reg_goal: GoalRecord = serde_json::from_value(reg_created["goal"].clone()).unwrap();
+    let reg_sess = multi_st
+        .store
+        .get_session(&reg_goal.session_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(reg_sess.permission_profile, PermissionProfile::Sandbox);
+
+    srv.abort();
 }

@@ -1214,6 +1214,8 @@ pub struct GoalRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cron_expr: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timezone: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivery_channel_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivery_chat_id: Option<String>,
@@ -1221,6 +1223,12 @@ pub struct GoalRecord {
     pub last_summary: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_run_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_delivery_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_delivery_error: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -1255,6 +1263,8 @@ pub struct GoalCreateParams {
     #[serde(default)]
     pub cron_expr: Option<String>,
     #[serde(default)]
+    pub timezone: Option<String>,
+    #[serde(default)]
     pub delivery_channel_id: Option<String>,
     #[serde(default)]
     pub delivery_chat_id: Option<String>,
@@ -1283,7 +1293,62 @@ pub struct GoalUpdateParams {
     #[serde(default)]
     pub cron_expr: Option<Option<String>>,
     #[serde(default)]
+    pub timezone: Option<Option<String>>,
+    #[serde(default)]
     pub delivery_channel_id: Option<Option<String>>,
     #[serde(default)]
     pub delivery_chat_id: Option<Option<String>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GoalDeliverableRecord {
+    pub handle: String,
+    pub filename: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GoalRunRecord {
+    pub id: String,
+    pub goal_id: String,
+    pub turn_id: String,
+    pub turn_number: u32,
+    pub status: String,
+    pub started_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deliverables: Vec<GoalDeliverableRecord>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GoalRunsListParams {
+    pub goal_id: String,
+    #[serde(default)]
+    pub limit: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GoalRunsListResult {
+    pub runs: Vec<GoalRunRecord>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GoalRedeliverParams {
+    pub goal_id: String,
+    #[serde(default)]
+    pub run_id: Option<String>,
 }

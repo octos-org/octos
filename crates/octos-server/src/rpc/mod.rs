@@ -34,8 +34,8 @@ use crate::files::{
     read_text_file, resolve_under_root, sign_team_preview,
 };
 use crate::goal::{
-    handle_goal_create, handle_goal_delete, handle_goal_get, handle_goal_list, handle_goal_run_now,
-    handle_goal_update,
+    handle_goal_create, handle_goal_delete, handle_goal_get, handle_goal_list,
+    handle_goal_redeliver, handle_goal_run_now, handle_goal_runs_list, handle_goal_update,
 };
 use crate::mcp::{allow_private_urls, redact_connector_secrets};
 use crate::skills::{install_skill, list_local_skills, read_confined_skill_file, remove_skill};
@@ -1204,6 +1204,12 @@ pub async fn dispatch_with_connection(
         methods::GOAL_UPDATE => handle_goal_update(state, identity, parse_params(params)?).await,
         methods::GOAL_RUN_NOW => handle_goal_run_now(state, identity, parse_params(params)?).await,
         methods::GOAL_DELETE => handle_goal_delete(state, identity, parse_params(params)?).await,
+        methods::GOAL_RUNS_LIST => {
+            handle_goal_runs_list(state, identity, parse_params(params)?).await
+        }
+        methods::GOAL_REDELIVER => {
+            handle_goal_redeliver(state, identity, parse_params(params)?).await
+        }
 
         // -------------------------------------------------------------------
         // 2.6c Core three-tier memory & recall index

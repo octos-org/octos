@@ -7,7 +7,8 @@ use std::time::Duration;
 use chrono::Utc;
 use octos_store::{GoalPatch, TeamActor};
 use octos_ui_protocol::{
-    ApprovalDecision, GoalCreateParams, GoalIdParams, GoalListParams, GoalListResult, GoalRecord,
+    ApprovalDecision, GoalCreateParams, GoalDeliverableRecord, GoalIdParams, GoalListParams,
+    GoalListResult, GoalRecord, GoalRedeliverParams, GoalRunsListParams, GoalRunsListResult,
     GoalStatus, GoalUpdateParams, McpTransport, PermissionProfile, RpcError, SessionSummary,
     UserRole, events,
 };
@@ -118,6 +119,10 @@ impl GoalRunner {
     }
 }
 
+fn is_recurring_goal(goal: &GoalRecord) -> bool {
+    goal.cron_expr.is_some() || goal.interval_secs.is_some()
+}
+
 pub fn response_marks_goal_complete(text: &str) -> bool {
     text.lines().any(|line| {
         let trimmed = line.trim();
@@ -127,6 +132,15 @@ pub fn response_marks_goal_complete(text: &str) -> bool {
                 .get(.."GOAL_COMPLETE:".len())
                 .is_some_and(|prefix| prefix.eq_ignore_ascii_case("GOAL_COMPLETE:"))
     })
+}
+
+fn strip_goal_complete_lines(text: &str) -> String {
+    text.lines()
+        .filter(|line| !response_marks_goal_complete(line))
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim()
+        .to_string()
 }
 
 fn summarize_reply(text: &str) -> String {
@@ -330,17 +344,63 @@ async fn execute_goal_turn(
         active: true,
     };
 
+    let run_record = state
+        .store
+        .start_goal_run(&goal.id, &turn_id, goal.turns_run.saturating_add(1))
+        .ok();
+
     let run_res =
         run_registered_goal_turn(state, &goal, &sess, &turn_id, &slot_handle, shutdown_rx).await;
     hub_clear.active = false;
     state.hub.finish_turn(&sess.session_id, &turn_id).await;
-    let outcome = run_res?;
+    let outcome = match run_res {
+        Ok(o) => o,
+        Err(err) => {
+            if let Some(ref run) = run_record {
+                let _ = state.store.finish_goal_run(
+                    &run.id,
+                    "failed",
+                    None,
+                    None,
+                    Some(&err.message),
+                    &[],
+                );
+            }
+            return Err(err);
+        }
+    };
 
     let mut delivery_payload: Option<GoalTurnOutput> = None;
-    let updated = match outcome {
+    let mut updated = match outcome {
         Some(Ok(output)) => {
-            let summary = summarize_reply(&output.text);
-            let done = response_marks_goal_complete(&output.text);
+            let clean_text = strip_goal_complete_lines(&output.text);
+            let display_text = if clean_text.is_empty() {
+                output.text.trim().to_string()
+            } else {
+                clean_text
+            };
+            let summary = summarize_reply(&display_text);
+            let done = !is_recurring_goal(&goal) && response_marks_goal_complete(&output.text);
+            let deliverables: Vec<GoalDeliverableRecord> = output
+                .attached
+                .iter()
+                .map(|(handle, filename, mime_type)| GoalDeliverableRecord {
+                    handle: handle.clone(),
+                    filename: filename.clone(),
+                    mime_type: mime_type.clone(),
+                    size_bytes: None,
+                })
+                .collect();
+            if let Some(ref run) = run_record {
+                let _ = state.store.finish_goal_run(
+                    &run.id,
+                    "succeeded",
+                    Some(&summary),
+                    Some(&display_text),
+                    None,
+                    &deliverables,
+                );
+            }
             delivery_payload = Some(output);
             state
                 .store
@@ -352,7 +412,20 @@ async fn execute_goal_turn(
             let Some(current) = state.store.get_goal(&goal.id).map_err(store_err)? else {
                 return Ok(goal);
             };
-            if matches!(current.status, GoalStatus::Paused | GoalStatus::Cancelled) {
+            let is_cancelled = matches!(current.status, GoalStatus::Paused | GoalStatus::Cancelled)
+                || err.contains("interrupted")
+                || err.contains("cancelled");
+            if let Some(ref run) = run_record {
+                let _ = state.store.finish_goal_run(
+                    &run.id,
+                    if is_cancelled { "cancelled" } else { "failed" },
+                    None,
+                    None,
+                    Some(&err),
+                    &[],
+                );
+            }
+            if is_cancelled {
                 return Ok(current);
             }
             state
@@ -365,7 +438,18 @@ async fn execute_goal_turn(
             let Some(current) = state.store.get_goal(&goal.id).map_err(store_err)? else {
                 return Ok(goal);
             };
-            if matches!(current.status, GoalStatus::Paused | GoalStatus::Cancelled) {
+            let is_cancelled = matches!(current.status, GoalStatus::Paused | GoalStatus::Cancelled);
+            if let Some(ref run) = run_record {
+                let _ = state.store.finish_goal_run(
+                    &run.id,
+                    if is_cancelled { "cancelled" } else { "failed" },
+                    None,
+                    None,
+                    Some("goal turn ended without terminal event"),
+                    &[],
+                );
+            }
+            if is_cancelled {
                 return Ok(current);
             }
             state
@@ -377,19 +461,38 @@ async fn execute_goal_turn(
     };
     emit_goal_updated(state, &updated);
 
-    if let (Some(output), Some(channel_id)) =
-        (delivery_payload, updated.delivery_channel_id.as_deref())
-    {
-        deliver_goal_result_to_im(
-            state,
-            &updated,
-            &sess,
-            channel_id,
-            updated.delivery_chat_id.as_deref(),
-            &output.text,
-            &output.attached,
-        )
-        .await;
+    if let Some(output) = delivery_payload {
+        if let Some(channel_id) = updated.delivery_channel_id.clone() {
+            let deliv_res = deliver_goal_result_to_im(
+                state,
+                &updated,
+                &sess,
+                &channel_id,
+                updated.delivery_chat_id.as_deref(),
+                &output.text,
+                &output.attached,
+            )
+            .await;
+            let (d_status, d_err) = match deliv_res {
+                Ok(()) => ("delivered", None),
+                Err(msg) => ("failed", Some(msg)),
+            };
+            if let Some(ref run) = run_record {
+                let _ = state
+                    .store
+                    .update_goal_run_delivery(&run.id, d_status, d_err.as_deref());
+            }
+            if let Ok(Some(reloaded)) =
+                state
+                    .store
+                    .record_goal_delivery_status(&updated.id, d_status, d_err.as_deref())
+            {
+                updated = reloaded;
+                emit_goal_updated(state, &updated);
+            }
+        } else if let Some(ref run) = run_record {
+            let _ = state.store.update_goal_run_delivery(&run.id, "none", None);
+        }
     }
 
     Ok(updated)
@@ -408,10 +511,10 @@ async fn deliver_goal_result_to_im(
     chat_id: Option<&str>,
     reply_text: &str,
     attached: &[(String, String, Option<String>)],
-) {
+) -> Result<(), String> {
     let Some(ch) = state.im.store.get(channel_id) else {
         tracing::warn!(goal_id = %goal.id, channel_id, "goal delivery channel not found");
-        return;
+        return Err(format!("IM channel not found: {channel_id}"));
     };
     let sess_owner_is_admin = state
         .store
@@ -437,7 +540,7 @@ async fn deliver_goal_result_to_im(
             channel_id,
             "skipping goal IM delivery: channel owner mismatch"
         );
-        return;
+        return Err("IM channel owner mismatch".into());
     }
     let files = crate::im::bridge::collect_outbound_files(
         state,
@@ -446,7 +549,13 @@ async fn deliver_goal_result_to_im(
         effective_is_admin,
         attached,
     );
-    let body = format!("[Goal: {}]\n\n{}", goal.title, reply_text.trim());
+    let clean_reply = strip_goal_complete_lines(reply_text);
+    let body_text = if clean_reply.is_empty() {
+        reply_text.trim()
+    } else {
+        clean_reply.as_str()
+    };
+    let body = format!("[Goal: {}]\n\n{}", goal.title, body_text);
     if let Err(err) =
         crate::im::bridge::deliver_proactive_message(state, channel_id, chat_id, &body, &files)
             .await
@@ -461,7 +570,9 @@ async fn deliver_goal_result_to_im(
             channel_id,
             format!("Goal `{}` delivery failed: {err}", goal.title),
         );
+        return Err(err.to_string());
     }
+    Ok(())
 }
 
 async fn run_registered_goal_turn(
@@ -475,13 +586,23 @@ async fn run_registered_goal_turn(
     if slot_handle.is_cancelled() {
         return Ok(Some(Err("turn interrupted".into())));
     }
-    let prompt_input = format!(
-        "[Goal: {} (turn {}/{})]\n{}\n\nInclude GOAL_COMPLETE on its own line in your final response when finished.",
-        goal.title,
-        goal.turns_run + 1,
-        goal.max_turns,
-        goal.prompt
-    );
+    let prompt_input = if is_recurring_goal(goal) {
+        format!(
+            "[Scheduled Goal: {} (run {}/{})]\n{}",
+            goal.title,
+            goal.turns_run + 1,
+            goal.max_turns,
+            goal.prompt
+        )
+    } else {
+        format!(
+            "[Goal: {} (turn {}/{})]\n{}\n\nInclude GOAL_COMPLETE on its own line in your final response when finished.",
+            goal.title,
+            goal.turns_run + 1,
+            goal.max_turns,
+            goal.prompt
+        )
+    };
     let history = state
         .store
         .list_active_branch_messages(&sess.session_id)
@@ -846,9 +967,9 @@ fn authorize_delivery_channel(
     state: &AppState,
     identity: &AuthIdentity,
     channel_id: Option<&str>,
-) -> Result<(), RpcError> {
+) -> Result<Option<crate::im::ImChannelConfig>, RpcError> {
     let Some(cid) = channel_id.map(str::trim).filter(|s| !s.is_empty()) else {
-        return Ok(());
+        return Ok(None);
     };
     let Some(cfg) = state.im.store.get(cid) else {
         return Err(RpcError::not_found(format!("IM channel not found: {cid}")));
@@ -858,7 +979,7 @@ fn authorize_delivery_channel(
             "cannot bind another user's IM channel to a goal",
         ));
     }
-    Ok(())
+    Ok(Some(cfg))
 }
 
 pub async fn handle_goal_list(
@@ -887,6 +1008,8 @@ pub async fn handle_goal_create(
             "cannot create goal for another user",
         ));
     }
+    let delivery_channel =
+        authorize_delivery_channel(state, identity, p.delivery_channel_id.as_deref())?;
     let (workspace_root, session_id) = if let Some(sid) =
         p.session_id.as_deref().filter(|s| !s.trim().is_empty())
     {
@@ -965,6 +1088,20 @@ pub async fn handle_goal_create(
                 Some(&format!("Goal: {}", p.title.trim())),
             )
             .map_err(store_err)?;
+        if let Some(ch) = delivery_channel.as_ref() {
+            let desired_perm = match ch.permission_profile {
+                PermissionProfile::Full if !state.config.solo_mode && !identity.is_admin() => {
+                    PermissionProfile::Sandbox
+                }
+                other => other,
+            };
+            if desired_perm != sess.permission_profile {
+                state
+                    .store
+                    .update_session_permission(&sess.session_id, desired_perm)
+                    .map_err(store_err)?;
+            }
+        }
         (ws, sess.session_id)
     };
     let existing_goals = state
@@ -976,7 +1113,6 @@ pub async fn handle_goal_create(
             "profile goal limit reached ({MAX_GOALS_PER_PROFILE}); delete old goals before creating more"
         )));
     }
-    authorize_delivery_channel(state, identity, p.delivery_channel_id.as_deref())?;
     let goal = state
         .store
         .create_goal(
@@ -988,6 +1124,7 @@ pub async fn handle_goal_create(
             p.max_turns,
             p.interval_secs,
             p.cron_expr.as_deref(),
+            p.timezone.as_deref(),
             p.delivery_channel_id.as_deref(),
             p.delivery_chat_id.as_deref(),
         )
@@ -1036,6 +1173,7 @@ pub async fn handle_goal_update(
                 max_turns: p.max_turns,
                 interval_secs: p.interval_secs,
                 cron_expr: p.cron_expr.as_ref().map(|o| o.as_deref()),
+                timezone: p.timezone.as_ref().map(|o| o.as_deref()),
                 delivery_channel_id: p.delivery_channel_id.as_ref().map(|o| o.as_deref()),
                 delivery_chat_id: p.delivery_chat_id.as_ref().map(|o| o.as_deref()),
             },
@@ -1070,6 +1208,115 @@ pub async fn handle_goal_delete(
     let _ = state.hub.interrupt_turn(&existing.session_id, None).await;
     let deleted = state.store.delete_goal(&p.goal_id).map_err(store_err)?;
     Ok(json!({ "deleted": deleted, "goal_id": p.goal_id }))
+}
+
+pub async fn handle_goal_runs_list(
+    state: &Arc<AppState>,
+    identity: &AuthIdentity,
+    p: GoalRunsListParams,
+) -> Result<Value, RpcError> {
+    let _ = load_goal(state, identity, &p.goal_id, false)?;
+    let limit = p.limit.unwrap_or(30) as usize;
+    let runs = state
+        .store
+        .list_goal_runs(&p.goal_id, limit)
+        .map_err(store_err)?;
+    Ok(serde_json::to_value(GoalRunsListResult { runs }).unwrap_or(json!({})))
+}
+
+pub async fn handle_goal_redeliver(
+    state: &Arc<AppState>,
+    identity: &AuthIdentity,
+    p: GoalRedeliverParams,
+) -> Result<Value, RpcError> {
+    let goal = load_goal(state, identity, &p.goal_id, true)?;
+    let channel_id = goal
+        .delivery_channel_id
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| RpcError::invalid_params("goal has no IM delivery channel configured"))?
+        .to_string();
+    let _ = authorize_delivery_channel(state, identity, Some(&channel_id))?;
+
+    let run = if let Some(ref rid) = p.run_id {
+        let found = state
+            .store
+            .get_goal_run(rid)
+            .map_err(store_err)?
+            .ok_or_else(|| RpcError::not_found(format!("goal run not found: {rid}")))?;
+        if found.goal_id != goal.id {
+            return Err(RpcError::permission_denied(
+                "run does not belong to specified goal",
+            ));
+        }
+        found
+    } else {
+        state
+            .store
+            .list_goal_runs(&goal.id, 1)
+            .map_err(store_err)?
+            .into_iter()
+            .next()
+            .ok_or_else(|| RpcError::not_found("no recorded runs available to redeliver"))?
+    };
+
+    let reply_text = run
+        .output_text
+        .as_deref()
+        .or(run.summary.as_deref())
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| RpcError::invalid_params("selected run has no output content to deliver"))?;
+
+    let sess = state
+        .store
+        .get_session(&goal.session_id)
+        .map_err(store_err)?
+        .ok_or_else(|| RpcError::not_found(format!("session not found: {}", goal.session_id)))?;
+
+    let attached: Vec<(String, String, Option<String>)> = run
+        .deliverables
+        .iter()
+        .map(|d| (d.handle.clone(), d.filename.clone(), d.mime_type.clone()))
+        .collect();
+
+    match deliver_goal_result_to_im(
+        state,
+        &goal,
+        &sess,
+        &channel_id,
+        goal.delivery_chat_id.as_deref(),
+        reply_text,
+        &attached,
+    )
+    .await
+    {
+        Ok(()) => {
+            let updated_run = state
+                .store
+                .update_goal_run_delivery(&run.id, "delivered", None)
+                .map_err(store_err)?;
+            let updated_goal = state
+                .store
+                .record_goal_delivery_status(&goal.id, "delivered", None)
+                .map_err(store_err)?
+                .unwrap_or(goal);
+            emit_goal_updated(state, &updated_goal);
+            Ok(json!({ "ok": true, "goal": updated_goal, "run": updated_run }))
+        }
+        Err(msg) => {
+            let _ = state
+                .store
+                .update_goal_run_delivery(&run.id, "failed", Some(&msg));
+            if let Ok(Some(updated_goal)) =
+                state
+                    .store
+                    .record_goal_delivery_status(&goal.id, "failed", Some(&msg))
+            {
+                emit_goal_updated(state, &updated_goal);
+            }
+            Err(RpcError::internal(format!("IM redelivery failed: {msg}")))
+        }
+    }
 }
 
 #[cfg(test)]

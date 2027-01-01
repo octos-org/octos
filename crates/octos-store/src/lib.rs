@@ -346,12 +346,36 @@ fn run_migrations(conn: &Connection) -> Result<()> {
             turns_run INTEGER NOT NULL DEFAULT 0,
             interval_secs INTEGER,
             cron_expr TEXT,
+            timezone TEXT,
             last_summary TEXT,
             last_error TEXT,
             last_run_at_ms INTEGER,
+            last_delivery_status TEXT,
+            last_delivery_error TEXT,
             created_at_ms INTEGER NOT NULL,
-            updated_at_ms INTEGER NOT NULL
+            updated_at_ms INTEGER NOT NULL,
+            delivery_channel_id TEXT,
+            delivery_chat_id TEXT
         );
+
+        CREATE TABLE IF NOT EXISTS goal_runs (
+            id TEXT PRIMARY KEY,
+            goal_id TEXT NOT NULL,
+            turn_id TEXT NOT NULL,
+            turn_number INTEGER NOT NULL,
+            status TEXT NOT NULL,
+            started_at_ms INTEGER NOT NULL,
+            finished_at_ms INTEGER,
+            summary TEXT,
+            output_text TEXT,
+            error TEXT,
+            delivery_status TEXT,
+            delivery_error TEXT,
+            deliverables_json TEXT NOT NULL DEFAULT '[]',
+            FOREIGN KEY (goal_id) REFERENCES goals(id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_goal_runs_goal_started
+            ON goal_runs(goal_id, started_at_ms DESC);
         CREATE INDEX IF NOT EXISTS idx_goals_profile ON goals(profile_id, updated_at_ms DESC);
         CREATE INDEX IF NOT EXISTS idx_goals_status ON goals(status, updated_at_ms ASC);
 
@@ -535,6 +559,9 @@ fn run_migrations(conn: &Connection) -> Result<()> {
     ensure_column(conn, "messages", "branch_summary", "TEXT")?;
     ensure_column(conn, "goals", "delivery_channel_id", "TEXT")?;
     ensure_column(conn, "goals", "delivery_chat_id", "TEXT")?;
+    ensure_column(conn, "goals", "timezone", "TEXT")?;
+    ensure_column(conn, "goals", "last_delivery_status", "TEXT")?;
+    ensure_column(conn, "goals", "last_delivery_error", "TEXT")?;
     Ok(())
 }
 
