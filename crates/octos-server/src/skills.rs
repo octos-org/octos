@@ -275,6 +275,59 @@ pub async fn install_skill(
     write_single_skill_markdown(data_dir, &name, &content, source)
 }
 
+/// Expand clean GitHub `owner/repo` shorthand into `https://github.com/owner/repo`
+/// when `raw` is neither a URL nor an existing local path.
+pub fn normalize_skill_source(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with("https://")
+        || trimmed.starts_with("http://")
+        || trimmed.starts_with("git@")
+        || trimmed.starts_with('/')
+        || trimmed.starts_with("./")
+        || trimmed.starts_with("../")
+        || trimmed.starts_with('~')
+        || Path::new(trimmed).exists()
+    {
+        return trimmed.to_string();
+    }
+    let parts: Vec<&str> = trimmed.split('/').collect();
+    if parts.len() == 2
+        && parts.iter().all(|p| {
+            !p.is_empty()
+                && *p != "."
+                && *p != ".."
+                && !p.starts_with('-')
+                && p.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        })
+    {
+        let repo = parts[1].strip_suffix(".git").unwrap_or(parts[1]);
+        if !repo.is_empty() {
+            return format!("https://github.com/{}/{}", parts[0], repo);
+        }
+    }
+    trimmed.to_string()
+}
+
+/// Install one or more skills from a direct `.md` URL, GitHub `owner/repo` shorthand,
+/// Git repository URL (root `SKILL.md` and/or nested `skills/*/SKILL.md`), or local path.
+pub async fn install_skill_from_source(
+    data_dir: &Path,
+    source: &str,
+    rev: Option<&str>,
+    name_override: Option<&str>,
+) -> eyre::Result<Vec<SkillSummary>> {
+    let normalized = normalize_skill_source(source);
+    if normalized.is_empty() || normalized.contains('\0') {
+        eyre::bail!("skill source cannot be empty");
+    }
+    let inferred = infer_skill_name(&normalized);
+    let primary_name = validate_skill_name(name_override.unwrap_or(&inferred))?;
+    let rev = rev.map(str::trim).filter(|s| !s.is_empty());
+    install_skill_bundle(data_dir, &normalized, rev, &primary_name).await
+}
+
 /// Install the primary skill plus any nested `skills/<subname>/SKILL.md` packages from a local
 /// directory or a Git repository (optionally pinned to `rev`), preserving companion directories
 /// (`references/`, `agents/`, `workflows/`).
@@ -301,6 +354,19 @@ pub async fn install_skill_bundle(
         return Ok(vec![
             install_skill(data_dir, source, Some(&primary_name)).await?,
         ]);
+    }
+
+    // Direct raw markdown URLs do not need a git clone.
+    if (source.starts_with("http://") || source.starts_with("https://"))
+        && (source.ends_with(".md") || source.contains("raw.githubusercontent.com"))
+        && let Some(content) = fetch_skill_markdown_http_only(source).await?
+    {
+        return Ok(vec![write_single_skill_markdown(
+            data_dir,
+            &primary_name,
+            &content,
+            source,
+        )?]);
     }
 
     let tmp_dir =
@@ -952,6 +1018,53 @@ fn parse_github_owner_repo(raw: &str) -> Option<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn normalize_skill_source_expands_safe_github_shorthand_only() {
+        assert_eq!(
+            normalize_skill_source("octos-org/octos-robot-skills"),
+            "https://github.com/octos-org/octos-robot-skills"
+        );
+        assert_eq!(
+            normalize_skill_source("octos-org/octos-robot-skills.git"),
+            "https://github.com/octos-org/octos-robot-skills"
+        );
+        assert_eq!(
+            normalize_skill_source("https://example.com/SKILL.md"),
+            "https://example.com/SKILL.md"
+        );
+        assert_eq!(normalize_skill_source("../local/skill"), "../local/skill");
+        assert_eq!(
+            normalize_skill_source("--upload-pack=pwn/repo"),
+            "--upload-pack=pwn/repo"
+        );
+    }
+
+    #[tokio::test]
+    async fn install_skill_from_source_installs_nested_only_bundle_dir() {
+        let src = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+
+        std::fs::create_dir_all(src.path().join("skills/hunter-se")).unwrap();
+        std::fs::create_dir_all(src.path().join("skills/tracer-mini")).unwrap();
+        std::fs::write(
+            src.path().join("skills/hunter-se/SKILL.md"),
+            "---\ndescription: Hunter SE robot\n---\n# Hunter SE",
+        )
+        .unwrap();
+        std::fs::write(
+            src.path().join("skills/tracer-mini/SKILL.md"),
+            "---\ndescription: Tracer Mini robot\n---\n# Tracer Mini",
+        )
+        .unwrap();
+
+        let installed =
+            install_skill_from_source(data.path(), src.path().to_str().unwrap(), None, None)
+                .await
+                .unwrap();
+        let names: Vec<_> = installed.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, vec!["hunter-se", "tracer-mini"]);
+    }
 
     #[tokio::test]
     async fn install_skill_bundle_copies_primary_nested_skills_and_references() {
