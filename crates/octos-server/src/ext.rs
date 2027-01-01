@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use axum::Json;
 use axum::extract::{Path as AxumPath, State};
@@ -18,7 +19,7 @@ use octos_store::Store;
 use octos_ui_protocol::McpTransport;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::process::Command;
 
 use crate::AppState;
@@ -27,6 +28,121 @@ use crate::skills::{install_skill_bundle, remove_skill};
 
 const MAX_LOG_LINES: usize = 80;
 const MAX_LOG_LINE_CHARS: usize = 400;
+const MAX_SUBPROCESS_LINE_BYTES: usize = 16 * 1024;
+const GIT_CMD_TIMEOUT: Duration = Duration::from_secs(120);
+const CARGO_INSTALL_TIMEOUT: Duration = Duration::from_secs(900);
+const CARGO_UNINSTALL_TIMEOUT: Duration = Duration::from_secs(60);
+const CHANNELS_INIT_TIMEOUT: Duration = Duration::from_secs(30);
+
+fn is_safe_git_env_key(k: &str) -> bool {
+    matches!(
+        k,
+        "PATH"
+            | "HOME"
+            | "USER"
+            | "LOGNAME"
+            | "LANG"
+            | "TERM"
+            | "TMPDIR"
+            | "TEMP"
+            | "TMP"
+            | "XDG_CONFIG_HOME"
+            | "XDG_CACHE_HOME"
+            | "HTTP_PROXY"
+            | "HTTPS_PROXY"
+            | "NO_PROXY"
+            | "ALL_PROXY"
+            | "http_proxy"
+            | "https_proxy"
+            | "no_proxy"
+            | "all_proxy"
+            | "SSL_CERT_FILE"
+            | "SSL_CERT_DIR"
+            | "CURL_CA_BUNDLE"
+            | "SYSTEMROOT"
+            | "WINDIR"
+            | "USERPROFILE"
+    ) || k.starts_with("LC_")
+}
+
+fn is_safe_cargo_env_key(k: &str) -> bool {
+    is_safe_git_env_key(k)
+        || matches!(
+            k,
+            "SHELL"
+                | "CARGO_HOME"
+                | "RUSTUP_HOME"
+                | "RUSTUP_TOOLCHAIN"
+                | "RUSTC"
+                | "RUSTFLAGS"
+                | "CARGO_TARGET_DIR"
+                | "CARGO_BUILD_JOBS"
+                | "CARGO_INCREMENTAL"
+                | "CC"
+                | "CXX"
+                | "AR"
+                | "LD"
+                | "CFLAGS"
+                | "CXXFLAGS"
+                | "LDFLAGS"
+                | "SDKROOT"
+                | "MACOSX_DEPLOYMENT_TARGET"
+                | "XDG_RUNTIME_DIR"
+                | "APPDATA"
+                | "LOCALAPPDATA"
+                | "COMSPEC"
+                | "PATHEXT"
+        )
+        || k.starts_with("CARGO_NET_")
+        || k.starts_with("CARGO_HTTP_")
+        || k.starts_with("PKG_CONFIG")
+        || k.starts_with("OPENSSL_")
+        || k.starts_with("CMAKE_")
+        || k.starts_with("PROGRAMFILES")
+}
+
+fn scrubbed_env(predicate: fn(&str) -> bool) -> Vec<(String, String)> {
+    std::env::vars().filter(|(k, _)| predicate(k)).collect()
+}
+
+async fn read_lossy_lines<R: tokio::io::AsyncRead + Unpin>(
+    reader: R,
+    tx: tokio::sync::mpsc::Sender<String>,
+) {
+    let mut br = BufReader::new(reader);
+    loop {
+        let mut buf = Vec::new();
+        let n = match (&mut br)
+            .take((MAX_SUBPROCESS_LINE_BYTES as u64).saturating_add(1))
+            .read_until(b'\n', &mut buf)
+            .await
+        {
+            Ok(n) => n,
+            Err(_) => break,
+        };
+        if n == 0 {
+            break;
+        }
+        if buf.len() > MAX_SUBPROCESS_LINE_BYTES {
+            buf.truncate(MAX_SUBPROCESS_LINE_BYTES);
+            // Drain the remainder of this oversized line so the pipe stays open.
+            loop {
+                let mut discard = Vec::new();
+                match (&mut br).take(4096).read_until(b'\n', &mut discard).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) if discard.ends_with(b"\n") => break,
+                    Ok(_) => continue,
+                }
+            }
+        }
+        let line = String::from_utf8_lossy(&buf)
+            .trim_end_matches(['\r', '\n'])
+            .to_string();
+        if tx.send(line).await.is_err() {
+            break;
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct OfficialExtension {
@@ -345,7 +461,11 @@ pub fn upsert_extension_mcp_connector(
     bin_path: &Path,
 ) -> Result<(&'static str, String)> {
     let args: Vec<String> = ext.mcp_args.iter().map(|s| (*s).to_string()).collect();
-    if let Some(existing) = store.find_mcp_connector_by_id_or_name(profile, ext.name)? {
+    let existing = match store.find_mcp_connector_by_id_or_name(profile, ext.name)? {
+        Some(conn) => Some(conn),
+        None => store.find_mcp_connector_by_id_or_name(profile, ext.package)?,
+    };
+    if let Some(existing) = existing {
         let preserved_env = match existing.transport {
             McpTransport::Stdio { env, .. } => env,
             McpTransport::Http { .. } => BTreeMap::new(),
@@ -355,7 +475,7 @@ pub fn upsert_extension_mcp_connector(
             args,
             env: preserved_env,
         };
-        store.update_mcp_connector(&existing.id, None, Some(&transport), Some(true))?;
+        store.update_mcp_connector(&existing.id, Some(ext.name), Some(&transport), Some(true))?;
         Ok(("updated", existing.id))
     } else {
         let transport = McpTransport::Stdio {
@@ -369,11 +489,27 @@ pub fn upsert_extension_mcp_connector(
 }
 
 async fn run_git_in(dir: &Path, args: &[&str]) -> Result<()> {
-    let output = Command::new("git")
-        .args(args)
-        .current_dir(dir)
-        .output()
+    let mut cmd = Command::new("git");
+    cmd.args([
+        "-c",
+        "core.symlinks=false",
+        "-c",
+        "protocol.ext.allow=never",
+    ])
+    .args(args)
+    .current_dir(dir)
+    .env_clear()
+    .envs(scrubbed_env(is_safe_git_env_key))
+    .env("GIT_TERMINAL_PROMPT", "0")
+    .env("GIT_CONFIG_NOSYSTEM", "1")
+    .env("GIT_CONFIG_GLOBAL", "/dev/null")
+    .stdin(std::process::Stdio::null())
+    .stdout(std::process::Stdio::piped())
+    .stderr(std::process::Stdio::piped())
+    .kill_on_drop(true);
+    let output = tokio::time::timeout(GIT_CMD_TIMEOUT, cmd.output())
         .await
+        .map_err(|_| eyre::eyre!("git {args:?} timed out for font bundle"))?
         .wrap_err("failed to invoke `git` for font bundle")?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -437,8 +573,13 @@ pub async fn install_extension_with_progress(
 
     let mut cmd = Command::new("cargo");
     cmd.args(build_cargo_install_args(data_dir, ext, rev))
+        .env_clear()
+        .envs(scrubbed_env(is_safe_cargo_env_key))
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
 
     if let Some((font_repo, font_rev)) = ext.font_bundle {
         on_phase("fetching_fonts");
@@ -464,37 +605,34 @@ pub async fn install_extension_with_progress(
 
     let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(128);
     if let Some(out) = stdout {
-        let tx = tx.clone();
-        tokio::spawn(async move {
-            let mut lines = BufReader::new(out).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                if tx.send(line).await.is_err() {
-                    break;
-                }
-            }
-        });
+        tokio::spawn(read_lossy_lines(out, tx.clone()));
     }
     if let Some(err) = stderr {
-        let tx = tx.clone();
-        tokio::spawn(async move {
-            let mut lines = BufReader::new(err).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                if tx.send(line).await.is_err() {
-                    break;
-                }
-            }
-        });
+        tokio::spawn(read_lossy_lines(err, tx.clone()));
     }
     drop(tx);
 
-    while let Some(line) = rx.recv().await {
-        let trimmed = line.trim();
-        if !trimmed.is_empty() {
-            on_log(trimmed);
+    let wait_res = tokio::time::timeout(CARGO_INSTALL_TIMEOUT, async {
+        while let Some(line) = rx.recv().await {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() {
+                on_log(trimmed);
+            }
         }
-    }
-
-    let status = child.wait().await?;
+        child.wait().await
+    })
+    .await;
+    let status = match wait_res {
+        Ok(res) => res?,
+        Err(_) => {
+            let _ = child.kill().await;
+            bail!(
+                "`cargo install` timed out for `{}` after {}s",
+                ext.name,
+                CARGO_INSTALL_TIMEOUT.as_secs()
+            );
+        }
+    };
     if !status.success() {
         bail!(
             "`cargo install` failed for `{}` (exit code {:?})",
@@ -544,18 +682,32 @@ pub async fn install_extension_with_progress(
     if ext.name == "channels" {
         let cfg_path = data_dir.join("channels.toml");
         if !cfg_path.exists() {
-            let gen_status = Command::new(&bin_path)
+            let mut init_cmd = Command::new(&bin_path);
+            init_cmd
                 .args(["init-config", "--output"])
                 .arg(&cfg_path)
-                .status()
-                .await;
-            if gen_status.is_ok_and(|s| s.success()) {
+                .env_clear()
+                .envs(scrubbed_env(is_safe_git_env_key))
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .kill_on_drop(true);
+            let gen_status = tokio::time::timeout(CHANNELS_INIT_TIMEOUT, init_cmd.status()).await;
+            if let Ok(Ok(st)) = gen_status
+                && st.success()
+            {
                 on_log(&format!("Generated starter {}", cfg_path.display()));
             }
         }
     }
 
     Ok(report)
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RemoveReport {
+    pub removed_any: bool,
+    pub removed_connector_ids: Vec<String>,
 }
 
 /// Remove an official extension binary, MCP connector registration, and bundled skills.
@@ -566,37 +718,88 @@ pub async fn remove_extension_with_progress(
     ext: &OfficialExtension,
     on_log: &(dyn Fn(&str) + Send + Sync),
 ) -> Result<bool> {
-    let mut removed_any = false;
+    Ok(
+        remove_extension_with_progress_detailed(data_dir, store, profile, ext, on_log)
+            .await?
+            .removed_any,
+    )
+}
+
+/// Remove an official extension and return both whether anything was removed and every deleted
+/// MCP connector ID (across all profiles pointing at the removed global binary) for cache eviction.
+pub async fn remove_extension_with_progress_detailed(
+    data_dir: &Path,
+    store: &Store,
+    profile: &str,
+    ext: &OfficialExtension,
+    on_log: &(dyn Fn(&str) + Send + Sync),
+) -> Result<RemoveReport> {
+    let mut report = RemoveReport::default();
 
     let bin_path = extension_bin_path(data_dir, ext);
+    let bin_path_canon = std::fs::canonicalize(&bin_path).ok();
+    let bin_path_str = bin_path.to_string_lossy().to_string();
     let had_bin = bin_path.is_file();
 
-    let _ = Command::new("cargo")
+    let mut uninstall_cmd = Command::new("cargo");
+    uninstall_cmd
         .args(["uninstall", "--root"])
         .arg(data_dir)
         .arg(ext.package)
+        .env_clear()
+        .envs(scrubbed_env(is_safe_cargo_env_key))
+        .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .status()
-        .await;
+        .kill_on_drop(true);
+    let _ = tokio::time::timeout(CARGO_UNINSTALL_TIMEOUT, uninstall_cmd.status()).await;
 
     if bin_path.is_file() {
         std::fs::remove_file(&bin_path)?;
     }
     if had_bin && !bin_path.is_file() {
         on_log(&format!("Binary: removed {}", bin_path.display()));
-        removed_any = true;
+        report.removed_any = true;
     }
 
     if ext.register_mcp {
+        let mut seen_profiles = vec![profile.to_string()];
         for candidate in [ext.name, ext.package] {
             if let Some(conn) = store.find_mcp_connector_by_id_or_name(profile, candidate)? {
                 store.delete_mcp_connector(&conn.id)?;
                 on_log(&format!("MCP: unregistered `{}` ({})", conn.name, conn.id));
-                removed_any = true;
+                report.removed_connector_ids.push(conn.id);
+                report.removed_any = true;
             }
         }
-        let _ = store.set_meta(&bundled_seed_meta_key(profile, ext.name), "1");
+        // Clean up any other profile's dangling stdio connector pointing at the removed global binary.
+        if let Ok(all_conns) = store.list_all_mcp_connectors() {
+            for conn in all_conns {
+                if report.removed_connector_ids.contains(&conn.id) {
+                    continue;
+                }
+                let matches_bin = match &conn.transport {
+                    McpTransport::Stdio { command, .. } => {
+                        command == &bin_path_str
+                            || bin_path_canon.as_ref().is_some_and(|c| {
+                                std::fs::canonicalize(command).ok().as_ref() == Some(c)
+                            })
+                    }
+                    McpTransport::Http { .. } => false,
+                };
+                if matches_bin {
+                    store.delete_mcp_connector(&conn.id)?;
+                    report.removed_connector_ids.push(conn.id);
+                    report.removed_any = true;
+                    if !seen_profiles.contains(&conn.profile_id) {
+                        seen_profiles.push(conn.profile_id);
+                    }
+                }
+            }
+        }
+        for prof in seen_profiles {
+            let _ = store.set_meta(&bundled_seed_meta_key(&prof, ext.name), "1");
+        }
     }
 
     if ext.has_skill {
@@ -606,12 +809,12 @@ pub async fn remove_extension_with_progress(
                     "Skill: removed {}",
                     data_dir.join("skills").join(skill_name).display()
                 ));
-                removed_any = true;
+                report.removed_any = true;
             }
         }
     }
 
-    Ok(removed_any)
+    Ok(report)
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -656,15 +859,44 @@ pub struct ExtensionManager {
     jobs: Mutex<HashMap<String, ExtensionJobState>>,
 }
 
+struct ExtensionJobGuard {
+    mgr: Arc<ExtensionManager>,
+    name: &'static str,
+    finished: bool,
+}
+
+impl ExtensionJobGuard {
+    fn finish(mut self, result: Result<()>) {
+        self.mgr.finish(self.name, result);
+        self.finished = true;
+    }
+}
+
+impl Drop for ExtensionJobGuard {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.mgr.finish(
+                self.name,
+                Err(eyre::eyre!("extension operation terminated unexpectedly")),
+            );
+        }
+    }
+}
+
 impl ExtensionManager {
     pub fn new() -> Self {
         Self::default()
     }
 
-    fn try_begin(&self, name: &str, action: &str, initial_phase: &str) -> bool {
+    fn try_begin_guarded(
+        self: &Arc<Self>,
+        name: &'static str,
+        action: &str,
+        initial_phase: &str,
+    ) -> Option<ExtensionJobGuard> {
         let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
         if jobs.get(name).is_some_and(|j| j.running) {
-            return false;
+            return None;
         }
         jobs.insert(
             name.to_string(),
@@ -678,7 +910,11 @@ impl ExtensionManager {
                 log_tail: VecDeque::new(),
             },
         );
-        true
+        Some(ExtensionJobGuard {
+            mgr: Arc::clone(self),
+            name,
+            finished: false,
+        })
     }
 
     fn set_phase(&self, name: &str, phase: &str) {
@@ -754,6 +990,7 @@ fn build_extension_view(
     state: &AppState,
     profile: &str,
     ext: &OfficialExtension,
+    include_job: bool,
 ) -> Result<ExtensionStatusView> {
     let (binary_state, mcp_state, skill_state) =
         extension_states(state.store.data_dir(), &state.store, profile, ext)?;
@@ -780,7 +1017,11 @@ fn build_extension_view(
         mcp_state: mcp_state.to_string(),
         skill_state: skill_state.to_string(),
         installed,
-        job: state.extensions.job_view(ext.name),
+        job: if include_job {
+            state.extensions.job_view(ext.name)
+        } else {
+            None
+        },
     })
 }
 
@@ -794,14 +1035,15 @@ pub async fn list_extensions(
     axum::Extension(identity): axum::Extension<AuthIdentity>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let profile = &identity.user.id;
+    let can_manage = can_manage_extensions(&state, &identity);
     let mut items = Vec::with_capacity(OFFICIAL_EXTENSIONS.len());
     for ext in OFFICIAL_EXTENSIONS {
-        let view = build_extension_view(&state, profile, ext)
+        let view = build_extension_view(&state, profile, ext, can_manage)
             .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
         items.push(view);
     }
     Ok(Json(json!({
-        "can_manage": can_manage_extensions(&state, &identity),
+        "can_manage": can_manage,
         "extensions": items,
     })))
 }
@@ -842,7 +1084,10 @@ pub async fn install_extension(
         return Err(err_json(StatusCode::BAD_REQUEST, err.to_string()));
     }
 
-    if !state.extensions.try_begin(ext.name, "install", "starting") {
+    let Some(guard) = state
+        .extensions
+        .try_begin_guarded(ext.name, "install", "starting")
+    else {
         return Err(err_json(
             StatusCode::CONFLICT,
             format!(
@@ -850,7 +1095,7 @@ pub async fn install_extension(
                 ext.name
             ),
         ));
-    }
+    };
 
     let profile = identity.user.id.clone();
     let state_bg = Arc::clone(&state);
@@ -861,7 +1106,7 @@ pub async fn install_extension(
         let mgr_log = Arc::clone(&mgr);
         let name_phase = ext.name;
         let name_log = ext.name;
-        let res = install_extension_with_progress(
+        let outcome = install_extension_with_progress(
             &data_dir,
             &state_bg.store,
             &profile,
@@ -870,12 +1115,16 @@ pub async fn install_extension(
             &move |phase| mgr_phase.set_phase(name_phase, phase),
             &move |line| mgr_log.push_log(name_log, line),
         )
-        .await
-        .map(|_| ());
-        mgr.finish(ext.name, res);
+        .await;
+        if let Ok(ref report) = outcome
+            && let Some((_, ref connector_id)) = report.mcp_action
+        {
+            state_bg.mcp.remove_cached(connector_id).await;
+        }
+        guard.finish(outcome.map(|_| ()));
     });
 
-    let view = build_extension_view(&state, &identity.user.id, ext)
+    let view = build_extension_view(&state, &identity.user.id, ext, true)
         .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     Ok((StatusCode::ACCEPTED, Json(json!({ "extension": view }))))
 }
@@ -902,7 +1151,10 @@ pub async fn remove_extension(
         ));
     };
 
-    if !state.extensions.try_begin(ext.name, "remove", "removing") {
+    let Some(guard) = state
+        .extensions
+        .try_begin_guarded(ext.name, "remove", "removing")
+    else {
         return Err(err_json(
             StatusCode::CONFLICT,
             format!(
@@ -910,23 +1162,33 @@ pub async fn remove_extension(
                 ext.name
             ),
         ));
-    }
+    };
 
+    // Run inside a detached task with RAII guard so HTTP client disconnect cannot leave the
+    // extension job slot permanently stuck at `running = true` (`409 Conflict`).
     let profile = identity.user.id.clone();
-    let mgr_log = Arc::clone(&state.extensions);
-    let ext_name = ext.name;
-    let res = remove_extension_with_progress(
-        state.store.data_dir(),
-        &state.store,
-        &profile,
-        ext,
-        &move |line| mgr_log.push_log(ext_name, line),
-    )
-    .await
-    .map(|_| ());
-    state.extensions.finish(ext.name, res);
+    let state_bg = Arc::clone(&state);
+    let handle = tokio::spawn(async move {
+        let mgr_log = Arc::clone(&state_bg.extensions);
+        let ext_name = ext.name;
+        let outcome = remove_extension_with_progress_detailed(
+            state_bg.store.data_dir(),
+            &state_bg.store,
+            &profile,
+            ext,
+            &move |line| mgr_log.push_log(ext_name, line),
+        )
+        .await;
+        if let Ok(ref report) = outcome {
+            for cid in &report.removed_connector_ids {
+                state_bg.mcp.remove_cached(cid).await;
+            }
+        }
+        guard.finish(outcome.map(|_| ()));
+    });
+    let _ = handle.await;
 
-    let view = build_extension_view(&state, &identity.user.id, ext)
+    let view = build_extension_view(&state, &identity.user.id, ext, true)
         .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     Ok((StatusCode::OK, Json(json!({ "extension": view }))))
 }
@@ -1087,13 +1349,99 @@ mod tests {
 
         // Removing an uninstalled extension as admin succeeds cleanly (200)
         let (st_ok, Json(val)) = remove_extension(
-            State(state),
-            axum::Extension(admin),
+            State(state.clone()),
+            axum::Extension(admin.clone()),
             AxumPath("voice".into()),
         )
         .await
         .unwrap();
         assert_eq!(st_ok, StatusCode::OK);
         assert_eq!(val["extension"]["installed"], json!(false));
+
+        // Non-admin GET /api/extensions must NOT receive admin job logs or error tails.
+        let user2 = mk_identity(&store, "user2@example.com", UserRole::User);
+        state
+            .extensions
+            .push_log("voice", "Binary ready: /secret/host/path/octos-voice");
+        let Json(user_list) = list_extensions(State(state.clone()), axum::Extension(user2))
+            .await
+            .unwrap();
+        for ext_val in user_list["extensions"].as_array().unwrap() {
+            assert!(
+                ext_val["job"].is_null(),
+                "non-admin must not see admin job details: {ext_val}"
+            );
+        }
+
+        // RAII guard releases running lock on drop (e.g. panic or cancellation).
+        {
+            let _guard = state
+                .extensions
+                .try_begin_guarded("office", "install", "building")
+                .expect("slot available");
+            assert!(
+                state
+                    .extensions
+                    .try_begin_guarded("office", "install", "building")
+                    .is_none()
+            );
+        }
+        let after_drop = state.extensions.job_view("office").unwrap();
+        assert!(!after_drop.running);
+        assert_eq!(after_drop.phase, "failed");
+        assert!(
+            state
+                .extensions
+                .try_begin_guarded("office", "install", "building")
+                .is_some()
+        );
+
+        // Legacy `octos-office` connector upgrades in place without creating duplicates.
+        let office = find_extension("office").unwrap();
+        let bin_path = extension_bin_path(dir.path(), office);
+        let mut legacy_env = BTreeMap::new();
+        legacy_env.insert("CUSTOM_VAR".into(), "keep-me".into());
+        let legacy_conn = store
+            .create_mcp_connector(
+                &admin.user.id,
+                office.package,
+                &McpTransport::Stdio {
+                    command: "/old/octos-office".into(),
+                    args: vec!["mcp".into()],
+                    env: legacy_env,
+                },
+                true,
+            )
+            .unwrap();
+        let (action, updated_id) =
+            upsert_extension_mcp_connector(&store, &admin.user.id, office, &bin_path).unwrap();
+        assert_eq!(action, "updated");
+        assert_eq!(updated_id, legacy_conn.id);
+        let upgraded = store.get_mcp_connector(&legacy_conn.id).unwrap().unwrap();
+        assert_eq!(upgraded.name, "office");
+        match upgraded.transport {
+            McpTransport::Stdio { env, .. } => {
+                assert_eq!(env.get("CUSTOM_VAR").map(String::as_str), Some("keep-me"));
+            }
+            other => panic!("unexpected transport: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn subprocess_env_allowlist_strips_server_secrets() {
+        for secret in [
+            "OCTOS_ADMIN_TOKEN",
+            "OCTOS_MCP_OAUTH_CLIENT_SECRET",
+            "OCTOS_MEDIA_API_KEY",
+            "OPENAI_API_KEY",
+            "AWS_SECRET_ACCESS_KEY",
+            "GITHUB_TOKEN",
+        ] {
+            assert!(!is_safe_git_env_key(secret), "git leaked {secret}");
+            assert!(!is_safe_cargo_env_key(secret), "cargo leaked {secret}");
+        }
+        assert!(is_safe_cargo_env_key("CARGO_HOME"));
+        assert!(is_safe_cargo_env_key("RUSTUP_HOME"));
+        assert!(is_safe_git_env_key("PATH"));
     }
 }

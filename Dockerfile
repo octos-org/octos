@@ -42,7 +42,7 @@ COPY model_catalog.json ./
 COPY crates crates
 RUN find crates -name '*.rs' -exec touch {} + && \
     cargo build --release --locked --bin octos && \
-    OFFICE_REV=$(awk '/name: *"office"/ { in_office = 1; next } in_office && /rev:/ { sub(/.*rev: *"/, ""); sub(/".*/, ""); print; exit }' crates/octos-cli/src/ext.rs) && \
+    OFFICE_REV=$(awk '/name: *"office"/ { in_office = 1; next } in_office && /rev:/ { sub(/.*rev: *"/, ""); sub(/".*/, ""); print; exit }' crates/octos-server/src/ext.rs) && \
     [ "${#OFFICE_REV}" -eq 40 ] && \
     mkdir -p /tmp/octos-office /src/bundled-skills/office && \
     git -C /tmp/octos-office init -q && \
