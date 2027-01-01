@@ -219,7 +219,59 @@ pub fn redact_connector_secrets(connector: &McpConnectorConfig) -> McpConnectorC
 struct CachedMcpState {
     state: String,
     tools: Vec<McpToolInfo>,
+    oauth: Option<bool>,
+    authorization: Option<String>,
     error: Option<String>,
+}
+
+struct HttpProbeError {
+    message: String,
+    auth_required: bool,
+}
+
+impl HttpProbeError {
+    fn other(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            auth_required: false,
+        }
+    }
+
+    fn auth_required(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            auth_required: true,
+        }
+    }
+}
+
+/// Extract a JSON-RPC payload from either plain `application/json` or Streamable HTTP
+/// `text/event-stream` (`data: {...}`) responses.
+fn parse_mcp_http_payload(content_type: &str, bytes: &[u8]) -> eyre::Result<Value> {
+    if content_type
+        .to_ascii_lowercase()
+        .contains("text/event-stream")
+    {
+        let text = std::str::from_utf8(bytes)?;
+        let mut last_json: Option<Value> = None;
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if let Some(data) = trimmed.strip_prefix("data:") {
+                let payload = data.trim();
+                if payload.is_empty() || payload == "[DONE]" {
+                    continue;
+                }
+                if let Ok(val) = serde_json::from_str::<Value>(payload) {
+                    if val.get("result").is_some() || val.get("error").is_some() {
+                        return Ok(val);
+                    }
+                    last_json = Some(val);
+                }
+            }
+        }
+        return last_json.ok_or_else(|| eyre::eyre!("empty MCP SSE response"));
+    }
+    Ok(serde_json::from_slice(bytes)?)
 }
 
 /// Tracks live connection status and discovered tools for configured external MCP servers.
@@ -250,11 +302,14 @@ impl McpManager {
         let connectors = store.list_mcp_connectors(profile_id)?;
         let mut out = Vec::with_capacity(connectors.len());
         for c in connectors {
+            let stored_oauth = crate::mcp_oauth::has_oauth_record(store, &c.id);
             if !c.enabled {
                 out.push(McpConnectorStatus {
                     connector: redact_connector_secrets(&c),
                     state: "disabled".into(),
                     tools: Vec::new(),
+                    oauth: stored_oauth.then_some(true),
+                    authorization: None,
                     error: None,
                 });
                 continue;
@@ -264,21 +319,29 @@ impl McpManager {
                     connector: redact_connector_secrets(&c),
                     state: "disabled".into(),
                     tools: Vec::new(),
+                    oauth: None,
+                    authorization: None,
                     error: Some("stdio MCP connectors require solo mode or admin authority".into()),
                 });
                 continue;
             }
             let cached = self.cache.read().await.get(&c.id).cloned();
             if let Some(hit) = cached {
+                let oauth = hit.oauth.or_else(|| stored_oauth.then_some(true));
+                let authorization = hit.authorization.or_else(|| {
+                    (stored_oauth && hit.state == "connected").then(|| "authorized".to_string())
+                });
                 out.push(McpConnectorStatus {
                     connector: redact_connector_secrets(&c),
                     state: hit.state,
                     tools: hit.tools,
+                    oauth,
+                    authorization,
                     error: hit.error,
                 });
             } else {
                 // Lazily probe newly added enabled connectors on first status query.
-                out.push(self.reconnect(c, allow_private_urls).await);
+                out.push(self.reconnect(store, c, allow_private_urls).await);
             }
         }
         Ok(out)
@@ -286,38 +349,54 @@ impl McpManager {
 
     pub async fn reconnect(
         &self,
+        store: &Store,
         connector: McpConnectorConfig,
         allow_private_urls: bool,
     ) -> McpConnectorStatus {
+        let stored_oauth = crate::mcp_oauth::has_oauth_record(store, &connector.id);
         if !connector.enabled {
             self.cache.write().await.remove(&connector.id);
             return McpConnectorStatus {
                 connector: redact_connector_secrets(&connector),
                 state: "disabled".into(),
                 tools: Vec::new(),
+                oauth: stored_oauth.then_some(true),
+                authorization: None,
                 error: None,
             };
         }
 
-        let probed = match &connector.transport {
+        let effective = crate::mcp_oauth::resolve_connector_with_oauth(
+            store,
+            connector.clone(),
+            allow_private_urls,
+        )
+        .await;
+
+        let probed: Result<Vec<McpToolInfo>, HttpProbeError> = match &effective.transport {
             McpTransport::Http { url, headers } => {
                 self.probe_http(url, headers, allow_private_urls).await
             }
-            McpTransport::Stdio { command, args, env } => {
-                self.probe_stdio(command, args, env).await
-            }
+            McpTransport::Stdio { command, args, env } => self
+                .probe_stdio(command, args, env)
+                .await
+                .map_err(|e| HttpProbeError::other(e.to_string())),
         };
 
         let cached = match probed {
             Ok(tools) => CachedMcpState {
                 state: "connected".into(),
                 tools,
+                oauth: stored_oauth.then_some(true),
+                authorization: stored_oauth.then(|| "authorized".to_string()),
                 error: None,
             },
             Err(err) => CachedMcpState {
                 state: "error".into(),
                 tools: Vec::new(),
-                error: Some(err.to_string()),
+                oauth: (err.auth_required || stored_oauth).then_some(true),
+                authorization: err.auth_required.then(|| "required".to_string()),
+                error: Some(err.message),
             },
         };
         {
@@ -334,6 +413,8 @@ impl McpManager {
             connector: redact_connector_secrets(&connector),
             state: cached.state,
             tools: cached.tools,
+            oauth: cached.oauth,
+            authorization: cached.authorization,
             error: cached.error,
         }
     }
@@ -347,7 +428,7 @@ impl McpManager {
         url: &str,
         headers: &BTreeMap<String, String>,
         allow_private_urls: bool,
-    ) -> eyre::Result<Vec<McpToolInfo>> {
+    ) -> Result<Vec<McpToolInfo>, HttpProbeError> {
         let (http, canonical_url) = octos_harness::net_guard::build_pinned_http_client(
             url,
             allow_private_urls,
@@ -356,26 +437,40 @@ impl McpManager {
             Some(Duration::from_secs(10)),
         )
         .await
-        .map_err(|msg| eyre::eyre!(msg))?;
+        .map_err(HttpProbeError::other)?;
         let init_body = json!({
             "jsonrpc": "2.0",
             "id": 1,
             "method": "initialize",
             "params": {
-                "protocolVersion": "2024-11-05",
+                "protocolVersion": "2025-03-26",
                 "capabilities": {},
                 "clientInfo": { "name": "octos", "version": env!("CARGO_PKG_VERSION") }
             }
         });
-        let mut req = http.post(&canonical_url).json(&init_body);
+        let mut req = http
+            .post(&canonical_url)
+            .header("Accept", "application/json, text/event-stream")
+            .json(&init_body);
         for (k, v) in headers {
             if !octos_harness::net_guard::is_reserved_mcp_http_header(k) {
                 req = req.header(k, v);
             }
         }
-        let resp = req.send().await?;
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| HttpProbeError::other(e.to_string()))?;
+        if resp.status().as_u16() == 401 {
+            return Err(HttpProbeError::auth_required(
+                "Auth required: MCP server returned HTTP 401 Unauthorized",
+            ));
+        }
         if !resp.status().is_success() {
-            eyre::bail!("MCP HTTP initialize failed: {}", resp.status());
+            return Err(HttpProbeError::other(format!(
+                "MCP HTTP initialize failed: {}",
+                resp.status()
+            )));
         }
         let session_hdr = resp
             .headers()
@@ -383,13 +478,34 @@ impl McpManager {
             .and_then(|v| v.to_str().ok())
             .map(ToOwned::to_owned);
 
+        // Best-effort MCP Streamable HTTP `notifications/initialized`.
+        let mut notif_req = http
+            .post(&canonical_url)
+            .header("Accept", "application/json, text/event-stream")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/initialized"
+            }));
+        for (k, v) in headers {
+            if !octos_harness::net_guard::is_reserved_mcp_http_header(k) {
+                notif_req = notif_req.header(k, v);
+            }
+        }
+        if let Some(ref sid) = session_hdr {
+            notif_req = notif_req.header("mcp-session-id", sid);
+        }
+        let _ = notif_req.send().await;
+
         let list_body = json!({
             "jsonrpc": "2.0",
             "id": 2,
             "method": "tools/list",
             "params": {}
         });
-        let mut list_req = http.post(&canonical_url).json(&list_body);
+        let mut list_req = http
+            .post(&canonical_url)
+            .header("Accept", "application/json, text/event-stream")
+            .json(&list_body);
         for (k, v) in headers {
             if !octos_harness::net_guard::is_reserved_mcp_http_header(k) {
                 list_req = list_req.header(k, v);
@@ -398,12 +514,32 @@ impl McpManager {
         if let Some(sid) = session_hdr {
             list_req = list_req.header("mcp-session-id", sid);
         }
-        let list_resp = list_req.send().await?;
-        if !list_resp.status().is_success() {
-            eyre::bail!("MCP HTTP tools/list failed: {}", list_resp.status());
+        let list_resp = list_req
+            .send()
+            .await
+            .map_err(|e| HttpProbeError::other(e.to_string()))?;
+        if list_resp.status().as_u16() == 401 {
+            return Err(HttpProbeError::auth_required(
+                "Auth required: MCP server returned HTTP 401 Unauthorized",
+            ));
         }
-        let body_bytes = read_bounded_response_bytes(list_resp, MAX_PROBE_RESPONSE_BYTES).await?;
-        let val: Value = serde_json::from_slice(&body_bytes)?;
+        if !list_resp.status().is_success() {
+            return Err(HttpProbeError::other(format!(
+                "MCP HTTP tools/list failed: {}",
+                list_resp.status()
+            )));
+        }
+        let content_type = list_resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("application/json")
+            .to_string();
+        let body_bytes = read_bounded_response_bytes(list_resp, MAX_PROBE_RESPONSE_BYTES)
+            .await
+            .map_err(|e| HttpProbeError::other(e.to_string()))?;
+        let val = parse_mcp_http_payload(&content_type, &body_bytes)
+            .map_err(|e| HttpProbeError::other(e.to_string()))?;
         Ok(parse_mcp_tools(&val))
     }
 

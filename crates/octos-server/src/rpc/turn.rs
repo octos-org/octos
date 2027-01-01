@@ -450,7 +450,7 @@ pub(crate) async fn start_turn(
                 .map(str::to_owned)
         });
     let allow_private = allow_private_urls(state.config.solo_mode);
-    let mcp_connectors: Vec<_> = state
+    let raw_mcp_connectors: Vec<_> = state
         .store
         .list_mcp_connectors(&sess.profile_id)
         .unwrap_or_default()
@@ -460,6 +460,12 @@ pub(crate) async fn start_turn(
             McpTransport::Http { url, .. } => validate_http_url_static(url, allow_private).is_ok(),
         })
         .collect();
+    let mcp_connectors = crate::mcp_oauth::resolve_connectors_with_oauth(
+        &state.store,
+        raw_mcp_connectors,
+        allow_private,
+    )
+    .await;
 
     let approval_scopes: Vec<String> = match state.store.list_approval_scopes(&sess.session_id) {
         Ok(scopes) => scopes.into_iter().map(|s| s.scope).collect(),

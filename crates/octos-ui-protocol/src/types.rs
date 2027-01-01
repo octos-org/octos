@@ -829,6 +829,10 @@ pub struct McpConnectorStatus {
     #[serde(default)]
     pub tools: Vec<McpToolInfo>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authorization: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
 
@@ -855,6 +859,39 @@ pub struct McpConnectorUpdateParams {
     pub transport: Option<McpTransport>,
     #[serde(default)]
     pub enabled: Option<bool>,
+    #[serde(default)]
+    pub clear_headers: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpOAuthStartParams {
+    #[serde(default)]
+    pub session_id: Option<String>,
+    pub connector_id: String,
+    #[serde(default)]
+    pub redirect_uri: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpOAuthCompleteParams {
+    #[serde(default)]
+    pub session_id: Option<String>,
+    pub flow_id: String,
+    pub callback_url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpOAuthCancelParams {
+    #[serde(default)]
+    pub session_id: Option<String>,
+    pub flow_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpOAuthRevokeParams {
+    #[serde(default)]
+    pub session_id: Option<String>,
+    pub connector_id: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

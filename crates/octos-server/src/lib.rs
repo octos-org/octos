@@ -13,6 +13,7 @@ pub mod harness_backend;
 pub mod hub;
 pub mod im;
 pub mod mcp;
+pub mod mcp_oauth;
 pub mod media_draft;
 pub mod media_proxy;
 pub mod media_store;
@@ -102,6 +103,7 @@ pub struct AppState {
     pub store: Arc<Store>,
     pub backend: Arc<dyn TurnBackend>,
     pub mcp: Arc<McpManager>,
+    pub mcp_oauth: Arc<mcp_oauth::McpOAuthManager>,
     pub memory: Arc<MemoryManager>,
     pub hub: Arc<SessionHub>,
     pub peers: Arc<PeerManager>,
@@ -182,6 +184,7 @@ impl AppState {
             store,
             backend,
             mcp: new_shared_mcp_manager(),
+            mcp_oauth: Arc::new(mcp_oauth::McpOAuthManager::new()),
             memory,
             hub,
             peers,
