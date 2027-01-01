@@ -1229,6 +1229,11 @@ pub async fn dispatch_with_connection_and_origin(
                 .await
                 .map_err(|e| {
                     let msg = e.to_string();
+                    tracing::warn!(
+                        flow_id = %p.flow_id,
+                        error = %msg,
+                        "MCP OAuth callback exchange failed"
+                    );
                     if msg.contains("permission denied") {
                         RpcError::permission_denied(msg)
                     } else {

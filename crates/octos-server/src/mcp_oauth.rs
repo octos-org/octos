@@ -1266,12 +1266,17 @@ impl McpOAuthManager {
         {
             bail!("callback exchange failed: state mismatch");
         }
-        // RFC 9207: validate `iss` parameter when present or advertised as supported by the AS.
+        // RFC 9207: validate `iss` parameter when present, and require it when advertised
+        // by the AS — except for Google's non-OIDC OAuth 2.0 flows where Google's OIDC
+        // discovery advertises `authorization_response_iss_parameter_supported: true`
+        // while `/o/oauth2/v2/auth` omits `iss` unless `openid` scope is requested.
+        let google_as =
+            is_google_oauth_server(&flow.connector_url, &flow.issuer, &flow.token_endpoint);
         if let Some(ref got_iss) = iss {
             if got_iss.trim().trim_end_matches('/') != flow.issuer.trim().trim_end_matches('/') {
                 bail!("callback exchange failed: issuer mismatch");
             }
-        } else if flow.iss_parameter_supported {
+        } else if flow.iss_parameter_supported && !google_as {
             bail!("callback exchange failed: missing required iss parameter");
         }
 
@@ -1302,7 +1307,7 @@ impl McpOAuthManager {
             ("client_id", flow.client_id.clone()),
             ("code_verifier", flow.code_verifier.clone()),
         ];
-        if !is_google_oauth_server(&flow.connector_url, &flow.issuer, &flow.token_endpoint) {
+        if !google_as {
             form.push(("resource", flow.resource_url.clone()));
         }
         if let Some(ref secret) = flow.client_secret {
