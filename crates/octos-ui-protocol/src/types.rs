@@ -870,6 +870,10 @@ pub struct McpOAuthStartParams {
     pub connector_id: String,
     #[serde(default)]
     pub redirect_uri: Option<String>,
+    #[serde(default)]
+    pub client_id: Option<String>,
+    #[serde(default)]
+    pub client_secret: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

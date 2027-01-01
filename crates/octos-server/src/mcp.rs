@@ -375,6 +375,14 @@ impl McpManager {
         )
         .await;
 
+        let has_explicit_auth = matches!(
+            &effective.transport,
+            McpTransport::Http { headers, .. }
+                if headers
+                    .keys()
+                    .any(|k| k.eq_ignore_ascii_case("authorization"))
+        );
+
         let probed: Result<Vec<McpToolInfo>, HttpProbeError> = match &effective.transport {
             McpTransport::Http { url, headers } => {
                 self.probe_http(url, headers, allow_private_urls).await
@@ -385,12 +393,28 @@ impl McpManager {
                 .map_err(|e| HttpProbeError::other(e.to_string())),
         };
 
+        let unauthenticated_oauth_resource = if probed.is_ok()
+            && !stored_oauth
+            && !has_explicit_auth
+            && let McpTransport::Http { ref url, .. } = effective.transport
+        {
+            crate::mcp_oauth::probe_oauth_protected_resource(url, allow_private_urls).await
+        } else {
+            false
+        };
+
         let cached = match probed {
             Ok(tools) => CachedMcpState {
                 state: "connected".into(),
                 tools,
-                oauth: stored_oauth.then_some(true),
-                authorization: stored_oauth.then(|| "authorized".to_string()),
+                oauth: (stored_oauth || unauthenticated_oauth_resource).then_some(true),
+                authorization: if stored_oauth {
+                    Some("authorized".to_string())
+                } else if unauthenticated_oauth_resource {
+                    Some("required".to_string())
+                } else {
+                    None
+                },
                 error: None,
             },
             Err(err) => CachedMcpState {
@@ -433,6 +457,13 @@ impl McpManager {
         stored_oauth: bool,
     ) -> McpConnectorTestResult {
         let started = Instant::now();
+        let has_explicit_auth = matches!(
+            transport,
+            McpTransport::Http { headers, .. }
+                if headers
+                    .keys()
+                    .any(|k| k.eq_ignore_ascii_case("authorization"))
+        );
         let probed: Result<Vec<McpToolInfo>, HttpProbeError> = match transport {
             McpTransport::Http { url, headers } => {
                 self.probe_http(url, headers, allow_private_urls).await
@@ -442,8 +473,29 @@ impl McpManager {
                 .await
                 .map_err(|e| HttpProbeError::other(e.to_string())),
         };
+        let unauthenticated_oauth_resource = if probed.is_ok()
+            && !stored_oauth
+            && !has_explicit_auth
+            && let McpTransport::Http { url, .. } = transport
+        {
+            crate::mcp_oauth::probe_oauth_protected_resource(url, allow_private_urls).await
+        } else {
+            false
+        };
         let latency_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
         match probed {
+            Ok(tools) if unauthenticated_oauth_resource => McpConnectorTestResult {
+                ok: false,
+                state: "auth_required".into(),
+                latency_ms,
+                tool_count: tools.len(),
+                tools,
+                oauth: Some(true),
+                authorization: Some("required".to_string()),
+                error: Some(
+                    "Auth required: MCP server advertises OAuth Protected Resource metadata".into(),
+                ),
+            },
             Ok(tools) => McpConnectorTestResult {
                 ok: true,
                 state: "connected".into(),
@@ -491,7 +543,7 @@ impl McpManager {
             .await;
         if connector.enabled {
             let cached = CachedMcpState {
-                state: if result.ok {
+                state: if result.ok || (result.state == "auth_required" && result.tool_count > 0) {
                     "connected".into()
                 } else {
                     "error".into()
@@ -499,7 +551,11 @@ impl McpManager {
                 tools: result.tools.clone(),
                 oauth: result.oauth,
                 authorization: result.authorization.clone(),
-                error: result.error.clone(),
+                error: if result.state == "auth_required" && result.tool_count > 0 {
+                    None
+                } else {
+                    result.error.clone()
+                },
             };
             let mut cache = self.cache.write().await;
             if cache.len() >= MAX_MCP_CACHE_ENTRIES

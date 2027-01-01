@@ -24,6 +24,7 @@ use url::Url;
 use uuid::Uuid;
 
 const OAUTH_META_PREFIX: &str = "mcp_oauth:";
+const OAUTH_CLIENT_META_PREFIX: &str = "mcp_oauth_client:";
 const MAX_OAUTH_HTTP_BYTES: usize = 256 * 1024;
 const OAUTH_HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 const FLOW_TTL_SECS: i64 = 600;
@@ -156,8 +157,82 @@ pub fn save_oauth_record(store: &Store, record: &McpOAuthRecord) -> Result<()> {
     Ok(())
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoredOAuthClientConfig {
+    pub client_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_secret: Option<String>,
+}
+
+fn oauth_client_meta_key(connector_id: &str) -> String {
+    format!("{OAUTH_CLIENT_META_PREFIX}{connector_id}")
+}
+
+pub fn load_oauth_client_config(
+    store: &Store,
+    connector_id: &str,
+) -> Result<Option<StoredOAuthClientConfig>> {
+    let Some(stored) = store.get_meta(&oauth_client_meta_key(connector_id))? else {
+        return Ok(None);
+    };
+    let decrypted = store.decrypt_secret(&stored)?;
+    Ok(Some(serde_json::from_str(&decrypted)?))
+}
+
+pub fn save_oauth_client_config(
+    store: &Store,
+    connector_id: &str,
+    client_id: &str,
+    client_secret: Option<&str>,
+) -> Result<()> {
+    let cfg = StoredOAuthClientConfig {
+        client_id: client_id.trim().to_string(),
+        client_secret: client_secret
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned),
+    };
+    let encrypted = store.encrypt_secret(&serde_json::to_string(&cfg)?)?;
+    store.set_meta(&oauth_client_meta_key(connector_id), &encrypted)?;
+    Ok(())
+}
+
 pub fn delete_oauth_record(store: &Store, connector_id: &str) -> Result<bool> {
+    let _ = store.delete_meta(&oauth_client_meta_key(connector_id));
     store.delete_meta(&oauth_meta_key(connector_id))
+}
+
+/// Fast check whether an HTTPS MCP endpoint advertises RFC 9728 OAuth Protected
+/// Resource Metadata (used for servers like Google Workspace MCP whose `tools/list`
+/// succeeds with HTTP 200 while `tools/call` requires OAuth Bearer tokens).
+pub async fn probe_oauth_protected_resource(mcp_url: &str, allow_private: bool) -> bool {
+    let Ok(parsed) = ensure_oauth_url_allowed(mcp_url, allow_private, "OAuth HTTP connector")
+    else {
+        return false;
+    };
+    if parsed.scheme() != "https" {
+        return false;
+    }
+    let Ok(origin) = origin_of(&parsed) else {
+        return false;
+    };
+    let path = parsed.path().trim_end_matches('/');
+    let mut candidates = Vec::new();
+    if !path.is_empty() && path != "/" {
+        candidates.push(format!(
+            "{origin}/.well-known/oauth-protected-resource{path}"
+        ));
+    }
+    candidates.push(format!("{origin}/.well-known/oauth-protected-resource"));
+    for candidate in candidates {
+        if let Ok(val) = fetch_json_bounded(&candidate, allow_private).await
+            && let Ok(parsed_prm) = serde_json::from_value::<ProtectedResourceMetadata>(val)
+            && !parsed_prm.authorization_servers.is_empty()
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn is_loopback_host(host: &str) -> bool {
@@ -561,12 +636,16 @@ impl McpOAuthManager {
         Self::default()
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn start_flow(
         &self,
+        store: &Store,
         connector: &McpConnectorConfig,
         profile_id: &str,
         owner_user_id: &str,
         redirect_uri: Option<&str>,
+        custom_client_id: Option<&str>,
+        custom_client_secret: Option<&str>,
         allow_private: bool,
     ) -> Result<McpOAuthStartResult> {
         let McpTransport::Http { ref url, .. } = connector.transport else {
@@ -574,14 +653,30 @@ impl McpOAuthManager {
         };
         let (redirect, completion) = validate_redirect_uri(redirect_uri)?;
         let meta = discover_oauth_metadata(url, allow_private).await?;
-        let (client_id, client_secret) =
-            resolve_client_credentials(url, &meta, &redirect, allow_private).await?;
+        let explicit_id = custom_client_id.map(str::trim).filter(|s| !s.is_empty());
+        let explicit_secret = custom_client_secret
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let (client_id, client_secret) = if let Some(cid) = explicit_id {
+            let _ = save_oauth_client_config(store, &connector.id, cid, explicit_secret);
+            (cid.to_string(), explicit_secret.map(ToOwned::to_owned))
+        } else if let Ok(Some(saved_cfg)) = load_oauth_client_config(store, &connector.id) {
+            (saved_cfg.client_id, saved_cfg.client_secret)
+        } else {
+            resolve_client_credentials(url, &meta, &redirect, allow_private).await?
+        };
 
         let state = random_urlsafe_token();
         let code_verifier = random_urlsafe_token();
         let code_challenge = pkce_s256_challenge(&code_verifier);
+        let is_google_as = meta.issuer.contains("accounts.google.com")
+            || meta.authorization_endpoint.contains("accounts.google.com");
         let scope = if meta.scopes.is_empty() {
             None
+        } else if is_google_as && meta.scopes.len() > 3 {
+            // Google's MCP PRM lists both the umbrella scope and every granular sub-scope;
+            // request the primary umbrella scope to keep the consent screen clean.
+            Some(meta.scopes[0].clone())
         } else {
             Some(meta.scopes.join(" "))
         };
@@ -595,7 +690,12 @@ impl McpOAuthManager {
             q.append_pair("code_challenge", &code_challenge);
             q.append_pair("code_challenge_method", "S256");
             q.append_pair("state", &state);
-            q.append_pair("resource", &meta.resource_url);
+            if is_google_as {
+                q.append_pair("access_type", "offline");
+                q.append_pair("prompt", "consent");
+            } else {
+                q.append_pair("resource", &meta.resource_url);
+            }
             if let Some(ref sc) = scope {
                 q.append_pair("scope", sc);
             }
@@ -1108,10 +1208,13 @@ mod tests {
         let mgr = McpOAuthManager::new();
         let started = mgr
             .start_flow(
+                &store,
                 &conn,
                 "local",
                 "usr_1",
                 Some("http://127.0.0.1:4173/oauth/mcp/callback"),
+                None,
+                None,
                 true,
             )
             .await
@@ -1195,7 +1298,7 @@ mod tests {
             .unwrap();
         let mgr = McpOAuthManager::new();
         let err = mgr
-            .start_flow(&conn, "local", "usr_1", None, false)
+            .start_flow(&store, &conn, "local", "usr_1", None, None, None, false)
             .await
             .unwrap_err();
         assert!(err.to_string().contains("must use https"));
