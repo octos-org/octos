@@ -33,8 +33,9 @@ jobs:
             name: clippy
           - task: test
             name: test
-    runs-on: octos-linux
-    timeout-minutes: 10
+    # External fork pull requests run untrusted code and must use GitHub-hosted runners.
+    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) && 'ubuntu-latest' || 'octos-linux' }}
+    timeout-minutes: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) && 45 || 10 }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
@@ -47,6 +48,7 @@ jobs:
       # back to GitHub cache if either archive is missing or fails to unpack.
       - name: Restore EdgePod local cargo cache
         id: local-cache
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
         shell: bash
         run: |
           set -euo pipefail
