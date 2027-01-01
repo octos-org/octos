@@ -38,7 +38,9 @@ use crate::goal::{
     handle_goal_redeliver, handle_goal_run_now, handle_goal_runs_list, handle_goal_update,
 };
 use crate::mcp::{allow_private_urls, redact_connector_secrets};
-use crate::skills::{install_skill, list_local_skills, read_confined_skill_file, remove_skill};
+use crate::skills::{
+    install_skill_from_source, list_local_skills, read_confined_skill_file, remove_skill,
+};
 
 pub(crate) fn parse_params<T: DeserializeOwned>(params: Value) -> Result<T, RpcError> {
     serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))
@@ -1178,10 +1180,18 @@ pub async fn dispatch_with_connection(
                 ));
             }
             let p: SkillInstallParams = parse_params(params)?;
-            let skill = install_skill(state.store.data_dir(), &p.source, p.name.as_deref())
-                .await
-                .map_err(|e| RpcError::invalid_params(e.to_string()))?;
-            Ok(json!({ "skill": skill }))
+            let skills = install_skill_from_source(
+                state.store.data_dir(),
+                &p.source,
+                p.rev.as_deref(),
+                p.name.as_deref(),
+            )
+            .await
+            .map_err(|e| RpcError::invalid_params(e.to_string()))?;
+            Ok(json!({
+                "skill": skills.first(),
+                "skills": skills,
+            }))
         }
         methods::SKILL_REMOVE => {
             if !state.config.solo_mode && !identity.is_admin() {

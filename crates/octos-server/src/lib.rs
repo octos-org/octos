@@ -5,6 +5,7 @@ pub mod auth;
 pub mod backend;
 pub mod board_bridge;
 mod board_rpc;
+pub mod ext;
 pub mod files;
 pub mod goal;
 pub mod goal_tools;
@@ -107,6 +108,7 @@ pub struct AppState {
     pub checkpoints: Arc<workspace_checkpoints::CheckpointManager>,
     pub goals: Arc<GoalRunner>,
     pub im: Arc<ImBridge>,
+    pub extensions: Arc<ext::ExtensionManager>,
     pub shutdown_tx: Option<watch::Sender<bool>>,
 }
 
@@ -186,6 +188,7 @@ impl AppState {
             checkpoints,
             goals: Arc::new(GoalRunner::new()),
             im,
+            extensions: Arc::new(ext::ExtensionManager::new()),
             shutdown_tx,
         });
         state.backend.attach_app_state(Arc::downgrade(&state));
@@ -311,6 +314,13 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/api/im/channels/{id}/wechat/qr-poll",
             post(im::wechat_qr_poll),
         )
+        // Authenticated official extension manager (octos ext list/install/remove)
+        .route("/api/extensions", get(ext::list_extensions))
+        .route(
+            "/api/extensions/{name}/install",
+            post(ext::install_extension),
+        )
+        .route("/api/extensions/{name}/remove", post(ext::remove_extension))
         // Authenticated OASP v0.3.0 semantic KV & anchor management routes
         .route(
             "/api/sessions/{id}/oasp/anchors",

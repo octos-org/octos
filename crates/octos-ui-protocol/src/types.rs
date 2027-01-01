@@ -890,6 +890,8 @@ pub struct SkillInstallParams {
     pub source: String,
     #[serde(default)]
     pub name: Option<String>,
+    #[serde(default)]
+    pub rev: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -87,7 +87,7 @@ jobs:
           OFFICE_REV=$(awk '
             /name: *"office"/ { in_office = 1; next }
             in_office && /rev:/ { sub(/.*rev: *"/, ""); sub(/".*/, ""); print; exit }
-          ' crates/octos-cli/src/ext.rs)
+          ' crates/octos-server/src/ext.rs)
           [ "${#OFFICE_REV}" -eq 40 ] || { echo "::error::failed to parse office rev from ext.rs"; exit 1; }
           OFFICE_SRC="$RUNNER_TEMP/octos-office"
           rm -rf "$OFFICE_SRC" && mkdir -p "$OFFICE_SRC"
@@ -168,7 +168,7 @@ jobs:
           OFFICE_REV=$(awk '
             /name: *"office"/ { in_office = 1; next }
             in_office && /rev:/ { sub(/.*rev: *"/, ""); sub(/".*/, ""); print; exit }
-          ' crates/octos-cli/src/ext.rs)
+          ' crates/octos-server/src/ext.rs)
           [ "${#OFFICE_REV}" -eq 40 ] || { echo "::error::failed to parse office rev from ext.rs"; exit 1; }
           OFFICE_SRC="$RUNNER_TEMP/octos-office"
           rm -rf "$OFFICE_SRC" && mkdir -p "$OFFICE_SRC"
@@ -254,7 +254,7 @@ jobs:
           OFFICE_REV=$(awk '
             /name: *"office"/ { in_office = 1; next }
             in_office && /rev:/ { sub(/.*rev: *"/, ""); sub(/".*/, ""); print; exit }
-          ' crates/octos-cli/src/ext.rs)
+          ' crates/octos-server/src/ext.rs)
           [ "${#OFFICE_REV}" -eq 40 ] || { echo "::error::failed to parse office rev from ext.rs"; exit 1; }
           OFFICE_SRC="$RUNNER_TEMP/octos-office"
           rm -rf "$OFFICE_SRC" && mkdir -p "$OFFICE_SRC"
@@ -341,7 +341,7 @@ jobs:
           OFFICE_REV=$(awk '
             /name: *"office"/ { in_office = 1; next }
             in_office && /rev:/ { sub(/.*rev: *"/, ""); sub(/".*/, ""); print; exit }
-          ' crates/octos-cli/src/ext.rs)
+          ' crates/octos-server/src/ext.rs)
           [ "${#OFFICE_REV}" -eq 40 ] || { echo "::error::failed to parse office rev from ext.rs"; exit 1; }
           runner_tmp="$RUNNER_TEMP"
           if command -v cygpath >/dev/null 2>&1; then
