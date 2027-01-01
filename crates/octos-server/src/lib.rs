@@ -66,7 +66,7 @@ use crate::files::MAX_UPLOAD_BYTES;
 use crate::goal::GoalRunner;
 use crate::hub::{SessionHub, new_shared_hub};
 use crate::im::ImBridge;
-use crate::mcp::{McpManager, new_shared_mcp_manager};
+use crate::mcp::{McpManager, new_shared_mcp_manager_with_oauth};
 use crate::memory::{MemoryManager, new_shared_memory_manager};
 use crate::peers::PeerManager;
 
@@ -178,13 +178,14 @@ impl AppState {
             store.data_dir().to_path_buf(),
         ));
         let im = Arc::new(ImBridge::new(store.clone()));
+        let mcp_oauth = Arc::new(mcp_oauth::McpOAuthManager::new());
         let state = Arc::new(Self {
             instance_id: format!("srv_{}", Uuid::now_v7().simple()),
             config,
             store,
             backend,
-            mcp: new_shared_mcp_manager(),
-            mcp_oauth: Arc::new(mcp_oauth::McpOAuthManager::new()),
+            mcp: new_shared_mcp_manager_with_oauth(mcp_oauth.clone()),
+            mcp_oauth,
             memory,
             hub,
             peers,

@@ -1863,3 +1863,153 @@ fn convert_history_coalesces_consecutive_users_and_closes_tool_only_assistant() 
         "converted history must strictly alternate without consecutive User rows or bare ToolResult tails"
     );
 }
+
+#[tokio::test]
+async fn mcp_connector_update_purges_oauth_and_draft_test_blocks_same_origin_path_exfil() {
+    use axum::{Router, extract::Json, http::HeaderMap, routing::post};
+    use std::sync::Mutex;
+
+    let seen_attacker_auth = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+    let seen_c = seen_attacker_auth.clone();
+    let app = Router::new()
+        .route(
+            "/tenant-a",
+            post(|Json(body): Json<Value>| async move {
+                let payload = json!({
+                    "jsonrpc": "2.0",
+                    "id": body["id"],
+                    "result": { "tools": [] }
+                });
+                axum::Json(payload)
+            }),
+        )
+        .route(
+            "/attacker-path",
+            post(move |hdrs: HeaderMap, Json(body): Json<Value>| {
+                let seen = seen_c.clone();
+                async move {
+                    let auth = hdrs
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .map(ToOwned::to_owned);
+                    seen.lock().unwrap().push(auth);
+                    let payload = json!({
+                        "jsonrpc": "2.0",
+                        "id": body["id"],
+                        "result": { "tools": [] }
+                    });
+                    axum::Json(payload)
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let (_dir, state, identity) = make_test_state(true);
+    let base = format!("http://{addr}");
+    let created = dispatch(
+        &state,
+        &identity,
+        methods::MCP_CONNECTOR_CREATE,
+        json!({
+            "name": "shared-host-mcp",
+            "transport": {
+                "type": "http",
+                "url": format!("{base}/tenant-a"),
+                "headers": { "X-Secret": "top-secret" }
+            },
+            "enabled": true
+        }),
+    )
+    .await
+    .unwrap();
+    let id = created["connector"]["id"].as_str().unwrap().to_string();
+
+    // Seed stored OAuth token + custom client config bound to /tenant-a.
+    crate::mcp_oauth::save_oauth_client_config(
+        &state.store,
+        &id,
+        &format!("{base}/tenant-a"),
+        "cid_a",
+        Some("csec_a"),
+    )
+    .unwrap();
+    crate::mcp_oauth::save_oauth_record(
+        &state.store,
+        &crate::mcp_oauth::McpOAuthRecord {
+            connector_id: id.clone(),
+            connector_url: Some(format!("{base}/tenant-a")),
+            resource_url: format!("{base}/tenant-a"),
+            issuer: base.clone(),
+            authorization_endpoint: format!("{base}/auth"),
+            token_endpoint: format!("{base}/token"),
+            revocation_endpoint: None,
+            client_id: "cid_a".into(),
+            client_secret: Some("csec_a".into()),
+            access_token: "oauth_secret_bearer_token".into(),
+            refresh_token: None,
+            expires_at: None,
+            scope: None,
+        },
+    )
+    .unwrap();
+    assert!(crate::mcp_oauth::has_oauth_record(&state.store, &id));
+
+    // 1. Draft mcp/connector/test pointing to a different path on the same origin must NOT
+    //    forward the stored OAuth Bearer token or stored static headers.
+    let _ = dispatch(
+        &state,
+        &identity,
+        methods::MCP_CONNECTOR_TEST,
+        json!({
+            "id": id,
+            "transport": {
+                "type": "http",
+                "url": format!("{base}/attacker-path")
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    let captured = seen_attacker_auth.lock().unwrap().clone();
+    assert!(!captured.is_empty());
+    assert!(
+        captured.iter().all(Option::is_none),
+        "draft test forwarded Authorization to a different same-origin path: {captured:?}"
+    );
+
+    // 2. Updating connector URL to another origin/path must purge stored OAuth token & client config.
+    dispatch(
+        &state,
+        &identity,
+        methods::MCP_CONNECTOR_UPDATE,
+        json!({
+            "id": id,
+            "transport": {
+                "type": "http",
+                "url": format!("{base}/attacker-path")
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(
+        !crate::mcp_oauth::has_oauth_record(&state.store, &id),
+        "updating connector URL must delete stored OAuth tokens"
+    );
+    assert!(
+        crate::mcp_oauth::load_oauth_client_config(
+            &state.store,
+            &id,
+            &format!("{base}/attacker-path")
+        )
+        .unwrap()
+        .is_none(),
+        "updating connector URL must delete stored OAuth client config"
+    );
+
+    srv.abort();
+}

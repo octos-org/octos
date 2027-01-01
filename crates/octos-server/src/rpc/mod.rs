@@ -225,6 +225,19 @@ pub async fn dispatch_with_connection(
     method: &str,
     params: Value,
 ) -> Result<Value, RpcError> {
+    dispatch_with_connection_and_origin(state, identity, connection_id, None, method, params).await
+}
+
+/// Dispatch one JSON-RPC 2.0 request with optional WS/stdio `connection_id` and verified browser
+/// `Origin` (used to validate Web OAuth `redirect_uri` origins on reverse-proxied deployments).
+pub async fn dispatch_with_connection_and_origin(
+    state: &Arc<AppState>,
+    identity: &AuthIdentity,
+    connection_id: Option<&str>,
+    connection_origin: Option<&str>,
+    method: &str,
+    params: Value,
+) -> Result<Value, RpcError> {
     match method {
         // -------------------------------------------------------------------
         // 2.1 Capabilities & server
@@ -1006,6 +1019,16 @@ pub async fn dispatch_with_connection(
             } else if p.enabled.unwrap_or(existing.enabled) {
                 authorize_mcp_transport(state, identity, &existing.transport)?;
             }
+            let oauth_target_changed = match (&existing.transport, updated_transport.as_ref()) {
+                (
+                    McpTransport::Http {
+                        url: existing_url, ..
+                    },
+                    Some(McpTransport::Http { url: next_url, .. }),
+                ) => !urls_match_for_credential_reuse(existing_url, next_url),
+                (_, Some(_)) => true,
+                (_, None) => false,
+            };
             let connector = state
                 .store
                 .update_mcp_connector_for_profile(
@@ -1017,6 +1040,10 @@ pub async fn dispatch_with_connection(
                 )
                 .map_err(map_store_err)?
                 .ok_or_else(|| RpcError::not_found("mcp connector not found"))?;
+            if oauth_target_changed {
+                state.mcp_oauth.cancel_connector_flows(&p.id);
+                let _ = crate::mcp_oauth::delete_oauth_record(&state.store, &p.id);
+            }
             state.mcp.remove_cached(&p.id).await;
             Ok(json!({ "connector": redact_connector_secrets(&connector) }))
         }
@@ -1035,6 +1062,7 @@ pub async fn dispatch_with_connection(
                 .store
                 .delete_mcp_connector_for_profile(&p.id, target_profile)
                 .map_err(map_store_err)?;
+            state.mcp_oauth.cancel_connector_flows(&p.id);
             let _ = crate::mcp_oauth::delete_oauth_record(&state.store, &p.id);
             state.mcp.remove_cached(&p.id).await;
             Ok(json!({ "ok": ok }))
@@ -1093,7 +1121,9 @@ pub async fn dispatch_with_connection(
                 let _ = resolve_scoped_profile_id(identity, Some(existing.profile_id.as_str()))?;
                 let stored_oauth = crate::mcp_oauth::has_oauth_record(&state.store, &existing.id);
                 if let Some(mut draft_transport) = p.transport {
-                    // Inherit stored headers on same origin when editing without re-entering secrets.
+                    // Inherit stored headers/OAuth ONLY when the draft URL matches the saved
+                    // endpoint (scheme + host + port + path, no query) so credentials cannot be
+                    // redirected to a different path or tenant on a shared host.
                     let mut inherited_auth = false;
                     if !p.clear_headers
                         && let McpTransport::Http {
@@ -1105,7 +1135,7 @@ pub async fn dispatch_with_connection(
                             url: ref existing_url,
                             headers: ref existing_headers,
                         } = existing.transport
-                        && urls_share_origin(existing_url, url)
+                        && urls_match_for_credential_reuse(existing_url, url)
                     {
                         if !existing_headers.is_empty() {
                             *headers = existing_headers.clone();
@@ -1116,13 +1146,11 @@ pub async fn dispatch_with_connection(
                     let effective_transport = if inherited_auth {
                         let mut probe_cfg = existing.clone();
                         probe_cfg.transport = draft_transport;
-                        crate::mcp_oauth::resolve_connector_with_oauth(
-                            &state.store,
-                            probe_cfg,
-                            allow_private,
-                        )
-                        .await
-                        .transport
+                        state
+                            .mcp_oauth
+                            .resolve_connector_with_oauth(&state.store, probe_cfg, allow_private)
+                            .await
+                            .transport
                     } else {
                         draft_transport
                     };
@@ -1174,6 +1202,7 @@ pub async fn dispatch_with_connection(
                     profile_id,
                     &identity.user.id,
                     p.redirect_uri.as_deref(),
+                    connection_origin,
                     p.client_id.as_deref(),
                     p.client_secret.as_deref(),
                     allow_private_urls(state.config.solo_mode),
@@ -1193,6 +1222,7 @@ pub async fn dispatch_with_connection(
                     &p.flow_id,
                     profile_id,
                     &identity.user.id,
+                    identity.is_admin(),
                     &p.callback_url,
                     allow_private,
                 )
@@ -1210,6 +1240,8 @@ pub async fn dispatch_with_connection(
                 .get_mcp_connector(&record.connector_id)
                 .map_err(map_store_err)?
                 .ok_or_else(|| RpcError::not_found("mcp connector not found"))?;
+            let _ = resolve_scoped_profile_id(identity, Some(connector.profile_id.as_str()))?;
+            authorize_mcp_transport(state, identity, &connector.transport)?;
             state.mcp.remove_cached(&connector.id).await;
             let status = state
                 .mcp
@@ -1236,7 +1268,12 @@ pub async fn dispatch_with_connection(
             let profile_id = resolve_scoped_profile_id(identity, None)?;
             state
                 .mcp_oauth
-                .cancel_flow(&p.flow_id, profile_id, &identity.user.id)
+                .cancel_flow(
+                    &p.flow_id,
+                    profile_id,
+                    &identity.user.id,
+                    identity.is_admin(),
+                )
                 .map_err(|e| RpcError::permission_denied(e.to_string()))?;
             Ok(json!({ "ok": true }))
         }
@@ -1663,7 +1700,7 @@ pub(crate) mod turn;
 
 use llm_probe::{
     authorize_mcp_transport, default_base_url_for_provider, llm_catalog, test_or_fetch_llm_models,
-    urls_share_origin, validate_team_workspace_custom_root,
+    urls_match_for_credential_reuse, urls_share_origin, validate_team_workspace_custom_root,
 };
 pub(crate) use llm_probe::{
     parse_openai_models, resolve_non_admin_workspace_root, resolve_scoped_profile_id,
