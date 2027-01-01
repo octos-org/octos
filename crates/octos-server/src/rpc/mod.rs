@@ -7,22 +7,23 @@ use octos_store::TeamError;
 use octos_ui_protocol::{
     ApprovalRespondParams, CapabilitiesListResult, CapabilitiesPayload, DiffPreviewGetParams,
     DiffWorkspaceGetParams, LoginLinkResponse, McpConnectorCreateParams, McpConnectorIdParams,
-    McpConnectorSetEnabledParams, McpConnectorUpdateParams, McpTransport, PermissionProfile,
-    PermissionProfileListParams, PermissionProfileSetParams, ProfileLlmDeleteParams,
-    ProfileLlmSelectParams, ProfileLlmTestParams, ProfileLlmUpsertParams, ProfileLocalCreateParams,
-    RpcError, ServerInstanceResult, SessionAppendMessageParams, SessionFilesListParams,
-    SessionFilesReadParams, SessionForkParams, SessionHydrateParams, SessionHydrateResult,
-    SessionIdParams, SessionListParams, SessionListResult, SessionMessagesPageParams,
-    SessionMessagesPageResult, SessionOpenParams, SessionOpenResult, SessionRollbackParams,
-    SessionSearchParams, SessionSearchResult, SessionSummary, SessionTitleSetParams,
-    SkillInstallParams, SkillRemoveParams, TeamInvitationCreateParams, TeamInvitationCreateResult,
-    TeamInvitationIdParams, TeamMemberLoginLinkParams, TeamMemberRemoveParams,
-    TeamMemberSeatSetParams, TeamOwnerSetParams, TeamPreviewSignParams, TeamPreviewSignResult,
-    TeamSeat, TeamTokenParams, TeamWorkspaceCreateParams, TeamWorkspaceFilesListParams,
-    ToolStatusItem, TurnInterruptParams, UI_PROTOCOL_CAPABILITIES_SCHEMA_VERSION, UI_PROTOCOL_V2,
-    UI_PROTOCOL_V2_SCHEMA_VERSION, UiProtocolVersion, UsageSummaryParams,
-    UserQuestionRespondParams, UserRole, WorkspaceCreateParams, WorkspaceListParams, events,
-    features, methods,
+    McpConnectorSetEnabledParams, McpConnectorUpdateParams, McpOAuthCancelParams,
+    McpOAuthCompleteParams, McpOAuthRevokeParams, McpOAuthStartParams, McpTransport,
+    PermissionProfile, PermissionProfileListParams, PermissionProfileSetParams,
+    ProfileLlmDeleteParams, ProfileLlmSelectParams, ProfileLlmTestParams, ProfileLlmUpsertParams,
+    ProfileLocalCreateParams, RpcError, ServerInstanceResult, SessionAppendMessageParams,
+    SessionFilesListParams, SessionFilesReadParams, SessionForkParams, SessionHydrateParams,
+    SessionHydrateResult, SessionIdParams, SessionListParams, SessionListResult,
+    SessionMessagesPageParams, SessionMessagesPageResult, SessionOpenParams, SessionOpenResult,
+    SessionRollbackParams, SessionSearchParams, SessionSearchResult, SessionSummary,
+    SessionTitleSetParams, SkillInstallParams, SkillRemoveParams, TeamInvitationCreateParams,
+    TeamInvitationCreateResult, TeamInvitationIdParams, TeamMemberLoginLinkParams,
+    TeamMemberRemoveParams, TeamMemberSeatSetParams, TeamOwnerSetParams, TeamPreviewSignParams,
+    TeamPreviewSignResult, TeamSeat, TeamTokenParams, TeamWorkspaceCreateParams,
+    TeamWorkspaceFilesListParams, ToolStatusItem, TurnInterruptParams,
+    UI_PROTOCOL_CAPABILITIES_SCHEMA_VERSION, UI_PROTOCOL_V2, UI_PROTOCOL_V2_SCHEMA_VERSION,
+    UiProtocolVersion, UsageSummaryParams, UserQuestionRespondParams, UserRole,
+    WorkspaceCreateParams, WorkspaceListParams, events, features, methods,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -985,10 +986,11 @@ pub async fn dispatch_with_connection(
             let target_profile =
                 resolve_scoped_profile_id(identity, Some(existing.profile_id.as_str()))?;
             let mut updated_transport = p.transport;
-            if let Some(McpTransport::Http {
-                ref url,
-                ref mut headers,
-            }) = updated_transport
+            if !p.clear_headers
+                && let Some(McpTransport::Http {
+                    ref url,
+                    ref mut headers,
+                }) = updated_transport
                 && headers.is_empty()
                 && let McpTransport::Http {
                     url: ref existing_url,
@@ -1033,6 +1035,7 @@ pub async fn dispatch_with_connection(
                 .store
                 .delete_mcp_connector_for_profile(&p.id, target_profile)
                 .map_err(map_store_err)?;
+            let _ = crate::mcp_oauth::delete_oauth_record(&state.store, &p.id);
             state.mcp.remove_cached(&p.id).await;
             Ok(json!({ "ok": ok }))
         }
@@ -1070,9 +1073,123 @@ pub async fn dispatch_with_connection(
             authorize_mcp_transport(state, identity, &connector.transport)?;
             let status = state
                 .mcp
-                .reconnect(connector, allow_private_urls(state.config.solo_mode))
+                .reconnect(
+                    &state.store,
+                    connector,
+                    allow_private_urls(state.config.solo_mode),
+                )
                 .await;
             Ok(json!({ "status": status }))
+        }
+        methods::MCP_OAUTH_START => {
+            let p: McpOAuthStartParams = parse_params(params)?;
+            let connector = state
+                .store
+                .get_mcp_connector(&p.connector_id)
+                .map_err(map_store_err)?
+                .ok_or_else(|| RpcError::not_found("mcp connector not found"))?;
+            let profile_id =
+                resolve_scoped_profile_id(identity, Some(connector.profile_id.as_str()))?;
+            authorize_mcp_transport(state, identity, &connector.transport)?;
+            let started = state
+                .mcp_oauth
+                .start_flow(
+                    &connector,
+                    profile_id,
+                    &identity.user.id,
+                    p.redirect_uri.as_deref(),
+                    allow_private_urls(state.config.solo_mode),
+                )
+                .await
+                .map_err(|e| RpcError::invalid_params(e.to_string()))?;
+            Ok(serde_json::to_value(started).unwrap_or_else(|_| json!({})))
+        }
+        methods::MCP_OAUTH_COMPLETE => {
+            let p: McpOAuthCompleteParams = parse_params(params)?;
+            let profile_id = resolve_scoped_profile_id(identity, None)?;
+            let allow_private = allow_private_urls(state.config.solo_mode);
+            let record = state
+                .mcp_oauth
+                .complete_flow(
+                    &state.store,
+                    &p.flow_id,
+                    profile_id,
+                    &identity.user.id,
+                    &p.callback_url,
+                    allow_private,
+                )
+                .await
+                .map_err(|e| {
+                    let msg = e.to_string();
+                    if msg.contains("permission denied") {
+                        RpcError::permission_denied(msg)
+                    } else {
+                        RpcError::invalid_params(msg)
+                    }
+                })?;
+            let connector = state
+                .store
+                .get_mcp_connector(&record.connector_id)
+                .map_err(map_store_err)?
+                .ok_or_else(|| RpcError::not_found("mcp connector not found"))?;
+            state.mcp.remove_cached(&connector.id).await;
+            let status = state
+                .mcp
+                .reconnect(&state.store, connector.clone(), allow_private)
+                .await;
+            let mut conn_val = serde_json::to_value(redact_connector_secrets(&connector))
+                .unwrap_or_else(|_| json!({}));
+            if let Some(obj) = conn_val.as_object_mut() {
+                obj.insert("oauth".into(), json!(true));
+            }
+            Ok(json!({
+                "completed": true,
+                "connector": conn_val,
+                "status": status,
+                "runtime": {
+                    "restart_required": false,
+                    "effective_from": "now",
+                    "runtime_error": status.error,
+                }
+            }))
+        }
+        methods::MCP_OAUTH_CANCEL => {
+            let p: McpOAuthCancelParams = parse_params(params)?;
+            let profile_id = resolve_scoped_profile_id(identity, None)?;
+            state
+                .mcp_oauth
+                .cancel_flow(&p.flow_id, profile_id, &identity.user.id)
+                .map_err(|e| RpcError::permission_denied(e.to_string()))?;
+            Ok(json!({ "ok": true }))
+        }
+        methods::MCP_OAUTH_REVOKE => {
+            let p: McpOAuthRevokeParams = parse_params(params)?;
+            let connector = state
+                .store
+                .get_mcp_connector(&p.connector_id)
+                .map_err(map_store_err)?
+                .ok_or_else(|| RpcError::not_found("mcp connector not found"))?;
+            let _ = resolve_scoped_profile_id(identity, Some(connector.profile_id.as_str()))?;
+            let allow_private = allow_private_urls(state.config.solo_mode);
+            let revoked = state
+                .mcp_oauth
+                .revoke_connector(&state.store, &connector.id, allow_private)
+                .await
+                .map_err(|e| RpcError::internal(e.to_string()))?;
+            state.mcp.remove_cached(&connector.id).await;
+            let mut conn_val = serde_json::to_value(redact_connector_secrets(&connector))
+                .unwrap_or_else(|_| json!({}));
+            if let Some(obj) = conn_val.as_object_mut() {
+                obj.insert("oauth".into(), json!(true));
+            }
+            Ok(json!({
+                "revoked": revoked,
+                "connector": conn_val,
+                "runtime": {
+                    "restart_required": false,
+                    "effective_from": "now"
+                }
+            }))
         }
         methods::TOOL_STATUS_LIST => {
             let profile_id = resolve_scoped_profile_id(

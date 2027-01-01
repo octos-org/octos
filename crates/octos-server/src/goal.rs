@@ -662,13 +662,19 @@ async fn run_registered_goal_turn(
     };
     let owner_is_admin = sess_owner_is_admin && profile_is_admin;
     let can_use_privileged = state.config.solo_mode || owner_is_admin;
-    let mcp_connectors = state
+    let raw_mcp_connectors: Vec<_> = state
         .store
         .list_mcp_connectors(&sess.profile_id)
         .unwrap_or_default()
         .into_iter()
         .filter(|c| can_use_privileged || !matches!(c.transport, McpTransport::Stdio { .. }))
         .collect();
+    let mcp_connectors = crate::mcp_oauth::resolve_connectors_with_oauth(
+        &state.store,
+        raw_mcp_connectors,
+        crate::mcp::allow_private_urls(state.config.solo_mode),
+    )
+    .await;
 
     let (ev_tx, mut ev_rx) = mpsc::channel::<TurnEvent>(128);
     let req = TurnRequest {

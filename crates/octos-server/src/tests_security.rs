@@ -432,7 +432,10 @@ async fn cross_tenant_profile_llm_mcp_ssrf_workspace_and_permission_isolation() 
         created_at: chrono::Utc::now(),
         updated_at: chrono::Utc::now(),
     };
-    let probe_status = state.mcp.reconnect(loopback_conn, false).await;
+    let probe_status = state
+        .mcp
+        .reconnect(&state.store, loopback_conn, false)
+        .await;
     assert_eq!(probe_status.state, "error");
     assert!(
         probe_status

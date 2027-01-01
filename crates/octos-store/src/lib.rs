@@ -153,6 +153,12 @@ impl Store {
         Ok(())
     }
 
+    pub fn delete_meta(&self, key: &str) -> Result<bool> {
+        let conn = self.lock_conn();
+        let rows = conn.execute("DELETE FROM kv_meta WHERE key = ?1", params![key])?;
+        Ok(rows > 0)
+    }
+
     pub(crate) fn lock_conn(&self) -> std::sync::MutexGuard<'_, Connection> {
         self.conn
             .lock()
