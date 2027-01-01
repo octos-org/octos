@@ -1246,93 +1246,141 @@ pub(super) fn collect_turn_deliverables(
     turn_started_at: std::time::SystemTime,
 ) -> Vec<(String, std::path::PathBuf)> {
     let mut found: Vec<(String, std::path::PathBuf)> = Vec::new();
-    let mut push_if_deliverable = |raw: &str, require_recent: bool| {
+    let mut push_if_deliverable = |raw: &str, require_recent: bool, skip_scratch: bool| -> bool {
         let Some((rel, abs)) =
             crate::notebook_ingest::workspace_relative_deliverable(workspace_root, raw)
         else {
-            return;
+            return false;
         };
+        if skip_scratch && is_auto_harvest_scratch(&rel) {
+            return false;
+        }
         let ext = abs
             .extension()
             .and_then(|e| e.to_str())
             .map(str::to_ascii_lowercase)
             .unwrap_or_default();
         if !crate::notebook_ingest::is_previewable_deliverable_ext(&ext) {
-            return;
+            return false;
         }
         if require_recent {
             let cutoff = turn_started_at
                 .checked_sub(std::time::Duration::from_secs(2))
                 .unwrap_or(std::time::UNIX_EPOCH);
             let Ok(meta) = std::fs::metadata(&abs) else {
-                return;
+                return false;
             };
             let Ok(mtime) = meta.modified() else {
-                return;
+                return false;
             };
             if mtime < cutoff {
-                return;
+                return false;
             }
         }
         if !found.iter().any(|(existing, _)| existing == &rel) {
             found.push((rel, abs));
         }
+        true
+    };
+
+    let mut dir_hints: Vec<String> = Vec::new();
+    let mut add_dir_hint = |raw: &str| {
+        if let Some(rel_dir) = workspace_relative_dir(workspace_root, raw)
+            && !dir_hints.iter().any(|d| d == &rel_dir)
+        {
+            dir_hints.push(rel_dir);
+        }
     };
 
     for call in tool_calls {
-        if call.is_error || !matches!(call.name.as_str(), "write_file" | "edit_file") {
+        if call.is_error {
             continue;
         }
-        for key in ["path", "file_path", "filepath", "filePath", "file"] {
-            if let Some(p) = call.arguments.get(key).and_then(Value::as_str) {
-                push_if_deliverable(p, false);
-                break;
+        if matches!(call.name.as_str(), "write_file" | "edit_file") {
+            for key in ["path", "file_path", "filepath", "filePath", "file"] {
+                if let Some(p) = call.arguments.get(key).and_then(Value::as_str) {
+                    push_if_deliverable(p, false, false);
+                    break;
+                }
+            }
+        } else if call.name.starts_with("mcp__") {
+            let mut mcp_paths = Vec::new();
+            collect_mcp_write_paths(&call.arguments, &mut mcp_paths);
+            for raw in mcp_paths {
+                push_if_deliverable(&raw, true, true);
+                if let Some(parent) = Path::new(&raw).parent().and_then(Path::to_str)
+                    && !parent.is_empty()
+                {
+                    add_dir_hint(parent);
+                }
             }
         }
     }
 
-    for token in reply.split(|c: char| {
-        c.is_whitespace()
-            || matches!(
-                c,
-                '`' | '\''
-                    | '"'
-                    | '('
-                    | ')'
-                    | '['
-                    | ']'
-                    | '<'
-                    | '>'
-                    | ','
-                    | ';'
-                    | '*'
-                    | '（'
-                    | '）'
-                    | '，'
-                    | '。'
-                    | '：'
-                    | '；'
-                    | '、'
-                    | '「'
-                    | '」'
-                    | '『'
-                    | '』'
-            )
-    }) {
-        let candidate = token.trim_matches(|c: char| matches!(c, '.' | ':' | '!' | '?'));
-        if candidate.is_empty()
-            || candidate.starts_with("http://")
-            || candidate.starts_with("https://")
-            || !candidate.contains('.')
-        {
-            continue;
-        }
-        push_if_deliverable(candidate, true);
+    let reply_tokens: Vec<&str> = reply
+        .split(|c: char| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '`' | '\''
+                        | '"'
+                        | '('
+                        | ')'
+                        | '['
+                        | ']'
+                        | '<'
+                        | '>'
+                        | ','
+                        | ';'
+                        | '*'
+                        | '|'
+                        | '（'
+                        | '）'
+                        | '，'
+                        | '。'
+                        | '：'
+                        | '；'
+                        | '、'
+                        | '「'
+                        | '」'
+                        | '『'
+                        | '』'
+                )
+        })
+        .map(|token| token.trim_matches(|c: char| matches!(c, '.' | ':' | '!' | '?')))
+        .filter(|candidate| {
+            !candidate.is_empty()
+                && !candidate.starts_with("http://")
+                && !candidate.starts_with("https://")
+        })
+        .collect();
+
+    for candidate in &reply_tokens {
+        add_dir_hint(candidate);
     }
 
-    // When a turn delivers a primary document/presentation artifact (e.g. `output/deck.pptx`),
-    // suppress intermediate QA render images living under `work/` (such as `work/final-sheet.png`
-    // or `work/.../slide-001.png`) so they do not crowd out the real deliverable.
+    for candidate in &reply_tokens {
+        if !candidate.contains('.') {
+            continue;
+        }
+        if push_if_deliverable(candidate, true, false) {
+            continue;
+        }
+        // When prose names an output directory once (e.g. `pro-launch/`) and lists bare
+        // filenames in a table (e.g. `motion-intro.mp4`), resolve against recent files there.
+        if !candidate.contains('/') && !candidate.contains('\\') {
+            for dir in &dir_hints {
+                let joined = format!("{dir}/{candidate}");
+                if push_if_deliverable(&joined, true, false) {
+                    break;
+                }
+            }
+        }
+    }
+
+    // When a turn delivers a primary document/presentation/media artifact (e.g. `output/deck.pptx`),
+    // suppress intermediate QA render images living under `work/` or `_qa/` so they do not
+    // crowd out the real deliverable.
     let has_primary_deliverable = found.iter().any(|(rel, _)| is_primary_deliverable(rel));
     if has_primary_deliverable {
         found.retain(|(rel, _)| !is_work_intermediate_image(rel));
@@ -1340,6 +1388,104 @@ pub(super) fn collect_turn_deliverables(
     found.sort_by_key(|(rel, _)| deliverable_display_rank(rel));
 
     found
+}
+
+fn workspace_relative_dir(workspace_root: &Path, raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() || trimmed == "." || trimmed == "/" {
+        return None;
+    }
+    let canon_root = workspace_root.canonicalize().ok()?;
+    let p = Path::new(trimmed);
+    let candidate = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        canon_root.join(trimmed)
+    };
+    let canon = candidate.canonicalize().ok()?;
+    if !canon.is_dir() || !canon.starts_with(&canon_root) {
+        return None;
+    }
+    let rel = canon
+        .strip_prefix(&canon_root)
+        .ok()?
+        .to_string_lossy()
+        .replace('\\', "/");
+    if rel.is_empty() || rel.starts_with('.') {
+        return None;
+    }
+    Some(rel)
+}
+
+fn collect_mcp_write_paths(value: &Value, out: &mut Vec<String>) {
+    match value {
+        Value::Object(map) => {
+            if let Some(op) = map
+                .get("tool")
+                .or_else(|| map.get("id"))
+                .or_else(|| map.get("command"))
+                .and_then(Value::as_str)
+            {
+                let lower = op.to_ascii_lowercase();
+                if lower.contains("open")
+                    || lower.contains("import")
+                    || lower.contains("inspect")
+                    || lower.starts_with("read")
+                {
+                    return;
+                }
+            }
+            for (k, v) in map {
+                if matches!(
+                    k.as_str(),
+                    "open" | "input" | "inputs" | "import" | "source" | "sources" | "template"
+                ) {
+                    continue;
+                }
+                if matches!(
+                    k.as_str(),
+                    "path"
+                        | "output"
+                        | "outputPath"
+                        | "output_path"
+                        | "save"
+                        | "savePath"
+                        | "dest"
+                        | "file"
+                        | "filePath"
+                        | "export_pdf"
+                        | "export_idml"
+                        | "export_png"
+                ) {
+                    if let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        out.push(s.to_string());
+                    }
+                } else if matches!(k.as_str(), "params" | "args" | "steps") {
+                    collect_mcp_write_paths(v, out);
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_mcp_write_paths(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn is_auto_harvest_scratch(rel: &str) -> bool {
+    if is_work_dir_path(rel) {
+        return true;
+    }
+    for seg in rel.split('/') {
+        if seg.starts_with('_')
+            || matches!(seg, "stems" | "Audio Files" | "Backups" | "tmp" | "temp")
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn rel_ext(rel: &str) -> String {
@@ -1352,7 +1498,12 @@ fn rel_ext(rel: &str) -> String {
 
 fn is_work_dir_path(rel: &str) -> bool {
     let trimmed = rel.trim_start_matches("./");
-    trimmed.starts_with("work/") || trimmed.contains("/work/")
+    trimmed.split('/').any(|seg| {
+        matches!(
+            seg,
+            "work" | "_work" | "_qa" | "_test" | "_tmp" | "stems" | "Audio Files" | "Backups"
+        )
+    })
 }
 
 fn is_primary_deliverable(rel: &str) -> bool {
@@ -1371,6 +1522,10 @@ fn is_primary_deliverable(rel: &str) -> bool {
             | "idml"
             | "md"
             | "markdown"
+            | "mp4"
+            | "webm"
+            | "wav"
+            | "mp3"
     )
 }
 

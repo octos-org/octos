@@ -199,8 +199,8 @@ impl Tools for GoalTools {
         let now_utc = Utc::now().format("%Y-%m-%d %H:%M UTC");
         let create_desc = format!(
             "Create a scheduled or recurring autonomous task (Goal / Cron job) that runs on a schedule and can automatically deliver results and files to an IM chat (Feishu, Telegram, or WeChat). \
-             IMPORTANT: `cron_expr` uses 5-field UTC cron (`min hour dom month dow`). Current server time is {now_local} ({now_utc}) — always convert the user's requested local time to UTC before setting `cron_expr`. \
-             For ongoing recurring schedules (e.g. daily briefing), set `max_turns` high (e.g. 365) so it does not stop after 10 runs. \
+             `cron_expr` uses 5-field cron (`min hour dom month dow`) evaluated in `timezone` (IANA name such as `America/Los_Angeles` or `Asia/Shanghai`, defaults to `UTC`). Prefer passing `timezone` with local wall-clock time so daylight saving time (DST) shifts automatically! Current server time is {now_local} ({now_utc}). \
+             For ongoing recurring schedules (e.g. daily briefing), set `max_turns` high (e.g. 365) so it does not stop after 10 runs, and do NOT tell the prompt to emit `GOAL_COMPLETE`. \
              When called from an IM chat (Feishu/Telegram/WeChat), `deliver_to_im` defaults to true and automatically targets the current chat. When called from Web chat and the user asks to push to IM, call `goal_list` first to discover enabled IM channel IDs."
         );
 
@@ -212,7 +212,8 @@ impl Tools for GoalTools {
                 json!({
                     "title": { "type": "string", "description": "Short descriptive title for the scheduled task" },
                     "prompt": { "type": "string", "description": "Self-contained instructions executed on each scheduled run" },
-                    "cron_expr": { "type": "string", "description": "Optional 5-field UTC cron expression (min hour dom month dow), e.g. '0 1 * * *' for 09:00 UTC+8" },
+                    "cron_expr": { "type": "string", "description": "Optional 5-field cron expression (min hour dom month dow) in `timezone` (or UTC if omitted), e.g. '20 10 * * *' with timezone 'America/Los_Angeles'" },
+                    "timezone": { "type": "string", "description": "Optional IANA timezone for cron_expr (e.g. 'America/Los_Angeles', 'Asia/Shanghai', 'UTC'). Automatically handles DST." },
                     "interval_minutes": { "type": "integer", "minimum": 1, "description": "Optional fixed interval in minutes (alternative to cron_expr)" },
                     "max_turns": { "type": "integer", "minimum": 1, "description": "Maximum number of scheduled runs before completion (default 10; use e.g. 365 for recurring daily jobs)" },
                     "deliver_to_im": { "type": "boolean", "description": "Whether to deliver results to the current IM conversation (defaults to true in IM chats, false in Web chat unless delivery_channel_id is provided)" },
@@ -238,7 +239,8 @@ impl Tools for GoalTools {
                     "title": { "type": "string" },
                     "prompt": { "type": "string" },
                     "status": { "type": "string", "description": "active, paused, cancelled, or completed" },
-                    "cron_expr": { "type": "string", "description": "New 5-field UTC cron expression (empty string clears cron)" },
+                    "cron_expr": { "type": "string", "description": "New 5-field cron expression (empty string clears cron)" },
+                    "timezone": { "type": "string", "description": "New IANA timezone name (e.g. 'America/Los_Angeles', empty string clears to UTC)" },
                     "interval_minutes": { "type": "integer", "minimum": 0, "description": "New interval in minutes (0 clears interval)" },
                     "max_turns": { "type": "integer", "minimum": 1 },
                     "delivery_channel_id": { "type": "string", "description": "New IM channel ID (empty string disables IM delivery)" },
@@ -353,6 +355,7 @@ impl Tools for GoalTools {
                     return json_err("missing required argument: prompt");
                 };
                 let cron_expr = str_arg(&call.arguments, "cron_expr").map(ToOwned::to_owned);
+                let timezone = str_arg(&call.arguments, "timezone").map(ToOwned::to_owned);
                 let interval_secs = u64_arg(&call.arguments, "interval_minutes")
                     .filter(|&m| m > 0)
                     .map(|m| m.saturating_mul(60));
@@ -382,7 +385,9 @@ impl Tools for GoalTools {
                     } else if let Some((ch_id, chat_id)) = current_origin.clone() {
                         (Some(ch_id), explicit_chat.or(Some(chat_id)))
                     } else {
-                        (None, None)
+                        return json_err(
+                            "deliver_to_im=true outside an IM chat requires delivery_channel_id; call goal_list first to see enabled im_channels",
+                        );
                     }
                 } else {
                     (None, None)
@@ -408,6 +413,7 @@ impl Tools for GoalTools {
                     max_turns,
                     interval_secs,
                     cron_expr,
+                    timezone,
                     delivery_channel_id,
                     delivery_chat_id,
                 };
@@ -468,6 +474,12 @@ impl Tools for GoalTools {
                         .filter(|s| !s.is_empty())
                         .map(ToOwned::to_owned)
                 });
+                let timezone = call.arguments.get("timezone").map(|v| {
+                    v.as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned)
+                });
                 let interval_secs = call.arguments.get("interval_minutes").map(|v| {
                     v.as_u64()
                         .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
@@ -506,6 +518,7 @@ impl Tools for GoalTools {
                     max_turns,
                     interval_secs,
                     cron_expr,
+                    timezone,
                     delivery_channel_id,
                     delivery_chat_id,
                 };
@@ -785,6 +798,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
             )
             .unwrap();
 
@@ -807,6 +821,7 @@ mod tests {
                 &other_sess.session_id,
                 Some(5),
                 Some(300),
+                None,
                 None,
                 None,
                 None,
@@ -889,5 +904,29 @@ mod tests {
             )
             .await;
         assert!(cross_ch.is_error);
+
+        // 5. Negative: deliver_to_im=true outside an IM chat without delivery_channel_id must fail cleanly
+        let web_tools = GoalTools {
+            state: Arc::downgrade(&state),
+            session_id: "web-non-im-session".into(),
+            actor_user_id: alice.id.clone(),
+            workspace_root: ws.clone(),
+            session_permission: PermissionProfile::Sandbox,
+        };
+        let missing_ch = web_tools
+            .run(
+                &mk_call(
+                    "c10",
+                    "goal_create",
+                    json!({
+                        "title": "Web IM push missing channel",
+                        "prompt": "Send digest",
+                        "deliver_to_im": true
+                    }),
+                ),
+                &cancel,
+            )
+            .await;
+        assert!(missing_ch.is_error);
     }
 }

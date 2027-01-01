@@ -178,6 +178,8 @@ pub mod methods {
     pub const GOAL_UPDATE: &str = "goal/update";
     pub const GOAL_RUN_NOW: &str = "goal/run_now";
     pub const GOAL_DELETE: &str = "goal/delete";
+    pub const GOAL_RUNS_LIST: &str = "goal/runs/list";
+    pub const GOAL_REDELIVER: &str = "goal/redeliver";
 
     // Notebook sources & notes (notebook.v1)
     pub const NOTEBOOK_SOURCE_LIST: &str = "notebook/source/list";
@@ -311,6 +313,8 @@ pub mod methods {
         GOAL_UPDATE,
         GOAL_RUN_NOW,
         GOAL_DELETE,
+        GOAL_RUNS_LIST,
+        GOAL_REDELIVER,
         NOTEBOOK_SOURCE_LIST,
         NOTEBOOK_SOURCE_ADD,
         NOTEBOOK_SOURCE_UPDATE,

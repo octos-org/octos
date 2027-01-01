@@ -1477,6 +1477,78 @@ fn collect_turn_deliverables_drops_work_qa_images_when_pptx_delivered() {
     assert_eq!(rels, vec!["work/final-sheet.png"]);
 }
 
+#[test]
+fn collect_turn_deliverables_resolves_bare_names_in_dir_and_mcp_outputs() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path();
+    std::fs::create_dir_all(ws.join("pro-launch/_qa")).unwrap();
+    std::fs::create_dir_all(ws.join("pro-launch/stems")).unwrap();
+
+    let turn_start = std::time::SystemTime::now();
+    std::fs::write(ws.join("pro-launch/motion-intro.mp4"), b"mp4").unwrap();
+    std::fs::write(ws.join("pro-launch/trailer-master.wav"), b"wav").unwrap();
+    std::fs::write(ws.join("pro-launch/studio-dashboard.png"), b"png").unwrap();
+    std::fs::write(ws.join("pro-launch/_probe.png"), b"probe").unwrap();
+    std::fs::write(ws.join("pro-launch/_qa/sidebar.png"), b"qa").unwrap();
+    std::fs::write(ws.join("pro-launch/stems/pad_bed.wav"), b"stem").unwrap();
+
+    // Case 1: Prose mentions directory once (`pro-launch/`) and table lists bare filenames + pipe syntax.
+    let reply = format!(
+        "成品位于 `{}/pro-launch/`：\n|motion-intro.mp4|5.6 MB|\n| `trailer-master.wav` | 2.6 MB |",
+        ws.display()
+    );
+    let found = collect_turn_deliverables(ws, &reply, &[], turn_start);
+    let rels: Vec<&str> = found.iter().map(|(r, _)| r.as_str()).collect();
+    assert_eq!(
+        rels,
+        vec![
+            "pro-launch/motion-intro.mp4",
+            "pro-launch/trailer-master.wav"
+        ]
+    );
+
+    // Case 2: MCP tool call arguments yield real outputs while skipping scratch/QA/stems and read-only `open`.
+    let calls = vec![
+        octos_ui_protocol::ToolCallRecord {
+            tool_call_id: "m1".into(),
+            name: "mcp__creative__figcraft_tool".into(),
+            arguments: json!({
+                "action": "run",
+                "open": "pro-launch/studio-dashboard.figcraft",
+                "steps": [
+                    { "tool": "export", "args": { "format": "png", "path": "pro-launch/_probe.png" } },
+                    { "tool": "export", "args": { "format": "png", "path": "pro-launch/_qa/sidebar.png" } },
+                    { "tool": "export", "args": { "format": "png", "path": "pro-launch/studio-dashboard.png" } }
+                ]
+            }),
+            output: Some("ok".into()),
+            is_error: false,
+        },
+        octos_ui_protocol::ToolCallRecord {
+            tool_call_id: "m2".into(),
+            name: "mcp__media__soundcraft_tool".into(),
+            arguments: json!({
+                "action": "run",
+                "steps": [
+                    { "id": "file.import_audio", "params": { "path": "pro-launch/stems/pad_bed.wav" } },
+                    { "id": "file.bounce_mix", "params": { "path": "pro-launch/trailer-master.wav" } }
+                ]
+            }),
+            output: Some("ok".into()),
+            is_error: false,
+        },
+    ];
+    let found = collect_turn_deliverables(ws, "全部设计已完成。", &calls, turn_start);
+    let rels: Vec<&str> = found.iter().map(|(r, _)| r.as_str()).collect();
+    assert_eq!(
+        rels,
+        vec![
+            "pro-launch/trailer-master.wav",
+            "pro-launch/studio-dashboard.png"
+        ]
+    );
+}
+
 #[tokio::test]
 async fn strict_sources_turn_skips_pre_turn_workspace_checkpoint() {
     let dir = tempfile::tempdir().unwrap();

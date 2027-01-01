@@ -10,6 +10,7 @@ description = "Unified minimal SQLite + JSONL persistence for octos sessions, au
 aws-lc-rs = { workspace = true }
 base64 = { workspace = true }
 chrono = { workspace = true }
+chrono-tz = { workspace = true }
 eyre = { workspace = true }
 octos-ui-protocol = { workspace = true }
 rand = { workspace = true }
