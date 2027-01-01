@@ -1010,7 +1010,7 @@ pub async fn dispatch_with_connection_and_origin(
                     headers: ref existing_headers,
                 } = existing.transport
                 && !existing_headers.is_empty()
-                && urls_share_origin(existing_url, url)
+                && crate::mcp_oauth::urls_match_for_credential_reuse(existing_url, url)
             {
                 *headers = existing_headers.clone();
             }
@@ -1025,7 +1025,7 @@ pub async fn dispatch_with_connection_and_origin(
                         url: existing_url, ..
                     },
                     Some(McpTransport::Http { url: next_url, .. }),
-                ) => !urls_match_for_credential_reuse(existing_url, next_url),
+                ) => !crate::mcp_oauth::urls_match_for_credential_reuse(existing_url, next_url),
                 (_, Some(_)) => true,
                 (_, None) => false,
             };
@@ -1135,7 +1135,7 @@ pub async fn dispatch_with_connection_and_origin(
                             url: ref existing_url,
                             headers: ref existing_headers,
                         } = existing.transport
-                        && urls_match_for_credential_reuse(existing_url, url)
+                        && crate::mcp_oauth::urls_match_for_credential_reuse(existing_url, url)
                     {
                         if !existing_headers.is_empty() {
                             *headers = existing_headers.clone();
@@ -1700,7 +1700,7 @@ pub(crate) mod turn;
 
 use llm_probe::{
     authorize_mcp_transport, default_base_url_for_provider, llm_catalog, test_or_fetch_llm_models,
-    urls_match_for_credential_reuse, urls_share_origin, validate_team_workspace_custom_root,
+    validate_team_workspace_custom_root,
 };
 pub(crate) use llm_probe::{
     parse_openai_models, resolve_non_admin_workspace_root, resolve_scoped_profile_id,

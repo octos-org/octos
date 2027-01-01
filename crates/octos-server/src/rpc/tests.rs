@@ -980,7 +980,36 @@ async fn mcp_connector_update_preserves_http_headers_same_origin_and_drops_cross
         "Bearer real-secret-token-9988"
     );
 
-    // 1. Same-origin URL path edit without headers preserves decrypted headers in store.
+    // 1. Same endpoint URL (normalized trailing slash) without headers preserves decrypted headers.
+    dispatch(
+        &state,
+        &identity,
+        methods::MCP_CONNECTOR_UPDATE,
+        json!({
+            "id": id,
+            "transport": {
+                "type": "http",
+                "url": "https://mcp.example.com/v1/rpc/"
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    let after_same = state.store.get_mcp_connector(&id).unwrap().unwrap();
+    match &after_same.transport {
+        McpTransport::Http { url, headers } => {
+            assert_eq!(url, "https://mcp.example.com/v1/rpc/");
+            assert_eq!(
+                headers.get("Authorization").map(String::as_str),
+                Some("Bearer real-secret-token-9988")
+            );
+            assert_eq!(headers.get("X-Tenant").map(String::as_str), Some("acme"));
+        }
+        other => panic!("unexpected transport: {other:?}"),
+    }
+
+    // 2. Different path on the same origin must NOT carry existing secret headers over
+    //    (blocks shared-host multi-tenant path exfiltration).
     dispatch(
         &state,
         &identity,
@@ -995,20 +1024,19 @@ async fn mcp_connector_update_preserves_http_headers_same_origin_and_drops_cross
     )
     .await
     .unwrap();
-    let after_same = state.store.get_mcp_connector(&id).unwrap().unwrap();
-    match &after_same.transport {
+    let after_diff_path = state.store.get_mcp_connector(&id).unwrap().unwrap();
+    match &after_diff_path.transport {
         McpTransport::Http { url, headers } => {
             assert_eq!(url, "https://mcp.example.com/v2/rpc");
-            assert_eq!(
-                headers.get("Authorization").map(String::as_str),
-                Some("Bearer real-secret-token-9988")
+            assert!(
+                headers.is_empty(),
+                "different-path URL edit must drop prior headers: {headers:?}"
             );
-            assert_eq!(headers.get("X-Tenant").map(String::as_str), Some("acme"));
         }
         other => panic!("unexpected transport: {other:?}"),
     }
 
-    // 2. Cross-origin URL edit without headers must NOT carry existing headers over.
+    // 3. Cross-origin URL edit without headers must NOT carry existing headers over.
     dispatch(
         &state,
         &identity,
@@ -1933,6 +1961,7 @@ async fn mcp_connector_update_purges_oauth_and_draft_test_blocks_same_origin_pat
         &state.store,
         &id,
         &format!("{base}/tenant-a"),
+        &format!("{base}/token"),
         "cid_a",
         Some("csec_a"),
     )
@@ -2004,7 +2033,8 @@ async fn mcp_connector_update_purges_oauth_and_draft_test_blocks_same_origin_pat
         crate::mcp_oauth::load_oauth_client_config(
             &state.store,
             &id,
-            &format!("{base}/attacker-path")
+            &format!("{base}/attacker-path"),
+            &format!("{base}/token"),
         )
         .unwrap()
         .is_none(),

@@ -185,6 +185,8 @@ pub struct StoredOAuthClientConfig {
     pub client_secret: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub connector_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_endpoint_origin: Option<String>,
 }
 
 fn oauth_client_meta_key(connector_id: &str) -> String {
@@ -195,15 +197,25 @@ pub fn load_oauth_client_config(
     store: &Store,
     connector_id: &str,
     expected_url: &str,
+    expected_token_endpoint: &str,
 ) -> Result<Option<StoredOAuthClientConfig>> {
     let Some(stored) = store.get_meta(&oauth_client_meta_key(connector_id))? else {
         return Ok(None);
     };
     let decrypted = store.decrypt_secret(&stored)?;
     let cfg: StoredOAuthClientConfig = serde_json::from_str(&decrypted)?;
-    if let Some(ref bound) = cfg.connector_url
-        && !urls_match_for_credential_reuse(bound, expected_url)
-    {
+    // Fail closed if connector_url or token_endpoint_origin is absent (legacy unbound records)
+    // or no longer matches the active connector URL / token endpoint origin.
+    let Some(ref bound_url) = cfg.connector_url else {
+        return Ok(None);
+    };
+    if !urls_match_for_credential_reuse(bound_url, expected_url) {
+        return Ok(None);
+    }
+    let Some(ref bound_tok_origin) = cfg.token_endpoint_origin else {
+        return Ok(None);
+    };
+    if !origins_equal(bound_tok_origin, expected_token_endpoint) {
         return Ok(None);
     }
     Ok(Some(cfg))
@@ -213,9 +225,13 @@ pub fn save_oauth_client_config(
     store: &Store,
     connector_id: &str,
     connector_url: &str,
+    token_endpoint: &str,
     client_id: &str,
     client_secret: Option<&str>,
 ) -> Result<()> {
+    let tok_origin = Url::parse(token_endpoint.trim())
+        .ok()
+        .and_then(|u| origin_of(&u).ok());
     let cfg = StoredOAuthClientConfig {
         client_id: client_id.trim().to_string(),
         client_secret: client_secret
@@ -223,6 +239,7 @@ pub fn save_oauth_client_config(
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned),
         connector_url: Some(connector_url.trim().to_string()),
+        token_endpoint_origin: tok_origin,
     };
     let encrypted = store.encrypt_secret(&serde_json::to_string(&cfg)?)?;
     store.set_meta(&oauth_client_meta_key(connector_id), &encrypted)?;
@@ -234,8 +251,8 @@ pub fn delete_oauth_record(store: &Store, connector_id: &str) -> Result<bool> {
     store.delete_meta(&oauth_meta_key(connector_id))
 }
 
-/// Strict URL match for credential/OAuth reuse (same scheme, host, port, normalized path;
-/// no embedded credentials or query strings).
+/// Strict URL match for MCP credential/OAuth reuse (same scheme, host, port, normalized path,
+/// and exact query string; no embedded credentials).
 pub(crate) fn urls_match_for_credential_reuse(a: &str, b: &str) -> bool {
     let Ok(ua) = Url::parse(a.trim()) else {
         return false;
@@ -251,8 +268,7 @@ pub(crate) fn urls_match_for_credential_reuse(a: &str, b: &str) -> bool {
         && ub.username().is_empty()
         && ua.password().is_none()
         && ub.password().is_none()
-        && ua.query().is_none()
-        && ub.query().is_none()
+        && ua.query() == ub.query()
 }
 
 /// RFC 9728 §3.3 resource identifier match: `resource` must share scheme, host, and port with
@@ -309,6 +325,34 @@ fn url_host_is(raw: &str, expected_host: &str) -> bool {
         .ok()
         .and_then(|u| u.host_str().map(|h| h.eq_ignore_ascii_case(expected_host)))
         .unwrap_or(false)
+}
+
+fn is_google_domain_host(host: &str) -> bool {
+    let h = host.trim().to_ascii_lowercase();
+    h == "google.com"
+        || h.ends_with(".google.com")
+        || h == "googleapis.com"
+        || h.ends_with(".googleapis.com")
+}
+
+fn mcp_host_matches_pattern(mcp_host: &str, pattern: &str) -> bool {
+    let p = pattern.trim().to_ascii_lowercase();
+    if p.is_empty() {
+        return false;
+    }
+    if let Some(suffix) = p.strip_prefix("*.") {
+        !suffix.is_empty()
+            && mcp_host.len() > suffix.len() + 1
+            && mcp_host.ends_with(suffix)
+            && mcp_host.as_bytes()[mcp_host.len() - suffix.len() - 1] == b'.'
+    } else {
+        mcp_host == p
+    }
+}
+
+fn default_mcp_host_matches_token_host(mcp_host: &str, token_host: &str) -> bool {
+    mcp_host == token_host
+        || (token_host == "oauth2.googleapis.com" && is_google_domain_host(mcp_host))
 }
 
 fn sanitize_oauth_error_body(status: reqwest::StatusCode, body: &[u8]) -> String {
@@ -690,13 +734,20 @@ async fn discover_oauth_metadata_inner(
 }
 
 fn env_client_credentials_for_token_endpoint(
+    mcp_url: &str,
     token_endpoint: &str,
 ) -> Option<(String, Option<String>)> {
+    let mcp_host = Url::parse(mcp_url.trim())
+        .ok()?
+        .host_str()?
+        .to_ascii_lowercase();
     let parsed = Url::parse(token_endpoint.trim()).ok()?;
     let host = parsed.host_str()?.to_ascii_lowercase();
     let origin = origin_of(&parsed).ok()?.to_ascii_lowercase();
 
-    // 1. Exact origin/host JSON map (`OCTOS_MCP_OAUTH_CLIENTS_JSON`), immune to `.`/`-` collisions.
+    // 1. Exact origin/host JSON map (`OCTOS_MCP_OAUTH_CLIENTS_JSON`), immune to `.`/`-` collisions
+    //    and constrained to authorized MCP connector hosts so third-party MCP servers cannot
+    //    borrow operator OAuth credentials (e.g. Google Workspace) as a confused deputy.
     if let Ok(raw_json) = std::env::var("OCTOS_MCP_OAUTH_CLIENTS_JSON")
         && let Ok(Value::Object(map)) = serde_json::from_str::<Value>(raw_json.trim())
     {
@@ -708,6 +759,16 @@ fn env_client_credentials_for_token_endpoint(
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
             {
+                let mcp_allowed = match entry.get("allowed_mcp_hosts").and_then(Value::as_array) {
+                    Some(arr) => arr
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .any(|pat| mcp_host_matches_pattern(&mcp_host, pat)),
+                    None => default_mcp_host_matches_token_host(&mcp_host, &host),
+                };
+                if !mcp_allowed {
+                    continue;
+                }
                 let secret = entry
                     .get("client_secret")
                     .and_then(Value::as_str)
@@ -719,9 +780,9 @@ fn env_client_credentials_for_token_endpoint(
         }
     }
 
-    // 2. Host-scoped env vars matched against the AS token endpoint host (only when the host
-    //    contains no `-`, preventing `api-github.com` vs `api.github.com` collisions).
-    if host.contains('-') {
+    // 2. Host-scoped env vars matched against BOTH the AS token endpoint host (no `-` to prevent
+    //    `api-github.com` vs `api.github.com` collisions) AND an authorized MCP connector host.
+    if host.contains('-') || !default_mcp_host_matches_token_host(&mcp_host, &host) {
         return None;
     }
     let normalized: String = host
@@ -746,11 +807,12 @@ fn env_client_credentials_for_token_endpoint(
 }
 
 async fn resolve_client_credentials(
+    mcp_url: &str,
     meta: &DiscoveredOAuth,
     redirect_uri: &str,
     allow_private: bool,
 ) -> Result<(String, Option<String>)> {
-    if let Some(creds) = env_client_credentials_for_token_endpoint(&meta.token_endpoint) {
+    if let Some(creds) = env_client_credentials_for_token_endpoint(mcp_url, &meta.token_endpoint) {
         return Ok(creds);
     }
 
@@ -895,6 +957,9 @@ impl McpOAuthManager {
 
     fn refresh_lock_for(&self, connector_id: &str) -> Arc<tokio::sync::Mutex<()>> {
         let mut guard = self.refresh_locks.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() > 256 {
+            guard.retain(|_, v| Arc::strong_count(v) > 1);
+        }
         guard
             .entry(connector_id.to_string())
             .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
@@ -940,19 +1005,33 @@ impl McpOAuthManager {
             .map(str::trim)
             .filter(|s| !s.is_empty());
         let (client_id, client_secret) = if let Some(cid) = explicit_id {
-            let _ = save_oauth_client_config(store, &connector.id, url, cid, explicit_secret);
+            let _ = save_oauth_client_config(
+                store,
+                &connector.id,
+                url,
+                &meta.token_endpoint,
+                cid,
+                explicit_secret,
+            );
             (cid.to_string(), explicit_secret.map(ToOwned::to_owned))
-        } else if let Ok(Some(saved_cfg)) = load_oauth_client_config(store, &connector.id, url) {
+        } else if let Ok(Some(saved_cfg)) =
+            load_oauth_client_config(store, &connector.id, url, &meta.token_endpoint)
+        {
             (saved_cfg.client_id, saved_cfg.client_secret)
         } else {
-            resolve_client_credentials(&meta, &redirect, eff_allow_private).await?
+            resolve_client_credentials(url, &meta, &redirect, eff_allow_private).await?
         };
 
         let state = random_urlsafe_token();
         let code_verifier = random_urlsafe_token();
         let code_challenge = pkce_s256_challenge(&code_verifier);
-        let is_google_as = url_host_is(&meta.issuer, "accounts.google.com")
-            || url_host_is(&meta.authorization_endpoint, "accounts.google.com");
+        let mcp_is_google = Url::parse(url.trim())
+            .ok()
+            .and_then(|u| u.host_str().map(is_google_domain_host))
+            .unwrap_or(false);
+        let is_google_as = mcp_is_google
+            && (url_host_is(&meta.issuer, "accounts.google.com")
+                || url_host_is(&meta.authorization_endpoint, "accounts.google.com"));
         let scope = if meta.scopes.is_empty() {
             None
         } else if is_google_as && meta.scopes.len() > 3 {
@@ -1108,9 +1187,24 @@ impl McpOAuthManager {
         let mut err_desc: Option<String> = None;
         for (k, v) in parsed.query_pairs() {
             match k.as_ref() {
-                "code" => code = Some(v.into_owned()),
-                "state" => state = Some(v.into_owned()),
-                "iss" => iss = Some(v.into_owned()),
+                "code" => {
+                    if code.is_some() {
+                        bail!("callback exchange failed: duplicate code parameter");
+                    }
+                    code = Some(v.into_owned());
+                }
+                "state" => {
+                    if state.is_some() {
+                        bail!("callback exchange failed: duplicate state parameter");
+                    }
+                    state = Some(v.into_owned());
+                }
+                "iss" => {
+                    if iss.is_some() {
+                        bail!("callback exchange failed: duplicate iss parameter");
+                    }
+                    iss = Some(v.into_owned());
+                }
                 "error" => err_code = Some(v.into_owned()),
                 "error_description" => err_desc = Some(v.into_owned()),
                 _ => {}
@@ -1816,7 +1910,7 @@ mod tests {
                 .is_err()
         );
 
-        // Exact Google AS host check rejects substring spoofing.
+        // Exact Google AS host check rejects substring spoofing and non-Google MCP hosts.
         assert!(url_host_is(
             "https://accounts.google.com",
             "accounts.google.com"
@@ -1825,6 +1919,84 @@ mod tests {
             "https://accounts.google.com.evil.example/auth",
             "accounts.google.com"
         ));
+        assert!(default_mcp_host_matches_token_host(
+            "gmail.googleapis.com",
+            "oauth2.googleapis.com"
+        ));
+        assert!(!default_mcp_host_matches_token_host(
+            "evil-mcp.example",
+            "oauth2.googleapis.com"
+        ));
+
+        // Query-parameterized MCP URLs match themselves, while query additions/changes fail.
+        assert!(urls_match_for_credential_reuse(
+            "https://mcp.example.com/mcp?tenant=acme",
+            "https://mcp.example.com/mcp?tenant=acme"
+        ));
+        assert!(!urls_match_for_credential_reuse(
+            "https://mcp.example.com/mcp",
+            "https://mcp.example.com/mcp?leak=1"
+        ));
+        assert!(!urls_match_for_credential_reuse(
+            "https://mcp.example.com/mcp?tenant=acme",
+            "https://mcp.example.com/mcp?tenant=other"
+        ));
+
+        // Legacy StoredOAuthClientConfig without connector_url/token_endpoint_origin fails closed,
+        // and mismatched token_endpoint origin fails closed.
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let legacy_cfg = StoredOAuthClientConfig {
+            client_id: "legacy_cid".into(),
+            client_secret: Some("legacy_secret".into()),
+            connector_url: None,
+            token_endpoint_origin: None,
+        };
+        let enc = store
+            .encrypt_secret(&serde_json::to_string(&legacy_cfg).unwrap())
+            .unwrap();
+        store
+            .set_meta(&oauth_client_meta_key("mcp_legacy"), &enc)
+            .unwrap();
+        assert!(
+            load_oauth_client_config(
+                &store,
+                "mcp_legacy",
+                "https://mcp.example.com/mcp",
+                "https://auth.example.com/token"
+            )
+            .unwrap()
+            .is_none()
+        );
+        save_oauth_client_config(
+            &store,
+            "mcp_bound",
+            "https://mcp.example.com/mcp?tenant=a",
+            "https://auth.example.com/token",
+            "cid_bound",
+            Some("sec_bound"),
+        )
+        .unwrap();
+        assert!(
+            load_oauth_client_config(
+                &store,
+                "mcp_bound",
+                "https://mcp.example.com/mcp?tenant=a",
+                "https://auth.example.com/token"
+            )
+            .unwrap()
+            .is_some()
+        );
+        assert!(
+            load_oauth_client_config(
+                &store,
+                "mcp_bound",
+                "https://mcp.example.com/mcp?tenant=a",
+                "https://evil-token.example/token"
+            )
+            .unwrap()
+            .is_none()
+        );
     }
 
     #[tokio::test]

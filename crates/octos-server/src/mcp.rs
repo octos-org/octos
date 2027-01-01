@@ -271,7 +271,10 @@ fn is_matching_jsonrpc_response(val: &Value, expected_id: Option<u64>) -> bool {
         return false;
     }
     match expected_id {
-        Some(id) => val.get("id").and_then(Value::as_u64) == Some(id) || val.get("id").is_none(),
+        Some(id) => {
+            val.get("id").and_then(Value::as_u64) == Some(id)
+                || val.get("id").is_none_or(Value::is_null)
+        }
         None => true,
     }
 }
