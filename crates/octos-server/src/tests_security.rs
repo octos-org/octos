@@ -366,6 +366,7 @@ async fn cross_tenant_profile_llm_mcp_ssrf_workspace_and_permission_isolation() 
             methods::MCP_CONNECTOR_RECONNECT,
             json!({ "id": alice_mcp_id }),
         ),
+        (methods::MCP_CONNECTOR_TEST, json!({ "id": alice_mcp_id })),
         (methods::SESSION_OPEN, json!({ "profile_id": alice.id })),
         (methods::SKILL_LIST, json!({ "profile_id": alice.id })),
     ] {
@@ -398,6 +399,22 @@ async fn cross_tenant_profile_llm_mcp_ssrf_workspace_and_permission_isolation() 
             err.code,
             octos_ui_protocol::rpc_error_codes::PERMISSION_DENIED,
             "SSRF must block {target}"
+        );
+
+        let mcp_test_err = rpc::dispatch(
+            &state,
+            &bob_id,
+            methods::MCP_CONNECTOR_TEST,
+            json!({
+                "transport": { "type": "http", "url": target }
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            mcp_test_err.code,
+            octos_ui_protocol::rpc_error_codes::PERMISSION_DENIED,
+            "MCP HTTP test SSRF must block {target}"
         );
 
         let mcp_err = rpc::dispatch(

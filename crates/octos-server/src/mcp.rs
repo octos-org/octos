@@ -6,10 +6,12 @@
 use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use octos_store::{Store, mask_secret};
-use octos_ui_protocol::{McpConnectorConfig, McpConnectorStatus, McpToolInfo, McpTransport};
+use octos_ui_protocol::{
+    McpConnectorConfig, McpConnectorStatus, McpConnectorTestResult, McpToolInfo, McpTransport,
+};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
@@ -423,6 +425,94 @@ impl McpManager {
         self.cache.write().await.remove(id);
     }
 
+    /// Probe an unsaved or overridden MCP transport directly without persisting or mutating cache.
+    pub async fn test_transport(
+        &self,
+        transport: &McpTransport,
+        allow_private_urls: bool,
+        stored_oauth: bool,
+    ) -> McpConnectorTestResult {
+        let started = Instant::now();
+        let probed: Result<Vec<McpToolInfo>, HttpProbeError> = match transport {
+            McpTransport::Http { url, headers } => {
+                self.probe_http(url, headers, allow_private_urls).await
+            }
+            McpTransport::Stdio { command, args, env } => self
+                .probe_stdio(command, args, env)
+                .await
+                .map_err(|e| HttpProbeError::other(e.to_string())),
+        };
+        let latency_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+        match probed {
+            Ok(tools) => McpConnectorTestResult {
+                ok: true,
+                state: "connected".into(),
+                latency_ms,
+                tool_count: tools.len(),
+                tools,
+                oauth: stored_oauth.then_some(true),
+                authorization: stored_oauth.then(|| "authorized".to_string()),
+                error: None,
+            },
+            Err(err) => McpConnectorTestResult {
+                ok: false,
+                state: if err.auth_required {
+                    "auth_required".into()
+                } else {
+                    "error".into()
+                },
+                latency_ms,
+                tool_count: 0,
+                tools: Vec::new(),
+                oauth: (err.auth_required || stored_oauth).then_some(true),
+                authorization: err.auth_required.then(|| "required".to_string()),
+                error: Some(err.message),
+            },
+        }
+    }
+
+    /// Probe a saved connector (applying stored OAuth tokens) and refresh its cached status
+    /// when it is currently enabled.
+    pub async fn test_saved_connector(
+        &self,
+        store: &Store,
+        connector: McpConnectorConfig,
+        allow_private_urls: bool,
+    ) -> McpConnectorTestResult {
+        let stored_oauth = crate::mcp_oauth::has_oauth_record(store, &connector.id);
+        let effective = crate::mcp_oauth::resolve_connector_with_oauth(
+            store,
+            connector.clone(),
+            allow_private_urls,
+        )
+        .await;
+        let result = self
+            .test_transport(&effective.transport, allow_private_urls, stored_oauth)
+            .await;
+        if connector.enabled {
+            let cached = CachedMcpState {
+                state: if result.ok {
+                    "connected".into()
+                } else {
+                    "error".into()
+                },
+                tools: result.tools.clone(),
+                oauth: result.oauth,
+                authorization: result.authorization.clone(),
+                error: result.error.clone(),
+            };
+            let mut cache = self.cache.write().await;
+            if cache.len() >= MAX_MCP_CACHE_ENTRIES
+                && !cache.contains_key(&connector.id)
+                && let Some(evict_key) = cache.keys().next().cloned()
+            {
+                cache.remove(&evict_key);
+            }
+            cache.insert(connector.id, cached);
+        }
+        result
+    }
+
     async fn probe_http(
         &self,
         url: &str,
@@ -709,4 +799,75 @@ fn gaac_oasp_obeys_oasp_host_policy() {
         is_allowed_oasp_wss_host("infer.gaac.cloud")
     );
     assert!(validate_llm_base_url_static("gaac-oasp", "ws://127.0.0.1/", false).is_err());
+}
+
+#[cfg(test)]
+mod test_probe_tests {
+    use super::*;
+    use axum::{Router, extract::Json, http::StatusCode, routing::post};
+
+    #[tokio::test]
+    async fn test_transport_reports_connected_and_auth_required() {
+        let app = Router::new()
+            .route(
+                "/ok",
+                post(|Json(body): Json<Value>| async move {
+                    let method = body["method"].as_str().unwrap_or("");
+                    let payload = match method {
+                        "initialize" => json!({
+                            "jsonrpc": "2.0",
+                            "id": body["id"],
+                            "result": { "protocolVersion": "2025-03-26", "capabilities": {} }
+                        }),
+                        "tools/list" => json!({
+                            "jsonrpc": "2.0",
+                            "id": body["id"],
+                            "result": { "tools": [{ "name": "ping", "description": "health check" }] }
+                        }),
+                        _ => json!({ "jsonrpc": "2.0", "result": {} }),
+                    };
+                    (StatusCode::OK, axum::Json(payload))
+                }),
+            )
+            .route("/auth", post(|| async { StatusCode::UNAUTHORIZED }));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let mgr = McpManager::new();
+        let ok_res = mgr
+            .test_transport(
+                &McpTransport::Http {
+                    url: format!("http://{addr}/ok"),
+                    headers: BTreeMap::new(),
+                },
+                true,
+                false,
+            )
+            .await;
+        assert!(ok_res.ok, "expected ok: {ok_res:?}");
+        assert_eq!(ok_res.state, "connected");
+        assert_eq!(ok_res.tool_count, 1);
+        assert_eq!(ok_res.tools[0].name, "ping");
+
+        let auth_res = mgr
+            .test_transport(
+                &McpTransport::Http {
+                    url: format!("http://{addr}/auth"),
+                    headers: BTreeMap::new(),
+                },
+                true,
+                false,
+            )
+            .await;
+        assert!(!auth_res.ok);
+        assert_eq!(auth_res.state, "auth_required");
+        assert_eq!(auth_res.oauth, Some(true));
+        assert_eq!(auth_res.authorization.as_deref(), Some("required"));
+
+        server.abort();
+    }
 }

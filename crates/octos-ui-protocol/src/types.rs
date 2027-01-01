@@ -900,6 +900,32 @@ pub struct McpConnectorIdParams {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpConnectorTestParams {
+    #[serde(default, alias = "connector_id")]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub transport: Option<McpTransport>,
+    #[serde(default)]
+    pub clear_headers: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpConnectorTestResult {
+    pub ok: bool,
+    pub state: String, // "connected" | "auth_required" | "error"
+    pub latency_ms: u64,
+    pub tool_count: usize,
+    #[serde(default)]
+    pub tools: Vec<McpToolInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authorization: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct McpConnectorSetEnabledParams {
     pub id: String,
     pub enabled: bool,
