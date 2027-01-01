@@ -44,6 +44,7 @@ fn catalog_provider_for_url(base_url: &str) -> Option<&'static str> {
         ("https://api.martllm.com/v1", "martllm"),
         ("https://api.trustedrouter.com/v1", "trustedrouter"),
         ("https://api.scrokroad.com/v1", "scrokroad"),
+        ("https://api.anubisrouter.com/v1", "anubisrouter"),
         ("https://infer.gaac.cloud", "gaac"),
         ("https://infer.gaac.cloud/v1", "gaac"),
         ("wss://infer.gaac.cloud/v1/oasp/ws", "gaac"),
@@ -257,6 +258,9 @@ mod tests {
         let scrok = model_limits("scrokroad/deepseek-v4.1-flash-uncensored").unwrap();
         assert_eq!(scrok.max_output_tokens, 131_072);
         assert_eq!(scrok.default_max_output_tokens(), 131_072);
+        let anubis = model_limits("anubisrouter/deepseek/deepseek-v4.1-flash").unwrap();
+        assert_eq!(anubis.context_window, 512_000);
+        assert_eq!(anubis.max_output_tokens, 65_536);
         assert_eq!(
             model_limits("deepseek-v4.1-flash")
                 .unwrap()
