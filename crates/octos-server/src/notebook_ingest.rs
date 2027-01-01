@@ -348,7 +348,11 @@ pub(crate) fn workspace_relative_deliverable(
         .ok()?
         .to_string_lossy()
         .replace('\\', "/");
-    if rel.is_empty() || is_internal_scratch_rel(&rel) {
+    if rel.is_empty()
+        || rel.starts_with("up/")
+        || rel.starts_with("pf/")
+        || is_internal_scratch_rel(&rel)
+    {
         return None;
     }
     Some((rel, resolved))
@@ -853,4 +857,33 @@ fn build_from_pages(
         word_count,
         chunks,
     })
+}
+
+#[cfg(test)]
+mod deliverable_tests {
+    use super::workspace_relative_deliverable;
+
+    #[test]
+    fn rejects_reserved_up_and_pf_prefixes_after_normalization() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path();
+        std::fs::create_dir_all(ws.join("up/sub")).unwrap();
+        std::fs::create_dir_all(ws.join("pf/sub")).unwrap();
+        std::fs::create_dir_all(ws.join("reports")).unwrap();
+        let up_file = ws.join("up/sub/a.pdf");
+        let pf_file = ws.join("pf/sub/b.pdf");
+        let ok_file = ws.join("reports/brief.pdf");
+        std::fs::write(&up_file, b"%PDF-1.4").unwrap();
+        std::fs::write(&pf_file, b"%PDF-1.4").unwrap();
+        std::fs::write(&ok_file, b"%PDF-1.4").unwrap();
+
+        assert!(workspace_relative_deliverable(ws, "./up/sub/a.pdf").is_none());
+        assert!(workspace_relative_deliverable(ws, "./pf/sub/b.pdf").is_none());
+        assert!(workspace_relative_deliverable(ws, &up_file.to_string_lossy()).is_none());
+        assert!(workspace_relative_deliverable(ws, &pf_file.to_string_lossy()).is_none());
+        assert_eq!(
+            workspace_relative_deliverable(ws, "./reports/brief.pdf").map(|(rel, _)| rel),
+            Some("reports/brief.pdf".to_string())
+        );
+    }
 }

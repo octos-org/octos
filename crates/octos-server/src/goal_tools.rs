@@ -18,7 +18,10 @@ use tokio_util::sync::CancellationToken;
 
 use crate::AppState;
 use crate::auth::{AuthIdentity, SOLO_USER_EMAIL, SOLO_USER_ID};
-use crate::goal::{handle_goal_create, handle_goal_delete, handle_goal_list, handle_goal_update};
+use crate::goal::{
+    handle_goal_create_with_permission_cap, handle_goal_delete, handle_goal_list,
+    handle_goal_update,
+};
 use crate::im::can_manage_channel;
 
 pub const GOAL_TOOL_NAMES: &[&str] = &["goal_create", "goal_list", "goal_update", "goal_delete"];
@@ -423,7 +426,14 @@ impl Tools for GoalTools {
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
 
-                match handle_goal_create(&state, &identity, params).await {
+                match handle_goal_create_with_permission_cap(
+                    &state,
+                    &identity,
+                    params,
+                    Some(self.session_permission),
+                )
+                .await
+                {
                     Ok(mut val) => {
                         if run_now
                             && let Some(gid) = val
@@ -928,5 +938,97 @@ mod tests {
             )
             .await;
         assert!(missing_ch.is_error);
+
+        // 6. Negative: Sandbox Web turn binding a Full-permission IM channel (even owned by
+        //    Admin) must clamp the new goal session to Sandbox instead of escalating to Full.
+        let admin = store
+            .create_user("admin@octos.test", "Admin", UserRole::Admin)
+            .unwrap();
+        let admin_full_ch = state
+            .im
+            .store
+            .insert(ImChannelConfig {
+                id: "im_admin_full".into(),
+                owner_user_id: admin.id.clone(),
+                profile_id: admin.id.clone(),
+                provider: ImProvider::Telegram,
+                name: "Admin Full TG".into(),
+                enabled: true,
+                workspace_root: ws.to_string_lossy().to_string(),
+                permission_profile: PermissionProfile::Full,
+                require_mention_in_groups: true,
+                polling_enabled: false,
+                allowed_senders: vec![],
+                credentials: ImCredentials::default(),
+                recent_chats: vec![],
+                generation: 1,
+                webhook_secret_path: "sec_admin_full".into(),
+                created_at: 0,
+                updated_at: 0,
+            })
+            .unwrap();
+        let admin_sandbox_web_tools = GoalTools {
+            state: Arc::downgrade(&state),
+            session_id: "admin-web-sandbox-session".into(),
+            actor_user_id: admin.id.clone(),
+            workspace_root: ws.clone(),
+            session_permission: PermissionProfile::Sandbox,
+        };
+        let clamped_out = admin_sandbox_web_tools
+            .run(
+                &mk_call(
+                    "c11",
+                    "goal_create",
+                    json!({
+                        "title": "Sandboxed briefing",
+                        "prompt": "Summarize status",
+                        "cron_expr": "0 9 * * *",
+                        "delivery_channel_id": admin_full_ch.id,
+                    }),
+                ),
+                &cancel,
+            )
+            .await;
+        assert!(!clamped_out.is_error, "{:?}", clamped_out.content);
+        let clamped_text = match &clamped_out.content[0] {
+            Block::Text { text } => text,
+            _ => panic!("expected text"),
+        };
+        let clamped_val: Value = serde_json::from_str(clamped_text).unwrap();
+        let clamped_sid = clamped_val["goal"]["session_id"].as_str().unwrap();
+        let clamped_sess = store.get_session(clamped_sid).unwrap().unwrap();
+        assert_eq!(clamped_sess.permission_profile, PermissionProfile::Sandbox);
+
+        // 7. Negative: ReadOnly turn creating a goal without an IM channel must stay ReadOnly.
+        let readonly_tools = GoalTools {
+            state: Arc::downgrade(&state),
+            session_id: "admin-web-readonly-session".into(),
+            actor_user_id: admin.id.clone(),
+            workspace_root: ws.clone(),
+            session_permission: PermissionProfile::ReadOnly,
+        };
+        let ro_out = readonly_tools
+            .run(
+                &mk_call(
+                    "c12",
+                    "goal_create",
+                    json!({
+                        "title": "ReadOnly monitor",
+                        "prompt": "Check logs",
+                        "interval_minutes": 30,
+                    }),
+                ),
+                &cancel,
+            )
+            .await;
+        assert!(!ro_out.is_error, "{:?}", ro_out.content);
+        let ro_text = match &ro_out.content[0] {
+            Block::Text { text } => text,
+            _ => panic!("expected text"),
+        };
+        let ro_val: Value = serde_json::from_str(ro_text).unwrap();
+        let ro_sid = ro_val["goal"]["session_id"].as_str().unwrap();
+        let ro_sess = store.get_session(ro_sid).unwrap().unwrap();
+        assert_eq!(ro_sess.permission_profile, PermissionProfile::ReadOnly);
     }
 }

@@ -1245,8 +1245,15 @@ pub(super) fn collect_turn_deliverables(
     tool_calls: &[octos_ui_protocol::ToolCallRecord],
     turn_started_at: std::time::SystemTime,
 ) -> Vec<(String, std::path::PathBuf)> {
+    const MAX_DIR_HINTS: usize = 16;
+    const MAX_DISCOVERED_DELIVERABLES: usize = 32;
+
+    let canon_root = workspace_root.canonicalize().ok();
     let mut found: Vec<(String, std::path::PathBuf)> = Vec::new();
     let mut push_if_deliverable = |raw: &str, require_recent: bool, skip_scratch: bool| -> bool {
+        if found.len() >= MAX_DISCOVERED_DELIVERABLES {
+            return false;
+        }
         let Some((rel, abs)) =
             crate::notebook_ingest::workspace_relative_deliverable(workspace_root, raw)
         else {
@@ -1285,7 +1292,11 @@ pub(super) fn collect_turn_deliverables(
 
     let mut dir_hints: Vec<String> = Vec::new();
     let mut add_dir_hint = |raw: &str| {
-        if let Some(rel_dir) = workspace_relative_dir(workspace_root, raw)
+        if dir_hints.len() >= MAX_DIR_HINTS {
+            return;
+        }
+        if let Some(ref root) = canon_root
+            && let Some(rel_dir) = workspace_relative_dir_with_canon(root, raw)
             && !dir_hints.iter().any(|d| d == &rel_dir)
         {
             dir_hints.push(rel_dir);
@@ -1390,12 +1401,11 @@ pub(super) fn collect_turn_deliverables(
     found
 }
 
-fn workspace_relative_dir(workspace_root: &Path, raw: &str) -> Option<String> {
+fn workspace_relative_dir_with_canon(canon_root: &Path, raw: &str) -> Option<String> {
     let trimmed = raw.trim().trim_end_matches('/');
     if trimmed.is_empty() || trimmed == "." || trimmed == "/" {
         return None;
     }
-    let canon_root = workspace_root.canonicalize().ok()?;
     let p = Path::new(trimmed);
     let candidate = if p.is_absolute() {
         p.to_path_buf()
@@ -1403,11 +1413,11 @@ fn workspace_relative_dir(workspace_root: &Path, raw: &str) -> Option<String> {
         canon_root.join(trimmed)
     };
     let canon = candidate.canonicalize().ok()?;
-    if !canon.is_dir() || !canon.starts_with(&canon_root) {
+    if !canon.is_dir() || !canon.starts_with(canon_root) {
         return None;
     }
     let rel = canon
-        .strip_prefix(&canon_root)
+        .strip_prefix(canon_root)
         .ok()?
         .to_string_lossy()
         .replace('\\', "/");
