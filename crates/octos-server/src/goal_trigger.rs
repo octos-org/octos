@@ -216,11 +216,15 @@ fn extract_item_id(item: &Value, id_field: Option<&str>) -> Option<String> {
     }
     for key in [
         "id",
-        "message_id",
+        "eventId",
+        "messageId",
         "threadId",
+        "message_id",
+        "thread_id",
         "event_id",
         "run_id",
         "number",
+        "pull_number",
         "html_url",
         "url",
     ] {
@@ -245,12 +249,16 @@ fn parse_event_start_utc(item: &Value) -> Option<DateTime<Utc>> {
     let raw = item
         .pointer("/start/dateTime")
         .or_else(|| item.pointer("/start/date_time"))
+        .or_else(|| item.get("startTime"))
         .or_else(|| item.get("start_time"))
         .or_else(|| item.get("start"))
         .and_then(Value::as_str)?;
-    DateTime::parse_from_rfc3339(raw)
+    if let Ok(dt) = DateTime::parse_from_rfc3339(raw) {
+        return Some(dt.with_timezone(&Utc));
+    }
+    chrono::NaiveDateTime::parse_from_str(raw, "%Y-%m-%dT%H:%M:%S")
         .ok()
-        .map(|dt| dt.with_timezone(&Utc))
+        .map(|ndt| ndt.and_utc())
 }
 
 fn truncate_chars(s: &str, max_chars: usize) -> String {
@@ -638,9 +646,15 @@ pub async fn handle_goal_webhook(
         .map(ToOwned::to_owned);
 
     let body_text = String::from_utf8_lossy(&body);
-    let body_action = extract_json_string_field(&body_text, "action")
-        .or_else(|| extract_json_string_field(&body_text, "conclusion"))
-        .or_else(|| extract_json_string_field(&body_text, "event"));
+    let mut body_actions: Vec<String> = Vec::new();
+    for key in ["action", "conclusion", "event"] {
+        if let Some(val) = extract_json_string_field(&body_text, key)
+            && !body_actions.iter().any(|a| a.eq_ignore_ascii_case(&val))
+        {
+            body_actions.push(val);
+        }
+    }
+    let primary_action = body_actions.first().cloned();
 
     if !event_filter.is_empty() {
         let matched = event_filter.iter().any(|flt| {
@@ -651,14 +665,13 @@ pub async fn handle_goal_webhook(
             let ev_ok = event_name
                 .as_deref()
                 .is_some_and(|e| e.eq_ignore_ascii_case(&f));
-            let act_ok = body_action
-                .as_deref()
-                .is_some_and(|a| a.eq_ignore_ascii_case(&f));
-            let combo_ok = match (&event_name, &body_action) {
-                (Some(e), Some(a)) => format!("{e}.{a}").eq_ignore_ascii_case(&f),
-                _ => false,
-            };
-            ev_ok || act_ok || combo_ok
+            let act_ok = body_actions.iter().any(|a| {
+                a.eq_ignore_ascii_case(&f)
+                    || event_name
+                        .as_deref()
+                        .is_some_and(|e| format!("{e}.{a}").eq_ignore_ascii_case(&f))
+            });
+            ev_ok || act_ok
         });
         if !matched {
             return (
@@ -672,7 +685,7 @@ pub async fn handle_goal_webhook(
         "Source: Webhook trigger (provider={}, event={}, action={})\nPayload:\n{}",
         provider.as_deref().unwrap_or("generic"),
         event_name.as_deref().unwrap_or("unknown"),
-        body_action.as_deref().unwrap_or("-"),
+        primary_action.as_deref().unwrap_or("-"),
         truncate_chars(body_text.trim(), MAX_TRIGGER_EVENT_CHARS),
     );
     let spawned = state
