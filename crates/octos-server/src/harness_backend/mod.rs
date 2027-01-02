@@ -1062,6 +1062,12 @@ impl TurnBackend for HarnessTurnBackend {
                 enabled: true,
             },
             ToolStatusItem {
+                name: "tool_search".into(),
+                source: "builtin".into(),
+                description: Some("Search connected MCP tools and load their parameter schemas on demand".into()),
+                enabled: true,
+            },
+            ToolStatusItem {
                 name: "subagent".into(),
                 source: "builtin".into(),
                 description: Some("Delegate a focused task to a role-scoped child agent context".into()),

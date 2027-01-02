@@ -768,3 +768,127 @@ fn reserve_with_output_gives_single_call_workers_full_headroom_and_splits_tight_
     drop(tight_shares);
     assert_eq!(tight.remaining_output_tokens(), Some(20_000));
 }
+
+#[tokio::test]
+async fn dynamic_tool_activation_appears_on_next_step_of_same_turn() {
+    use std::sync::Mutex;
+
+    struct DynamicTools {
+        activated: Mutex<bool>,
+    }
+
+    #[async_trait]
+    impl Tools for DynamicTools {
+        fn specs(&self) -> Vec<ToolSpec> {
+            let mut specs = vec![ToolSpec {
+                name: "tool_search".into(),
+                description: "load tool".into(),
+                parameters: serde_json::json!({"type": "object"}),
+            }];
+            if *self.activated.lock().unwrap() {
+                specs.push(ToolSpec {
+                    name: "mcp__cal__list_events".into(),
+                    description: "list calendar events".into(),
+                    parameters: serde_json::json!({"type": "object"}),
+                });
+            }
+            specs
+        }
+
+        fn read_only(&self, _call: &ToolCall) -> bool {
+            true
+        }
+
+        async fn run(&self, call: &ToolCall, _cancel: &CancellationToken) -> Output {
+            if call.name == "tool_search" {
+                *self.activated.lock().unwrap() = true;
+                return Output::ok("loaded mcp__cal__list_events");
+            }
+            if call.name == "mcp__cal__list_events" {
+                return Output::ok("meeting at 10am");
+            }
+            Output::error("unknown tool")
+        }
+    }
+
+    struct InspectingProvider {
+        seen_tools: Mutex<Vec<Vec<String>>>,
+    }
+
+    impl LlmProvider for InspectingProvider {
+        fn stream(
+            &self,
+            request: Request,
+        ) -> futures::stream::BoxStream<'static, Result<Event, Error>> {
+            let names: Vec<String> = request.tools.iter().map(|t| t.name.clone()).collect();
+            let step = {
+                let mut seen = self.seen_tools.lock().unwrap();
+                seen.push(names);
+                seen.len()
+            };
+            let events = match step {
+                1 => vec![Ok(Event::Done {
+                    reason: StopReason::ToolUse,
+                    blocks: vec![Block::ToolCall(ToolCall {
+                        id: "c1".into(),
+                        name: "tool_search".into(),
+                        arguments: serde_json::json!({}),
+                        signature: None,
+                        invalid_arguments: false,
+                    })],
+                })],
+                2 => vec![Ok(Event::Done {
+                    reason: StopReason::ToolUse,
+                    blocks: vec![Block::ToolCall(ToolCall {
+                        id: "c2".into(),
+                        name: "mcp__cal__list_events".into(),
+                        arguments: serde_json::json!({}),
+                        signature: None,
+                        invalid_arguments: false,
+                    })],
+                })],
+                _ => vec![Ok(Event::Done {
+                    reason: StopReason::EndTurn,
+                    blocks: vec![Block::Text {
+                        text: "Meeting at 10am.".into(),
+                    }],
+                })],
+            };
+            Box::pin(futures::stream::iter(events))
+        }
+    }
+
+    let provider = InspectingProvider {
+        seen_tools: Mutex::new(Vec::new()),
+    };
+    let tools = DynamicTools {
+        activated: Mutex::new(false),
+    };
+    let agent = Agent {
+        provider: &provider,
+        system: "sys".into(),
+        options: Options::default(),
+        tools: vec![&tools],
+        hooks: vec![],
+        context: None,
+        request_tools: None,
+    };
+    let mut history = Vec::new();
+    let cancel = CancellationToken::new();
+    let budget = Budget::new(8);
+    let reply = agent
+        .run(&mut history, "check calendar".to_string(), &cancel, &budget)
+        .await
+        .unwrap();
+    assert_eq!(reply, "Meeting at 10am.");
+    let seen = provider.seen_tools.lock().unwrap();
+    assert_eq!(seen.len(), 3);
+    assert_eq!(seen[0], vec!["tool_search".to_string()]);
+    assert_eq!(
+        seen[1],
+        vec![
+            "tool_search".to_string(),
+            "mcp__cal__list_events".to_string()
+        ]
+    );
+}

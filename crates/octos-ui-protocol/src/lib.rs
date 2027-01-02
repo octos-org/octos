@@ -167,6 +167,10 @@ pub mod methods {
     pub const MCP_OAUTH_COMPLETE: &str = "mcp/oauth/complete";
     pub const MCP_OAUTH_CANCEL: &str = "mcp/oauth/cancel";
     pub const MCP_OAUTH_REVOKE: &str = "mcp/oauth/revoke";
+    pub const MCP_OAUTH_DEVICE_POLL: &str = "mcp/oauth/device/poll";
+    pub const MCP_OAUTH_PROVIDER_LIST: &str = "mcp/oauth/provider/list";
+    pub const MCP_OAUTH_PROVIDER_SET: &str = "mcp/oauth/provider/set";
+    pub const MCP_OAUTH_PROVIDER_DELETE: &str = "mcp/oauth/provider/delete";
     pub const TOOL_STATUS_LIST: &str = "tool/status/list";
     pub const SKILL_LIST: &str = "skill/list";
     pub const SKILL_READ: &str = "skill/read";
@@ -309,6 +313,10 @@ pub mod methods {
         MCP_OAUTH_COMPLETE,
         MCP_OAUTH_CANCEL,
         MCP_OAUTH_REVOKE,
+        MCP_OAUTH_DEVICE_POLL,
+        MCP_OAUTH_PROVIDER_LIST,
+        MCP_OAUTH_PROVIDER_SET,
+        MCP_OAUTH_PROVIDER_DELETE,
         TOOL_STATUS_LIST,
         SKILL_LIST,
         SKILL_READ,

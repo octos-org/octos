@@ -437,6 +437,8 @@ impl McpManager {
         let mut out = Vec::with_capacity(connectors.len());
         for c in connectors {
             let stored_oauth = crate::mcp_oauth::has_oauth_record(store, &c.id);
+            let (oauth_provider, oauth_ready_mode) =
+                crate::mcp_oauth::inspect_oauth_ready_mode(store, &c, profile_id);
             if !c.enabled {
                 out.push(McpConnectorStatus {
                     connector: redact_connector_secrets(&c),
@@ -444,6 +446,8 @@ impl McpManager {
                     tools: Vec::new(),
                     oauth: stored_oauth.then_some(true),
                     authorization: None,
+                    oauth_provider,
+                    oauth_ready_mode,
                     error: None,
                 });
                 continue;
@@ -455,6 +459,8 @@ impl McpManager {
                     tools: Vec::new(),
                     oauth: None,
                     authorization: None,
+                    oauth_provider: None,
+                    oauth_ready_mode: None,
                     error: Some("stdio MCP connectors require solo mode or admin authority".into()),
                 });
                 continue;
@@ -471,6 +477,8 @@ impl McpManager {
                     tools: hit.tools,
                     oauth,
                     authorization,
+                    oauth_provider,
+                    oauth_ready_mode,
                     error: hit.error,
                 });
             } else {
@@ -488,6 +496,8 @@ impl McpManager {
         allow_private_urls: bool,
     ) -> McpConnectorStatus {
         let stored_oauth = crate::mcp_oauth::has_oauth_record(store, &connector.id);
+        let (oauth_provider, oauth_ready_mode) =
+            crate::mcp_oauth::inspect_oauth_ready_mode(store, &connector, &connector.profile_id);
         if !connector.enabled {
             self.cache.write().await.remove(&connector.id);
             return McpConnectorStatus {
@@ -496,6 +506,8 @@ impl McpManager {
                 tools: Vec::new(),
                 oauth: stored_oauth.then_some(true),
                 authorization: None,
+                oauth_provider,
+                oauth_ready_mode,
                 error: None,
             };
         }
@@ -571,8 +583,14 @@ impl McpManager {
             tools: cached.tools,
             oauth: cached.oauth,
             authorization: cached.authorization,
+            oauth_provider,
+            oauth_ready_mode,
             error: cached.error,
         }
+    }
+
+    pub async fn clear_cache(&self) {
+        self.cache.write().await.clear();
     }
 
     pub async fn remove_cached(&self, id: &str) {

@@ -1,6 +1,7 @@
 //! Thin Axum HTTP + OUP WebSocket server with minimal multi-user auth and pluggable `TurnBackend`.
 
 pub mod admin;
+pub mod approval;
 pub mod auth;
 pub mod backend;
 pub mod board_bridge;
@@ -9,6 +10,7 @@ pub mod ext;
 pub mod files;
 pub mod goal;
 pub mod goal_tools;
+pub mod goal_trigger;
 pub mod harness_backend;
 pub mod hub;
 pub mod im;
@@ -28,6 +30,7 @@ mod notebook_zip;
 mod oasp_api;
 pub mod oasp_probe;
 mod oasp_rpc;
+pub mod oauth_broker;
 pub mod peers;
 pub mod rpc;
 mod session_title;
@@ -217,7 +220,17 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route(
             "/api/im/webhook/{id}/{secret}",
             get(im::webhook_verify).post(im::webhook_inbound),
+        )
+        // Public signed Goal trigger webhooks (GitHub / generic proactive event triggers)
+        .route(
+            "/api/goals/webhook/{goal_id}/{secret}",
+            post(goal_trigger::handle_goal_webhook),
         );
+    let public_routes = if std::env::var("OCTOS_ENABLE_OAUTH_BROKER").as_deref() == Ok("1") {
+        public_routes.merge(oauth_broker::oauth_broker_router().with_state(()))
+    } else {
+        public_routes
+    };
 
     let protected_routes = Router::new()
         // WebSocket JSON-RPC 2.0 endpoint

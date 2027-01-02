@@ -306,6 +306,12 @@ impl McpManager {
         infos
     }
 
+    /// Merge another manager's connected tools and configs into `self`.
+    pub fn merge(&mut self, other: McpManager) {
+        self.tools.extend(other.tools);
+        self.configs.extend(other.configs);
+    }
+
     pub fn specs(&self) -> Vec<ToolSpec> {
         let mut specs: Vec<ToolSpec> = self
             .tools
@@ -317,6 +323,239 @@ impl McpManager {
         // across turns, forks, and reconnects.
         specs.sort_by(|a, b| a.name.cmp(&b.name));
         specs
+    }
+
+    fn is_eligible(tool: &RemoteTool, allowed: Option<&[String]>, disabled: &[String]) -> bool {
+        if tool.remote_name == "workflow_driver" {
+            return false;
+        }
+        if crate::codemode::tool_disabled(disabled, &tool.spec.name) {
+            return false;
+        }
+        allowed.is_none_or(|allow| allow.iter().any(|name| name == &tool.spec.name))
+    }
+
+    /// Count eligible non-`workflow_driver` MCP tools after disabled/allowlist filtering.
+    pub(crate) fn eligible_count(&self, allowed: Option<&[String]>, disabled: &[String]) -> usize {
+        self.tools
+            .values()
+            .filter(|tool| Self::is_eligible(tool, allowed, disabled))
+            .count()
+    }
+
+    /// True if `local_name` is an eligible non-`workflow_driver` MCP tool.
+    pub(crate) fn has_eligible_tool(
+        &self,
+        local_name: &str,
+        allowed: Option<&[String]>,
+        disabled: &[String],
+    ) -> bool {
+        self.tools
+            .get(local_name)
+            .is_some_and(|tool| Self::is_eligible(tool, allowed, disabled))
+    }
+
+    /// Return the full `ToolSpec` for a connected eligible MCP tool by local name.
+    pub(crate) fn eligible_spec(
+        &self,
+        local_name: &str,
+        allowed: Option<&[String]>,
+        disabled: &[String],
+    ) -> Option<ToolSpec> {
+        self.tools
+            .get(local_name)
+            .filter(|tool| Self::is_eligible(tool, allowed, disabled))
+            .map(|tool| tool.spec.clone())
+    }
+
+    /// Eagerly exposed core web retrieval MCP tools (`web_search` / `web_fetch`) so
+    /// search works in 1 step without an extra `tool_search` round-trip.
+    pub(crate) fn eager_web_specs(
+        &self,
+        allowed: Option<&[String]>,
+        disabled: &[String],
+    ) -> Vec<ToolSpec> {
+        let mut specs: Vec<ToolSpec> = self
+            .tools
+            .values()
+            .filter(|tool| {
+                Self::is_eligible(tool, allowed, disabled)
+                    && matches!(tool.remote_name.as_str(), "web_search" | "web_fetch")
+            })
+            .map(|tool| tool.spec.clone())
+            .collect();
+        specs.sort_by(|a, b| a.name.cmp(&b.name));
+        specs
+    }
+
+    /// Compact server-grouped MCP tool catalog for deferred `tool_search` mode.
+    /// Keeps Turn-1 prompt overhead under ~1k tokens even with 100+ connected MCP tools.
+    pub(crate) fn catalog_summary(
+        &self,
+        allowed: Option<&[String]>,
+        disabled: &[String],
+    ) -> String {
+        const MAX_CATALOG_BYTES: usize = 4_096;
+        const MAX_SAMPLE_PER_SERVER: usize = 12;
+
+        let mut by_server: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for tool in self.tools.values() {
+            if !Self::is_eligible(tool, allowed, disabled) {
+                continue;
+            }
+            by_server
+                .entry(tool.server_name.as_str())
+                .or_default()
+                .push(tool.remote_name.as_str());
+        }
+        if by_server.is_empty() {
+            return String::new();
+        }
+        for names in by_server.values_mut() {
+            names.sort_unstable();
+        }
+
+        let total: usize = by_server.values().map(Vec::len).sum();
+        let mut out = format!(
+            "<mcp-tools>\nConnected MCP connectors ({total} tools across {} servers). \
+             Their full parameter schemas are deferred to save context — call `tool_search` \
+             with `query`, `server`, or `names` to load the exact schemas you need before calling them:\n",
+            by_server.len()
+        );
+        for (server, names) in &by_server {
+            let shown: Vec<&str> = names.iter().copied().take(MAX_SAMPLE_PER_SERVER).collect();
+            let extra = names.len().saturating_sub(shown.len());
+            let line = if extra > 0 {
+                format!(
+                    "- `{server}` ({} tools): {}, ... (+{extra} more)\n",
+                    names.len(),
+                    shown.join(", ")
+                )
+            } else {
+                format!(
+                    "- `{server}` ({} tools): {}\n",
+                    names.len(),
+                    shown.join(", ")
+                )
+            };
+            if out.len() + line.len() + 24 > MAX_CATALOG_BYTES {
+                out.push_str("- ... (call `tool_search` with a query to discover more)\n");
+                break;
+            }
+            out.push_str(&line);
+        }
+        out.push_str("</mcp-tools>");
+        out
+    }
+
+    /// Search eligible MCP tools by exact `names`, `server`, and/or keyword `query`.
+    pub(crate) fn search(
+        &self,
+        query: Option<&str>,
+        server: Option<&str>,
+        names: &[String],
+        limit: usize,
+        allowed: Option<&[String]>,
+        disabled: &[String],
+    ) -> Vec<&ToolSpec> {
+        let cap = limit.clamp(1, 25);
+        let server_needle = server
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase);
+        let query_text = query
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase);
+        let query_tokens: Vec<&str> = query_text
+            .as_deref()
+            .map(|q| {
+                q.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
+                    .filter(|t| !t.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let wanted: Vec<String> = names
+            .iter()
+            .map(|n| n.trim().to_ascii_lowercase())
+            .filter(|n| !n.is_empty())
+            .collect();
+
+        let mut scored: Vec<(u32, &str, &ToolSpec)> = Vec::new();
+        for tool in self.tools.values() {
+            if !Self::is_eligible(tool, allowed, disabled) {
+                continue;
+            }
+            let local_lc = tool.spec.name.to_ascii_lowercase();
+            let server_lc = tool.server_name.to_ascii_lowercase();
+            let remote_lc = tool.remote_name.to_ascii_lowercase();
+            let qualified_lc = format!("{server_lc}:{remote_lc}");
+
+            if let Some(ref srv) = server_needle
+                && !server_lc.contains(srv.as_str())
+            {
+                continue;
+            }
+
+            let mut score: u32 = 0;
+            if !wanted.is_empty() {
+                if wanted
+                    .iter()
+                    .any(|w| w == &local_lc || w == &remote_lc || w == &qualified_lc)
+                {
+                    score += 1_000;
+                } else if query_tokens.is_empty() && server_needle.is_none() {
+                    continue;
+                }
+            }
+
+            if !query_tokens.is_empty() {
+                let desc_lc = tool.spec.description.to_ascii_lowercase();
+                let mut matched_tokens = 0u32;
+                for tok in &query_tokens {
+                    let mut tok_score = 0u32;
+                    if remote_lc == *tok || local_lc == *tok {
+                        tok_score = 120;
+                    } else if remote_lc.contains(tok) {
+                        tok_score = 70;
+                    } else if server_lc.contains(tok) {
+                        tok_score = 55;
+                    } else if local_lc.contains(tok) {
+                        tok_score = 45;
+                    } else if desc_lc.contains(tok) {
+                        tok_score = 20;
+                    }
+                    if tok_score > 0 {
+                        matched_tokens += 1;
+                        score += tok_score;
+                    }
+                }
+                if let Some(ref full_q) = query_text
+                    && (remote_lc.contains(full_q.as_str())
+                        || server_lc.contains(full_q.as_str())
+                        || desc_lc.contains(full_q.as_str()))
+                {
+                    score += 40;
+                }
+                if matched_tokens == 0 && score == 0 {
+                    continue;
+                }
+            } else if wanted.is_empty() {
+                // `server` filter only (or empty browse): deterministic listing.
+                score = 10;
+            }
+
+            if score > 0 {
+                scored.push((score, tool.spec.name.as_str(), &tool.spec));
+            }
+        }
+
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+        scored
+            .into_iter()
+            .take(cap)
+            .map(|(_, _, spec)| spec)
+            .collect()
     }
 
     /// True if `local_name` is a connected MCP tool marked read-only (never destructive).
@@ -338,32 +577,52 @@ impl McpManager {
         names
     }
 
-    /// Invoke a connected MCP tool directly and parse its first text payload as JSON.
-    pub(crate) async fn call_json(
+    /// Invoke a connected MCP tool directly and parse its JSON payload without
+    /// applying the 24 KiB LLM display truncation limit.
+    pub async fn call_json(
         &self,
         local_name: &str,
         arguments: serde_json::Value,
     ) -> Result<serde_json::Value> {
-        let call = ToolCall {
-            id: "internal".into(),
-            name: local_name.into(),
-            arguments,
-            signature: None,
-            invalid_arguments: false,
-        };
-        let out = self.call(&call).await?;
-        let text = out
-            .content
-            .iter()
-            .find_map(|b| match b {
-                Block::Text { text } => Some(text.as_str()),
-                _ => None,
-            })
-            .unwrap_or("");
-        if out.is_error {
+        const MAX_JSON_BYTES: usize = 1024 * 1024;
+        let tool = self
+            .tools
+            .get(local_name)
+            .ok_or_else(|| eyre!("unknown MCP tool: {local_name}"))?;
+        let args = arguments
+            .as_object()
+            .cloned()
+            .ok_or_else(|| eyre!("MCP arguments must be an object"))?;
+        let result = tokio::time::timeout(
+            mcp_call_timeout(),
+            tool.client.call_tool(
+                CallToolRequestParams::new(tool.remote_name.clone()).with_arguments(args),
+            ),
+        )
+        .await??;
+        let is_error = result.is_error.unwrap_or(false);
+        if !is_error && let Some(structured) = result.structured_content {
+            return Ok(structured);
+        }
+        let mut text = String::new();
+        for item in &result.content {
+            if let Some(value) = item.as_text() {
+                if text.len() + value.text.len() > MAX_JSON_BYTES {
+                    bail!("MCP JSON payload from {local_name} exceeded {MAX_JSON_BYTES} bytes");
+                }
+                if !text.is_empty() {
+                    text.push('\n');
+                }
+                text.push_str(&value.text);
+            }
+        }
+        if is_error {
             bail!("{text}");
         }
-        serde_json::from_str(text).map_err(|e| eyre!("invalid JSON from {local_name}: {e}: {text}"))
+        serde_json::from_str(&text).map_err(|e| {
+            let preview: String = text.chars().take(240).collect();
+            eyre!("invalid JSON from {local_name}: {e}: {preview}")
+        })
     }
 
     pub(crate) async fn call(&self, call: &ToolCall) -> Result<Output> {

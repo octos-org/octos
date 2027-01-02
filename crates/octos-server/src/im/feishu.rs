@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use base64::Engine as _;
 use eyre::{Result, WrapErr, bail, eyre};
 use futures::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -34,6 +35,7 @@ const HEADER_SEQ: &str = "seq";
 const HEADER_BIZ_RT: &str = "biz_rt";
 
 const MSG_TYPE_EVENT: &str = "event";
+const MSG_TYPE_CARD: &str = "card";
 const MSG_TYPE_PING: &str = "ping";
 const MSG_TYPE_PONG: &str = "pong";
 
@@ -179,11 +181,27 @@ impl Frame {
     /// Build the required `{"code":200}` ACK frame for a received data event so Feishu
     /// marks the delivery succeeded and does not retry it.
     pub(crate) fn ack_for(&self) -> Self {
+        self.ack_for_with_data(None)
+    }
+
+    /// Build a Feishu WS ACK frame optionally embedding a base64-encoded JSON `data` payload
+    /// (used for synchronous `card.action.trigger` toast + updated card responses).
+    pub(crate) fn ack_for_with_data(&self, data: Option<&Value>) -> Self {
         let mut headers = self.headers.clone();
         headers.push(FrameHeader {
             key: HEADER_BIZ_RT.to_string(),
             value: "0".to_string(),
         });
+        let payload = match data {
+            Some(val) => {
+                let encoded =
+                    base64::engine::general_purpose::STANDARD.encode(val.to_string().as_bytes());
+                json!({ "code": 200, "data": encoded })
+                    .to_string()
+                    .into_bytes()
+            }
+            None => br#"{"code":200}"#.to_vec(),
+        };
         Self {
             seq_id: self.seq_id,
             log_id: self.log_id,
@@ -192,7 +210,7 @@ impl Frame {
             headers,
             payload_encoding: self.payload_encoding.clone(),
             payload_type: self.payload_type.clone(),
-            payload: br#"{"code":200}"#.to_vec(),
+            payload,
             log_id_new: self.log_id_new.clone(),
         }
     }
@@ -934,13 +952,9 @@ pub async fn run_feishu_ws(
                     }
 
                     if frame.method == FRAME_TYPE_DATA {
-                        // Send immediate ACK so Feishu does not redeliver the event.
-                        let ack_bytes = frame.ack_for().encode();
-                        if let Err(err) = ws_tx.send(WsMessage::Binary(ack_bytes.into())).await {
-                            warn!(channel_id = %channel_id, error = %err, "Feishu WS ACK send failed");
-                        }
-
-                        if msg_type != MSG_TYPE_EVENT {
+                        if msg_type != MSG_TYPE_EVENT && msg_type != MSG_TYPE_CARD {
+                            let ack_bytes = frame.ack_for().encode();
+                            let _ = ws_tx.send(WsMessage::Binary(ack_bytes.into())).await;
                             continue;
                         }
 
@@ -948,13 +962,46 @@ pub async fn run_feishu_ws(
                         let seq = frame.get_header_int(HEADER_SEQ).max(0) as usize;
                         let full_payload = if sum > 1 {
                             let mid = frame.get_header(HEADER_MESSAGE_ID).unwrap_or("").to_string();
-                            match fragments.push(&mid, sum, seq, frame.payload) {
+                            match fragments.push(&mid, sum, seq, frame.payload.clone()) {
                                 Some(joined) => joined,
-                                None => continue,
+                                None => {
+                                    let ack_bytes = frame.ack_for().encode();
+                                    let _ = ws_tx.send(WsMessage::Binary(ack_bytes.into())).await;
+                                    continue;
+                                }
                             }
                         } else {
-                            frame.payload
+                            frame.payload.clone()
                         };
+
+                        if msg_type == MSG_TYPE_CARD {
+                            let card_resp = serde_json::from_slice::<Value>(&full_payload)
+                                .ok()
+                                .and_then(|env| parse_feishu_card_action(&env));
+                            let ack_payload = if let Some(action) = card_resp {
+                                Some(
+                                    crate::approval::handle_feishu_card_action(
+                                        &state,
+                                        &channel_id,
+                                        action,
+                                    )
+                                    .await,
+                                )
+                            } else {
+                                None
+                            };
+                            let ack_bytes = frame.ack_for_with_data(ack_payload.as_ref()).encode();
+                            if let Err(err) = ws_tx.send(WsMessage::Binary(ack_bytes.into())).await {
+                                warn!(channel_id = %channel_id, error = %err, "Feishu WS card ACK send failed");
+                            }
+                            continue;
+                        }
+
+                        // Send immediate ACK so Feishu does not redeliver the event.
+                        let ack_bytes = frame.ack_for().encode();
+                        if let Err(err) = ws_tx.send(WsMessage::Binary(ack_bytes.into())).await {
+                            warn!(channel_id = %channel_id, error = %err, "Feishu WS ACK send failed");
+                        }
 
                         let Ok(envelope) = serde_json::from_slice::<Value>(&full_payload) else {
                             debug!(channel_id = %channel_id, "Feishu WS payload is not JSON");
@@ -1006,6 +1053,215 @@ fn feishu_receive_id_type(chat_id: &str) -> &'static str {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct FeishuCardAction {
+    pub operator_open_id: String,
+    pub chat_id: String,
+    pub message_id: Option<String>,
+    pub request_id: String,
+    pub decision: octos_ui_protocol::ApprovalDecision,
+}
+
+/// Parse Feishu Card JSON 2.0 `card.action.trigger` callback payload (WS or HTTP webhook).
+pub fn parse_feishu_card_action(payload: &Value) -> Option<FeishuCardAction> {
+    let event_type = payload
+        .pointer("/header/event_type")
+        .and_then(Value::as_str);
+    if event_type != Some("card.action.trigger") {
+        return None;
+    }
+    let event = payload.get("event")?;
+    let val = event.pointer("/action/value")?;
+    if val.get("kind").and_then(Value::as_str) != Some("octos_approval") {
+        return None;
+    }
+    let request_id = val.get("request_id")?.as_str()?.trim().to_string();
+    if request_id.is_empty() {
+        return None;
+    }
+    let decision = match val.get("decision").and_then(Value::as_str)? {
+        "allow_once" => octos_ui_protocol::ApprovalDecision::AllowOnce,
+        "allow_session" => octos_ui_protocol::ApprovalDecision::AllowSession,
+        "deny" => octos_ui_protocol::ApprovalDecision::Deny,
+        _ => return None,
+    };
+    let operator_open_id = event
+        .pointer("/operator/open_id")
+        .or_else(|| event.pointer("/operator/user_id"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let chat_id = event
+        .pointer("/context/open_chat_id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let message_id = event
+        .pointer("/context/open_message_id")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    Some(FeishuCardAction {
+        operator_open_id,
+        chat_id,
+        message_id,
+        request_id,
+        decision,
+    })
+}
+
+/// Build a Feishu Card JSON 2.0 approval card (active buttons while pending; frozen status banner when resolved).
+pub fn build_feishu_approval_card(
+    approval: &octos_ui_protocol::PendingApproval,
+    goal_title: Option<&str>,
+    resolved_badge: Option<&str>,
+) -> Value {
+    let header_title = match goal_title {
+        Some(t) => format!("后台任务「{t}」请求操作审批"),
+        None => "Octos 请求操作审批".to_string(),
+    };
+    let template = match resolved_badge {
+        Some(b) if b.contains('拒') => "red",
+        Some(_) => "green",
+        None => "orange",
+    };
+    let preview = crate::approval::format_approval_preview(approval);
+    let mut elements = vec![json!({
+        "tag": "markdown",
+        "content": format!(
+            "**工具**：`{}`\n**说明**：{}\n**参数**：\n```text\n{}\n```",
+            approval.tool_name, approval.summary, preview
+        )
+    })];
+    if let Some(badge) = resolved_badge {
+        elements.push(json!({
+            "tag": "markdown",
+            "content": format!("**审批结果**：{badge}")
+        }));
+    } else {
+        elements.push(json!({
+            "tag": "column_set",
+            "flex_mode": "none",
+            "horizontal_spacing": "8px",
+            "columns": [
+                {
+                    "tag": "column",
+                    "width": "auto",
+                    "elements": [{
+                        "tag": "button",
+                        "type": "primary",
+                        "size": "small",
+                        "text": { "tag": "plain_text", "content": "✅ 允许一次" },
+                        "behaviors": [{
+                            "type": "callback",
+                            "value": {
+                                "kind": "octos_approval",
+                                "request_id": approval.request_id,
+                                "decision": "allow_once"
+                            }
+                        }]
+                    }]
+                },
+                {
+                    "tag": "column",
+                    "width": "auto",
+                    "elements": [{
+                        "tag": "button",
+                        "type": "default",
+                        "size": "small",
+                        "text": { "tag": "plain_text", "content": "✅ 本会话允许" },
+                        "behaviors": [{
+                            "type": "callback",
+                            "value": {
+                                "kind": "octos_approval",
+                                "request_id": approval.request_id,
+                                "decision": "allow_session"
+                            }
+                        }]
+                    }]
+                },
+                {
+                    "tag": "column",
+                    "width": "auto",
+                    "elements": [{
+                        "tag": "button",
+                        "type": "danger",
+                        "size": "small",
+                        "text": { "tag": "plain_text", "content": "❌ 拒绝" },
+                        "behaviors": [{
+                            "type": "callback",
+                            "value": {
+                                "kind": "octos_approval",
+                                "request_id": approval.request_id,
+                                "decision": "deny"
+                            }
+                        }]
+                    }]
+                }
+            ]
+        }));
+    }
+    json!({
+        "schema": "2.0",
+        "config": { "wide_screen_mode": true },
+        "header": {
+            "template": template,
+            "title": { "tag": "plain_text", "content": header_title }
+        },
+        "body": { "elements": elements }
+    })
+}
+
+pub async fn send_feishu_approval_card(
+    cfg: &ImChannelConfig,
+    chat_id: &str,
+    approval: &octos_ui_protocol::PendingApproval,
+    goal_title: Option<&str>,
+    allow_private: bool,
+) -> Result<Option<String>> {
+    let raw_base = feishu_api_base(cfg);
+    let (client, base) = build_safe_im_client(&raw_base, allow_private, OUTBOUND_TIMEOUT).await?;
+    let token = get_tenant_access_token(&client, &base, cfg).await?;
+    let card = build_feishu_approval_card(approval, goal_title, None);
+    post_feishu_message(
+        &client,
+        &base,
+        &token,
+        chat_id,
+        None,
+        "interactive",
+        &card.to_string(),
+    )
+    .await
+}
+
+pub async fn patch_feishu_card(
+    cfg: &ImChannelConfig,
+    message_id: &str,
+    card: &Value,
+    allow_private: bool,
+) -> Result<()> {
+    if !is_safe_path_segment(message_id) {
+        bail!("invalid Feishu message_id");
+    }
+    let raw_base = feishu_api_base(cfg);
+    let (client, base) = build_safe_im_client(&raw_base, allow_private, OUTBOUND_TIMEOUT).await?;
+    let token = get_tenant_access_token(&client, &base, cfg).await?;
+    let resp = client
+        .patch(format!("{base}/open-apis/im/v1/messages/{message_id}"))
+        .bearer_auth(&token)
+        .json(&json!({ "content": card.to_string() }))
+        .send()
+        .await
+        .map_err(|e| eyre!("Feishu card PATCH failed: {}", e.without_url()))?;
+    let status = resp.status();
+    let val = read_json_bounded(resp).await.unwrap_or_default();
+    let code = val.get("code").and_then(Value::as_i64);
+    if !status.is_success() || code != Some(0) {
+        bail!("Feishu card PATCH failed (HTTP {status}, code={code:?})");
+    }
+    Ok(())
+}
+
 async fn post_feishu_message(
     client: &reqwest::Client,
     base: &str,
@@ -1014,7 +1270,7 @@ async fn post_feishu_message(
     reply_to_message_id: Option<&str>,
     msg_type: &str,
     content_json: &str,
-) -> Result<()> {
+) -> Result<Option<String>> {
     let resp = if let Some(mid) = reply_to_message_id.filter(|m| is_safe_path_segment(m)) {
         client
             .post(format!("{base}/open-apis/im/v1/messages/{mid}/reply"))
@@ -1047,7 +1303,10 @@ async fn post_feishu_message(
     if !status.is_success() || code != Some(0) {
         bail!("Feishu {msg_type} send failed (HTTP {status}, code={code:?})");
     }
-    Ok(())
+    Ok(val
+        .pointer("/data/message_id")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned))
 }
 
 async fn upload_feishu_image(

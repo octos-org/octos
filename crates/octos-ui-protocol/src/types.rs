@@ -833,6 +833,10 @@ pub struct McpConnectorStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub authorization: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth_provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth_ready_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
 
@@ -896,6 +900,30 @@ pub struct McpOAuthRevokeParams {
     #[serde(default)]
     pub session_id: Option<String>,
     pub connector_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpOAuthDevicePollParams {
+    #[serde(default)]
+    pub session_id: Option<String>,
+    pub flow_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpOAuthProviderSetParams {
+    pub provider: String,
+    #[serde(default)]
+    pub client_id: Option<String>,
+    #[serde(default)]
+    pub client_secret: Option<String>,
+    /// Optional raw GCP `client_secret_*.json` content (`web` or `installed`) to import directly.
+    #[serde(default)]
+    pub credentials_json: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpOAuthProviderDeleteParams {
+    pub provider: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1239,6 +1267,7 @@ pub struct SessionSearchResult {
 pub enum GoalStatus {
     Active,
     Paused,
+    WaitingApproval,
     Completed,
     Failed,
     Cancelled,
@@ -1249,6 +1278,7 @@ impl GoalStatus {
         match self {
             Self::Active => "active",
             Self::Paused => "paused",
+            Self::WaitingApproval => "waiting_approval",
             Self::Completed => "completed",
             Self::Failed => "failed",
             Self::Cancelled => "cancelled",
@@ -1259,11 +1289,77 @@ impl GoalStatus {
         match raw.trim().to_ascii_lowercase().as_str() {
             "active" => Some(Self::Active),
             "paused" => Some(Self::Paused),
+            "waiting_approval" => Some(Self::WaitingApproval),
             "completed" => Some(Self::Completed),
             "failed" => Some(Self::Failed),
             "cancelled" | "canceled" => Some(Self::Cancelled),
             _ => None,
         }
+    }
+}
+
+fn default_calendar_lead_mins() -> u32 {
+    15
+}
+
+/// Optional event-driven or one-shot proactive trigger attached to a [`GoalRecord`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum GoalTrigger {
+    /// Zero-LLM periodic preflight check calling an MCP tool (Gmail, GitHub, etc.).
+    /// Only wakes the LLM agent when new external IDs appear relative to the stored cursor.
+    McpPoll {
+        connector_id: String,
+        tool_name: String,
+        #[serde(default)]
+        arguments: Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        item_path: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id_field: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        match_contains: Option<String>,
+    },
+    /// Zero-LLM upcoming-meeting watcher (e.g. Google Calendar `-15m` briefing).
+    CalendarUpcoming {
+        connector_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool_name: Option<String>,
+        #[serde(default = "default_calendar_lead_mins")]
+        lead_mins: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        calendar_id: Option<String>,
+    },
+    /// Push-driven IM watcher triggered on Feishu / Telegram / WeChat `@` mention or keywords.
+    ImEvent {
+        channel_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        chat_id: Option<String>,
+        #[serde(default)]
+        on_mention: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        keywords: Vec<String>,
+    },
+    /// Push-driven public signed webhook (`POST /api/goals/webhook/{goal_id}/{secret}`).
+    Webhook {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        secret_hash: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provider: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        event_filter: Vec<String>,
+    },
+    /// One-shot exact UTC millisecond timestamp trigger.
+    RunAt { at_ms: i64 },
+}
+
+impl GoalTrigger {
+    pub fn is_poll(&self) -> bool {
+        matches!(self, Self::McpPoll { .. } | Self::CalendarUpcoming { .. })
+    }
+
+    pub fn is_recurring(&self) -> bool {
+        !matches!(self, Self::RunAt { .. })
     }
 }
 
@@ -1285,6 +1381,10 @@ pub struct GoalRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timezone: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger: Option<GoalTrigger>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_checked_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivery_channel_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivery_chat_id: Option<String>,
@@ -1298,6 +1398,8 @@ pub struct GoalRecord {
     pub last_delivery_status: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_delivery_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_approval: Option<PendingApproval>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -1334,6 +1436,8 @@ pub struct GoalCreateParams {
     #[serde(default)]
     pub timezone: Option<String>,
     #[serde(default)]
+    pub trigger: Option<GoalTrigger>,
+    #[serde(default)]
     pub delivery_channel_id: Option<String>,
     #[serde(default)]
     pub delivery_chat_id: Option<String>,
@@ -1363,6 +1467,8 @@ pub struct GoalUpdateParams {
     pub cron_expr: Option<Option<String>>,
     #[serde(default)]
     pub timezone: Option<Option<String>>,
+    #[serde(default)]
+    pub trigger: Option<Option<GoalTrigger>>,
     #[serde(default)]
     pub delivery_channel_id: Option<Option<String>>,
     #[serde(default)]

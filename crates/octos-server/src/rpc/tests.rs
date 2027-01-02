@@ -1982,6 +1982,10 @@ async fn mcp_connector_update_purges_oauth_and_draft_test_blocks_same_origin_pat
             refresh_token: None,
             expires_at: None,
             scope: None,
+            broker_url: None,
+            broker_provider: None,
+            token_header: None,
+            token_prefix: None,
         },
     )
     .unwrap();

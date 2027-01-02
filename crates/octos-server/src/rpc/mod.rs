@@ -8,22 +8,24 @@ use octos_ui_protocol::{
     ApprovalRespondParams, CapabilitiesListResult, CapabilitiesPayload, DiffPreviewGetParams,
     DiffWorkspaceGetParams, LoginLinkResponse, McpConnectorCreateParams, McpConnectorIdParams,
     McpConnectorSetEnabledParams, McpConnectorTestParams, McpConnectorUpdateParams,
-    McpOAuthCancelParams, McpOAuthCompleteParams, McpOAuthRevokeParams, McpOAuthStartParams,
-    McpTransport, PermissionProfile, PermissionProfileListParams, PermissionProfileSetParams,
-    ProfileLlmDeleteParams, ProfileLlmSelectParams, ProfileLlmTestParams, ProfileLlmUpsertParams,
-    ProfileLocalCreateParams, RpcError, ServerInstanceResult, SessionAppendMessageParams,
-    SessionFilesListParams, SessionFilesReadParams, SessionForkParams, SessionHydrateParams,
-    SessionHydrateResult, SessionIdParams, SessionListParams, SessionListResult,
-    SessionMessagesPageParams, SessionMessagesPageResult, SessionOpenParams, SessionOpenResult,
-    SessionRollbackParams, SessionSearchParams, SessionSearchResult, SessionSummary,
-    SessionTitleSetParams, SkillInstallParams, SkillRemoveParams, TeamInvitationCreateParams,
-    TeamInvitationCreateResult, TeamInvitationIdParams, TeamMemberLoginLinkParams,
-    TeamMemberRemoveParams, TeamMemberSeatSetParams, TeamOwnerSetParams, TeamPreviewSignParams,
-    TeamPreviewSignResult, TeamSeat, TeamTokenParams, TeamWorkspaceCreateParams,
-    TeamWorkspaceFilesListParams, ToolStatusItem, TurnInterruptParams,
-    UI_PROTOCOL_CAPABILITIES_SCHEMA_VERSION, UI_PROTOCOL_V2, UI_PROTOCOL_V2_SCHEMA_VERSION,
-    UiProtocolVersion, UsageSummaryParams, UserQuestionRespondParams, UserRole,
-    WorkspaceCreateParams, WorkspaceListParams, events, features, methods,
+    McpOAuthCancelParams, McpOAuthCompleteParams, McpOAuthDevicePollParams,
+    McpOAuthProviderDeleteParams, McpOAuthProviderSetParams, McpOAuthRevokeParams,
+    McpOAuthStartParams, McpTransport, PermissionProfile, PermissionProfileListParams,
+    PermissionProfileSetParams, ProfileLlmDeleteParams, ProfileLlmSelectParams,
+    ProfileLlmTestParams, ProfileLlmUpsertParams, ProfileLocalCreateParams, RpcError,
+    ServerInstanceResult, SessionAppendMessageParams, SessionFilesListParams,
+    SessionFilesReadParams, SessionForkParams, SessionHydrateParams, SessionHydrateResult,
+    SessionIdParams, SessionListParams, SessionListResult, SessionMessagesPageParams,
+    SessionMessagesPageResult, SessionOpenParams, SessionOpenResult, SessionRollbackParams,
+    SessionSearchParams, SessionSearchResult, SessionSummary, SessionTitleSetParams,
+    SkillInstallParams, SkillRemoveParams, TeamInvitationCreateParams, TeamInvitationCreateResult,
+    TeamInvitationIdParams, TeamMemberLoginLinkParams, TeamMemberRemoveParams,
+    TeamMemberSeatSetParams, TeamOwnerSetParams, TeamPreviewSignParams, TeamPreviewSignResult,
+    TeamSeat, TeamTokenParams, TeamWorkspaceCreateParams, TeamWorkspaceFilesListParams,
+    ToolStatusItem, TurnInterruptParams, UI_PROTOCOL_CAPABILITIES_SCHEMA_VERSION, UI_PROTOCOL_V2,
+    UI_PROTOCOL_V2_SCHEMA_VERSION, UiProtocolVersion, UsageSummaryParams,
+    UserQuestionRespondParams, UserRole, WorkspaceCreateParams, WorkspaceListParams, events,
+    features, methods,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -611,6 +613,27 @@ pub async fn dispatch_with_connection_and_origin(
         methods::APPROVAL_RESPOND => {
             let p: ApprovalRespondParams = parse_params(params)?;
             let _ = load_session_for_write(state, identity, &p.session_id)?;
+            // If this approval was persisted by IM / Goal approval coordinator, resolve via the
+            // canonical path so slow-path WaitingApproval Goals resume and IM cards update too.
+            match crate::approval::resolve_approval(
+                state,
+                &p.session_id,
+                &p.request_id,
+                p.decision,
+                p.scope.as_deref(),
+                &format!("web:{}", identity.user.id),
+                true,
+            )
+            .await
+            {
+                crate::approval::ResolveApprovalOutcome::Resolved { .. } => {
+                    return Ok(json!({ "ok": true }));
+                }
+                crate::approval::ResolveApprovalOutcome::AlreadyResolved => {
+                    return Ok(json!({ "ok": true, "already_resolved": true }));
+                }
+                crate::approval::ResolveApprovalOutcome::NotFound => {}
+            }
             let pending_tool_name = state
                 .hub
                 .pending_approval_tool(&p.session_id, &p.request_id)
@@ -1194,6 +1217,37 @@ pub async fn dispatch_with_connection_and_origin(
             let profile_id =
                 resolve_scoped_profile_id(identity, Some(connector.profile_id.as_str()))?;
             authorize_mcp_transport(state, identity, &connector.transport)?;
+            // Auto-inherit Feishu IM channel app_id/app_secret if authorizing a Feishu MCP
+            // without explicit credentials or saved provider config.
+            let (mut cid, mut csec) = (p.client_id.clone(), p.client_secret.clone());
+            if cid.as_deref().map(str::trim).unwrap_or("").is_empty()
+                && let McpTransport::Http { ref url, .. } = connector.transport
+                && crate::mcp_oauth::oauth_provider_for_url(url) == Some("feishu")
+                && crate::mcp_oauth::load_provider_oauth_client_with_bootstrap(
+                    &state.store,
+                    profile_id,
+                    "feishu",
+                )
+                .is_none()
+                && let Some(ch) = state.im.store.list_all().into_iter().find(|ch| {
+                    ch.enabled
+                        && ch.provider == crate::im::store::ImProvider::Feishu
+                        && crate::im::can_manage_channel(identity, ch)
+                        && ch
+                            .credentials
+                            .app_id
+                            .as_deref()
+                            .is_some_and(|s| !s.trim().is_empty())
+                        && ch
+                            .credentials
+                            .app_secret
+                            .as_deref()
+                            .is_some_and(|s| !s.trim().is_empty())
+                })
+            {
+                cid = ch.credentials.app_id;
+                csec = ch.credentials.app_secret;
+            }
             let started = state
                 .mcp_oauth
                 .start_flow(
@@ -1203,13 +1257,141 @@ pub async fn dispatch_with_connection_and_origin(
                     &identity.user.id,
                     p.redirect_uri.as_deref(),
                     connection_origin,
-                    p.client_id.as_deref(),
-                    p.client_secret.as_deref(),
+                    cid.as_deref(),
+                    csec.as_deref(),
                     allow_private_urls(state.config.solo_mode),
                 )
                 .await
                 .map_err(|e| RpcError::invalid_params(e.to_string()))?;
             Ok(serde_json::to_value(started).unwrap_or_else(|_| json!({})))
+        }
+        methods::MCP_OAUTH_DEVICE_POLL => {
+            let p: McpOAuthDevicePollParams = parse_params(params)?;
+            let profile_id = resolve_scoped_profile_id(identity, None)?;
+            let allow_private = allow_private_urls(state.config.solo_mode);
+            match state
+                .mcp_oauth
+                .poll_device_flow(
+                    &state.store,
+                    &p.flow_id,
+                    profile_id,
+                    &identity.user.id,
+                    identity.is_admin(),
+                    allow_private,
+                )
+                .await
+                .map_err(|e| {
+                    let msg = e.to_string();
+                    if msg.contains("permission denied") {
+                        RpcError::permission_denied(msg)
+                    } else {
+                        RpcError::invalid_params(msg)
+                    }
+                })? {
+                crate::mcp_oauth::DevicePollOutcome::Pending { poll_interval_secs } => Ok(json!({
+                    "completed": false,
+                    "pending": true,
+                    "poll_interval_secs": poll_interval_secs,
+                })),
+                crate::mcp_oauth::DevicePollOutcome::Completed(record) => {
+                    let connector = state
+                        .store
+                        .get_mcp_connector(&record.connector_id)
+                        .map_err(map_store_err)?
+                        .ok_or_else(|| RpcError::not_found("mcp connector not found"))?;
+                    let _ =
+                        resolve_scoped_profile_id(identity, Some(connector.profile_id.as_str()))?;
+                    authorize_mcp_transport(state, identity, &connector.transport)?;
+                    state.mcp.remove_cached(&connector.id).await;
+                    let status = state
+                        .mcp
+                        .reconnect(&state.store, connector.clone(), allow_private)
+                        .await;
+                    let mut conn_val = serde_json::to_value(redact_connector_secrets(&connector))
+                        .unwrap_or_else(|_| json!({}));
+                    if let Some(obj) = conn_val.as_object_mut() {
+                        obj.insert("oauth".into(), json!(true));
+                    }
+                    Ok(json!({
+                        "completed": true,
+                        "pending": false,
+                        "connector": conn_val,
+                        "status": status,
+                        "runtime": {
+                            "restart_required": false,
+                            "effective_from": "now",
+                            "runtime_error": status.error,
+                        }
+                    }))
+                }
+            }
+        }
+        methods::MCP_OAUTH_PROVIDER_LIST => {
+            let profile_id = resolve_scoped_profile_id(identity, None)?;
+            let providers = crate::mcp_oauth::list_provider_oauth_clients(&state.store, profile_id);
+            Ok(json!({
+                "providers": providers,
+                "broker_enabled": crate::mcp_oauth::oauth_broker_url().is_some(),
+            }))
+        }
+        methods::MCP_OAUTH_PROVIDER_SET => {
+            let p: McpOAuthProviderSetParams = parse_params(params)?;
+            let profile_id = resolve_scoped_profile_id(identity, None)?;
+            let (cid, csec) = if let Some(raw_json) = p
+                .credentials_json
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                crate::mcp_oauth::parse_google_credentials_json(raw_json)
+                    .map_err(|e| RpcError::invalid_params(e.to_string()))?
+            } else {
+                let id = p
+                    .client_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        RpcError::invalid_params("client_id or credentials_json is required")
+                    })?
+                    .to_string();
+                let sec = p
+                    .client_secret
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+                (id, sec)
+            };
+            crate::mcp_oauth::save_provider_oauth_client(
+                &state.store,
+                profile_id,
+                &p.provider,
+                &cid,
+                csec.as_deref(),
+            )
+            .map_err(|e| RpcError::invalid_params(e.to_string()))?;
+            state.mcp.clear_cache().await;
+            Ok(json!({
+                "ok": true,
+                "providers": crate::mcp_oauth::list_provider_oauth_clients(&state.store, profile_id),
+            }))
+        }
+        methods::MCP_OAUTH_PROVIDER_DELETE => {
+            let p: McpOAuthProviderDeleteParams = parse_params(params)?;
+            let profile_id = resolve_scoped_profile_id(identity, None)?;
+            let deleted = crate::mcp_oauth::delete_provider_oauth_client(
+                &state.store,
+                profile_id,
+                &p.provider,
+            )
+            .map_err(map_store_err)?;
+            state.mcp.clear_cache().await;
+            Ok(json!({
+                "ok": true,
+                "deleted": deleted,
+                "providers": crate::mcp_oauth::list_provider_oauth_clients(&state.store, profile_id),
+            }))
         }
         methods::MCP_OAUTH_COMPLETE => {
             let p: McpOAuthCompleteParams = parse_params(params)?;

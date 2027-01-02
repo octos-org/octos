@@ -787,6 +787,11 @@ async fn handle_feishu_webhook(
         return Ok(Json(json!({ "ok": true, "ignored": "disabled" })).into_response());
     }
 
+    if let Some(action) = feishu::parse_feishu_card_action(&payload) {
+        let card_resp = crate::approval::handle_feishu_card_action(&state, &cfg.id, action).await;
+        return Ok(Json(card_resp).into_response());
+    }
+
     if let Some(msg) = feishu::parse_feishu_event(&payload) {
         spawn_inbound(state, cfg.id, msg);
     }
@@ -940,10 +945,16 @@ async fn handle_telegram_webhook(
     let payload: Value = serde_json::from_slice(&raw_body)
         .map_err(|_| ImApiError::bad_request("invalid Telegram JSON body"))?;
 
-    if cfg.enabled
-        && let Some(msg) = telegram::parse_telegram_update(&payload)
-    {
-        spawn_inbound(state, cfg.id, msg);
+    if cfg.enabled {
+        if let Some(cb) = telegram::parse_telegram_callback_query(&payload) {
+            let st = state.clone();
+            let cid = cfg.id.clone();
+            tokio::spawn(async move {
+                crate::approval::handle_telegram_callback(&st, &cid, cb).await;
+            });
+        } else if let Some(msg) = telegram::parse_telegram_update(&payload) {
+            spawn_inbound(state, cfg.id, msg);
+        }
     }
 
     Ok(Json(json!({ "ok": true })).into_response())
