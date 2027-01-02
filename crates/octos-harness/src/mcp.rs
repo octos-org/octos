@@ -577,32 +577,52 @@ impl McpManager {
         names
     }
 
-    /// Invoke a connected MCP tool directly and parse its first text payload as JSON.
+    /// Invoke a connected MCP tool directly and parse its JSON payload without
+    /// applying the 24 KiB LLM display truncation limit.
     pub async fn call_json(
         &self,
         local_name: &str,
         arguments: serde_json::Value,
     ) -> Result<serde_json::Value> {
-        let call = ToolCall {
-            id: "internal".into(),
-            name: local_name.into(),
-            arguments,
-            signature: None,
-            invalid_arguments: false,
-        };
-        let out = self.call(&call).await?;
-        let text = out
-            .content
-            .iter()
-            .find_map(|b| match b {
-                Block::Text { text } => Some(text.as_str()),
-                _ => None,
-            })
-            .unwrap_or("");
-        if out.is_error {
+        const MAX_JSON_BYTES: usize = 1024 * 1024;
+        let tool = self
+            .tools
+            .get(local_name)
+            .ok_or_else(|| eyre!("unknown MCP tool: {local_name}"))?;
+        let args = arguments
+            .as_object()
+            .cloned()
+            .ok_or_else(|| eyre!("MCP arguments must be an object"))?;
+        let result = tokio::time::timeout(
+            mcp_call_timeout(),
+            tool.client.call_tool(
+                CallToolRequestParams::new(tool.remote_name.clone()).with_arguments(args),
+            ),
+        )
+        .await??;
+        let is_error = result.is_error.unwrap_or(false);
+        if !is_error && let Some(structured) = result.structured_content {
+            return Ok(structured);
+        }
+        let mut text = String::new();
+        for item in &result.content {
+            if let Some(value) = item.as_text() {
+                if text.len() + value.text.len() > MAX_JSON_BYTES {
+                    bail!("MCP JSON payload from {local_name} exceeded {MAX_JSON_BYTES} bytes");
+                }
+                if !text.is_empty() {
+                    text.push('\n');
+                }
+                text.push_str(&value.text);
+            }
+        }
+        if is_error {
             bail!("{text}");
         }
-        serde_json::from_str(text).map_err(|e| eyre!("invalid JSON from {local_name}: {e}: {text}"))
+        serde_json::from_str(&text).map_err(|e| {
+            let preview: String = text.chars().take(240).collect();
+            eyre!("invalid JSON from {local_name}: {e}: {preview}")
+        })
     }
 
     pub(crate) async fn call(&self, call: &ToolCall) -> Result<Output> {

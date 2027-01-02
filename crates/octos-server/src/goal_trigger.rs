@@ -376,24 +376,47 @@ pub(crate) async fn evaluate_poll_trigger(
             let lead = i64::from((*lead_mins).clamp(1, 24 * 60));
             let window_start = now - Duration::minutes(2);
             let window_end = now + Duration::minutes(lead);
-            let mut args = json!({
-                "calendarId": calendar_id.as_deref().unwrap_or("primary"),
-                "timeMin": window_start.to_rfc3339(),
-                "timeMax": window_end.to_rfc3339(),
-                "singleEvents": true,
-                "orderBy": "startTime",
-            });
-            // Match snake_case calendar tools if their schema expects `time_min` instead of `timeMin`.
-            if let Some(spec) = mgr.specs().into_iter().find(|s| s.name == local_tool)
-                && spec.parameters.pointer("/properties/time_min").is_some()
+            let tool_spec = mgr.specs().into_iter().find(|s| s.name == local_tool);
+            let args = if tool_spec
+                .as_ref()
+                .is_some_and(|s| s.parameters.pointer("/properties/startTime").is_some())
             {
-                args = json!({
+                // Official Google Calendar MCP (`startTime` / `endTime` + `timeZone`, no `singleEvents`).
+                let mut obj = serde_json::Map::new();
+                if let Some(cal) = calendar_id.as_deref().filter(|s| !s.trim().is_empty()) {
+                    obj.insert("calendarId".into(), json!(cal));
+                }
+                obj.insert(
+                    "startTime".into(),
+                    json!(window_start.format("%Y-%m-%dT%H:%M:%S").to_string()),
+                );
+                obj.insert(
+                    "endTime".into(),
+                    json!(window_end.format("%Y-%m-%dT%H:%M:%S").to_string()),
+                );
+                obj.insert("timeZone".into(), json!("UTC"));
+                obj.insert("orderBy".into(), json!("startTime"));
+                obj.insert("pageSize".into(), json!(20));
+                Value::Object(obj)
+            } else if tool_spec
+                .as_ref()
+                .is_some_and(|s| s.parameters.pointer("/properties/time_min").is_some())
+            {
+                json!({
                     "calendar_id": calendar_id.as_deref().unwrap_or("primary"),
                     "time_min": window_start.to_rfc3339(),
                     "time_max": window_end.to_rfc3339(),
                     "single_events": true,
-                });
-            }
+                })
+            } else {
+                json!({
+                    "calendarId": calendar_id.as_deref().unwrap_or("primary"),
+                    "timeMin": window_start.to_rfc3339(),
+                    "timeMax": window_end.to_rfc3339(),
+                    "singleEvents": true,
+                    "orderBy": "startTime",
+                })
+            };
             let payload = mgr.call_json(&local_tool, args).await?;
             let items = extract_items(&payload, None);
             let mut upcoming = Vec::new();
