@@ -289,6 +289,9 @@ pub struct Session {
     /// forked child session so `OaspProvider::reuse` hits the forked KV cache even
     /// while execution remains strictly confined to the child's allowed tools.
     pub(crate) fork_kv_prefix: Option<(String, Vec<ToolSpec>)>,
+    /// Append-only list of dynamically activated MCP tool names (via `tool_search`)
+    /// so subsequent steps and turns retain loaded schemas without prompt-cache churn.
+    pub(crate) active_mcp_tools: Arc<Mutex<Vec<String>>>,
 }
 
 /// A context a provider keeps for a session. The provider is told to drop
@@ -359,6 +362,7 @@ impl Session {
             codemode_store: Arc::new(crate::codemode::CodeModeStore::default()),
             plan: Arc::new(Mutex::new(Vec::new())),
             fork_kv_prefix: None,
+            active_mcp_tools: Arc::new(Mutex::new(Vec::new())),
         })
     }
 
@@ -462,6 +466,12 @@ impl Session {
                 self.plan.lock().unwrap_or_else(|e| e.into_inner()).clone(),
             )),
             fork_kv_prefix: self.fork_kv_prefix.clone(),
+            active_mcp_tools: Arc::new(Mutex::new(
+                self.active_mcp_tools
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone(),
+            )),
         })
     }
 
@@ -477,6 +487,7 @@ impl Session {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .scan_history(&history);
+        seed_active_mcp_from_history(&self.active_mcp_tools, &history);
         self.history = history;
         self
     }
@@ -489,6 +500,7 @@ impl Session {
         let mut tracker = self.file_tracker.lock().unwrap_or_else(|e| e.into_inner());
         *tracker = crate::context_aging::FileTracker::default();
         tracker.scan_history(&history);
+        seed_active_mcp_from_history(&self.active_mcp_tools, &history);
         self.history = history;
     }
 
@@ -774,6 +786,7 @@ impl Agent {
             codemode_store,
             plan,
             fork_kv_prefix,
+            active_mcp_tools,
             ..
         } = session;
         let active_provider = provider_override.unwrap_or_else(|| self.provider.clone());
@@ -794,6 +807,22 @@ impl Agent {
                     session_instructions.push_str("\n\n");
                 }
                 session_instructions.push_str(&append);
+            }
+        }
+        // Defer full MCP JSON schemas when > MCP_DEFER_THRESHOLD tools are connected
+        // without an explicit narrow allowlist, keeping Turn-1 prompt tokens small.
+        let mcp_deferred = active_tools.is_none()
+            && !crate::codemode::tool_disabled(&self.config.disabled_tools, "tool_search")
+            && active_mcp.eligible_count(active_tools, &self.config.disabled_tools)
+                > MCP_DEFER_THRESHOLD;
+        if mcp_deferred {
+            let catalog =
+                active_mcp.catalog_summary(active_tools, &self.config.disabled_tools);
+            if !catalog.is_empty() {
+                if !session_instructions.is_empty() {
+                    session_instructions.push_str("\n\n");
+                }
+                session_instructions.push_str(&catalog);
             }
         }
         let mut system = compose_system_prompt(
@@ -942,6 +971,8 @@ impl Agent {
             mcp: active_mcp,
             workspace,
             allowed: active_tools,
+            deferred: mcp_deferred,
+            active: active_mcp_tools.clone(),
         };
         let ext_tools = crate::extensions::ExtensionTools {
             extensions: &self.extensions,
@@ -1175,6 +1206,7 @@ impl Tools for Builtin<'_> {
                     | "goal_list"
                     | "goal_update"
                     | "goal_delete"
+                    | "tool_search"
             )
     }
 
@@ -1222,36 +1254,190 @@ impl Tools for Builtin<'_> {
     }
 }
 
+/// When more than this many MCP tools are connected (and no narrow allowlist is set),
+/// switch MCP schemas to deferred on-demand loading via `tool_search`.
+const MCP_DEFER_THRESHOLD: usize = 10;
+
+fn seed_active_mcp_from_history(active: &Arc<Mutex<Vec<String>>>, history: &[Message]) {
+    let mut list = active.lock().unwrap_or_else(|e| e.into_inner());
+    for msg in history {
+        for block in &msg.blocks {
+            if let octos_llm::Block::ToolCall(call) = block
+                && call.name.starts_with("mcp__")
+                && !list.iter().any(|existing| existing == &call.name)
+            {
+                list.push(call.name.clone());
+            }
+        }
+    }
+}
+
+fn tool_search_spec() -> ToolSpec {
+    ToolSpec {
+        name: "tool_search".into(),
+        description: "Search connected MCP tools and load their full parameter schemas into \
+             this session so you can call them on the next step. Pass `query` (keywords like \
+             \"gmail send\" or \"calendar events\"), `server` (connector name like \
+             \"google-calendar-mcp\"), and/or exact `names`."
+            .into(),
+        parameters: serde_json::json!({
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "Search keywords matching server name, tool name, or description."
+                },
+                "server": {
+                    "type": "string",
+                    "description": "Optional MCP server/connector name filter."
+                },
+                "names": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Optional exact MCP tool names (`mcp__server__tool` or `remote_name`)."
+                },
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 25,
+                    "description": "Maximum tools to load (default 10, max 25)."
+                }
+            }
+        }),
+    }
+}
+
 /// Connected MCP tools filtered by `AgentConfig::tools` when an allowlist is set.
+/// In deferred mode (`deferred == true`), exposes `tool_search`, core `web_search`/`web_fetch`,
+/// and any MCP tools activated in `active` during this session.
 struct McpTools<'a> {
     disabled: &'a [String],
     mcp: &'a McpManager,
     workspace: &'a Workspace,
     allowed: Option<&'a [String]>,
+    deferred: bool,
+    active: Arc<Mutex<Vec<String>>>,
 }
 
 #[async_trait]
 impl Tools for McpTools<'_> {
     fn specs(&self) -> Vec<ToolSpec> {
-        let mut specs = self.mcp.specs();
-        specs.retain(|spec| !crate::codemode::tool_disabled(self.disabled, &spec.name));
-        if let Some(allowed) = self.allowed {
-            specs.retain(|spec| allowed.contains(&spec.name));
+        if !self.deferred {
+            let mut specs = self.mcp.specs();
+            specs.retain(|spec| !crate::codemode::tool_disabled(self.disabled, &spec.name));
+            if let Some(allowed) = self.allowed {
+                specs.retain(|spec| allowed.contains(&spec.name));
+            }
+            return specs;
+        }
+        let mut specs = vec![tool_search_spec()];
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for web in self.mcp.eager_web_specs(self.allowed, self.disabled) {
+            if seen.insert(web.name.clone()) {
+                specs.push(web);
+            }
+        }
+        let active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        for name in active.iter() {
+            if !seen.contains(name)
+                && let Some(spec) = self.mcp.eligible_spec(name, self.allowed, self.disabled)
+            {
+                seen.insert(spec.name.clone());
+                specs.push(spec);
+            }
         }
         specs
     }
 
+    fn accepts(&self, name: &str) -> bool {
+        if self.deferred && name == "tool_search" {
+            return true;
+        }
+        self.mcp.has_eligible_tool(name, self.allowed, self.disabled)
+    }
+
     fn read_only(&self, call: &ToolCall) -> bool {
+        if call.name == "tool_search" {
+            return true;
+        }
         self.mcp.is_read_only(&call.name)
     }
 
     async fn run(&self, call: &ToolCall, cancel: &CancellationToken) -> Output {
+        if call.name == "tool_search" {
+            let query = call.arguments.get("query").and_then(Value::as_str);
+            let server = call.arguments.get("server").and_then(Value::as_str);
+            let names: Vec<String> = call
+                .arguments
+                .get("names")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(ToOwned::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let limit = call
+                .arguments
+                .get("limit")
+                .and_then(Value::as_u64)
+                .map(|v| v as usize)
+                .unwrap_or(10);
+            let matched = self.mcp.search(
+                query,
+                server,
+                &names,
+                limit,
+                self.allowed,
+                self.disabled,
+            );
+            if matched.is_empty() {
+                return Output::ok(
+                    "No matching MCP tools found. Try broader keywords or specify `server` from `<mcp-tools>`.",
+                );
+            }
+            {
+                let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+                for spec in &matched {
+                    if !active.iter().any(|existing| existing == &spec.name) {
+                        active.push(spec.name.clone());
+                    }
+                }
+            }
+            let mut lines = vec![format!(
+                "Loaded {} MCP tool schema(s). They are now active and callable directly:",
+                matched.len()
+            )];
+            for spec in matched {
+                let first_line = spec
+                    .description
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .trim();
+                let short_desc: String = first_line.chars().take(160).collect();
+                if short_desc.is_empty() {
+                    lines.push(format!("- `{}`", spec.name));
+                } else {
+                    lines.push(format!("- `{}`: {short_desc}", spec.name));
+                }
+            }
+            return Output::ok(lines.join("\n"));
+        }
+
         if crate::codemode::tool_disabled(self.disabled, &call.name)
             || self
                 .allowed
                 .is_some_and(|allowed| !allowed.contains(&call.name))
         {
             return Output::error("tool is unavailable");
+        }
+        if self.deferred {
+            let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+            if !active.iter().any(|existing| existing == &call.name) {
+                active.push(call.name.clone());
+            }
         }
         let out = self.mcp.run(call, cancel).await;
         tools::spill::apply_spill_to_output(self.workspace, &call.name, out)

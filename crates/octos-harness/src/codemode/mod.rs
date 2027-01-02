@@ -69,11 +69,28 @@ fn format_tool_usage(name: &str) -> String {
 }
 
 pub(crate) fn run_code_spec(available_tools: &[String]) -> ToolSpec {
-    let list = available_tools
-        .iter()
-        .map(|name| format_tool_usage(name))
-        .collect::<Vec<_>>()
-        .join(", ");
+    const MAX_LISTED_MCP: usize = 6;
+    let mut listed: Vec<String> = Vec::new();
+    let mut extra_mcp = 0usize;
+    let mut mcp_listed = 0usize;
+    for name in available_tools {
+        if name.starts_with("mcp__") {
+            if mcp_listed < MAX_LISTED_MCP {
+                listed.push(format_tool_usage(name));
+                mcp_listed += 1;
+            } else {
+                extra_mcp += 1;
+            }
+        } else {
+            listed.push(format_tool_usage(name));
+        }
+    }
+    if extra_mcp > 0 {
+        listed.push(format!(
+            "plus {extra_mcp} read-only MCP tools via `tools.call(name, args)`"
+        ));
+    }
+    let list = listed.join(", ");
     ToolSpec {
         name: "run_code".into(),
         description: format!(

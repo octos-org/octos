@@ -73,6 +73,7 @@ const RESERVED_TOOL_NAMES: &[&str] = &[
     "goal_list",
     "goal_update",
     "goal_delete",
+    "tool_search",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

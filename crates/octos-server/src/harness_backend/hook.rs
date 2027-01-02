@@ -133,8 +133,14 @@ pub(super) async fn connect_mcp_connectors(
     events: &mpsc::UnboundedSender<TurnEvent>,
     allow_private_mcp_urls: bool,
 ) -> McpManager {
-    let mut manager = McpManager::default();
-    for conn in connectors.iter().filter(|c| c.enabled) {
+    let enabled: Vec<&McpConnectorConfig> = connectors.iter().filter(|c| c.enabled).collect();
+    if enabled.is_empty() {
+        return McpManager::default();
+    }
+    // Connect all enabled MCP servers concurrently so multi-connector startup latency
+    // is max(server) rather than sum(servers), then merge deterministically.
+    let futs = enabled.into_iter().map(|conn| {
+        let name = conn.name.clone();
         let cfg = match &conn.transport {
             McpTransport::Stdio { command, args, env } => McpConfig::Stdio {
                 command: command.clone(),
@@ -148,13 +154,26 @@ pub(super) async fn connect_mcp_connectors(
                 headers: headers.clone(),
             },
         };
-        if let Err(err) = manager
-            .connect_with_policy(&conn.name, cfg, allow_private_mcp_urls)
-            .await
-        {
-            let _ = events.send(TurnEvent::Warning {
-                message: format!("MCP connector `{}` failed to connect: {err}", conn.name),
-            });
+        async move {
+            let mut single = McpManager::default();
+            match single
+                .connect_with_policy(&name, cfg, allow_private_mcp_urls)
+                .await
+            {
+                Ok(_) => Ok(single),
+                Err(err) => Err((name, err)),
+            }
+        }
+    });
+    let mut manager = McpManager::default();
+    for outcome in futures::future::join_all(futs).await {
+        match outcome {
+            Ok(single) => manager.merge(single),
+            Err((name, err)) => {
+                let _ = events.send(TurnEvent::Warning {
+                    message: format!("MCP connector `{name}` failed to connect: {err}"),
+                });
+            }
         }
     }
     manager

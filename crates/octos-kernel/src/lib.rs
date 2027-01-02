@@ -30,6 +30,13 @@ pub struct Output {
 }
 
 impl Output {
+    pub fn ok(text: impl Into<String>) -> Self {
+        Self {
+            content: vec![Block::Text { text: text.into() }],
+            is_error: false,
+        }
+    }
+
     pub fn error(text: impl Into<String>) -> Self {
         Self {
             content: vec![Block::Text { text: text.into() }],
@@ -503,28 +510,11 @@ impl Agent<'_> {
             role: Role::User,
             blocks,
         });
-        let mut table: Vec<(ToolSpec, &dyn Tools)> = Vec::new();
-        for tools in &self.tools {
-            table.extend(tools.specs().into_iter().map(|spec| (spec, *tools)));
-        }
-        let specs: Vec<ToolSpec> = self
-            .request_tools
-            .clone()
-            .unwrap_or_else(|| table.iter().map(|(spec, _)| spec.clone()).collect());
-        let default_owner = |call: &ToolCall| {
-            let found = table.iter().find(|(spec, _)| spec.name == call.name);
-            let named = found.map(|(_, tools)| *tools);
-            named.or_else(|| {
-                self.tools
-                    .iter()
-                    .copied()
-                    .find(|tools| tools.accepts(&call.name))
-            })
-        };
         let mut options = self.options.clone();
         let mut tools_run = 0;
         let mut iteration = 0;
         let mut pending_nudge: Option<String> = None;
+        let mut last_specs: Vec<ToolSpec> = self.request_tools.clone().unwrap_or_default();
         let input = self.hooks.iter().find_map(|hook| hook.pending_input());
         'session: loop {
             let exhausted_reason: &'static str = 'turn: loop {
@@ -603,6 +593,28 @@ impl Agent<'_> {
                     req_messages.push(Message::text(Role::User, instructions));
                 }
                 let reply_only = reply_instructions.is_some();
+                // Rebuild tool declarations each iteration so tools activated dynamically
+                // (e.g. via MCP `tool_search`) become callable on the next step of the
+                // same turn. `self.request_tools` pins declarations for OASP `ctx.fork`.
+                let mut table: Vec<(ToolSpec, &dyn Tools)> = Vec::new();
+                for tools in &self.tools {
+                    table.extend(tools.specs().into_iter().map(|spec| (spec, *tools)));
+                }
+                let specs: Vec<ToolSpec> = self
+                    .request_tools
+                    .clone()
+                    .unwrap_or_else(|| table.iter().map(|(spec, _)| spec.clone()).collect());
+                last_specs = specs.clone();
+                let default_owner = |call: &ToolCall| {
+                    let found = table.iter().find(|(spec, _)| spec.name == call.name);
+                    let named = found.map(|(_, tools)| *tools);
+                    named.or_else(|| {
+                        self.tools
+                            .iter()
+                            .copied()
+                            .find(|tools| tools.accepts(&call.name))
+                    })
+                };
                 let owner = |call: &ToolCall| {
                     if reply_only {
                         None
@@ -1005,7 +1017,7 @@ impl Agent<'_> {
                     .final_grounded_wrap_up(
                         history,
                         &mut options,
-                        &specs,
+                        &last_specs,
                         reason,
                         iteration,
                         input,
