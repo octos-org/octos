@@ -438,6 +438,35 @@ pub async fn dispatch_inbound_message(
     // before group-mention gating so passive watchers work without replying in-channel.
     crate::goal_trigger::dispatch_im_event_triggers(state, &cfg, &msg);
 
+    // Deadlock-free text-reply approval fallback: intercept short approval words
+    // ("批准"/"拒绝"/"本会话允许"/"approve"/"deny") BEFORE acquiring `session_lock`
+    // so an in-flight turn parked on an approval card wakes immediately.
+    if let Some(decision) = crate::approval::parse_approval_text_reply(&msg.text)
+        && let Ok(Some(pending)) = state.store.find_pending_approval_for_chat(
+            &cfg.id,
+            &msg.chat_id,
+            msg.reply_to_message_id.as_deref(),
+        )
+    {
+        let outcome = crate::approval::resolve_approval(
+            state,
+            &pending.session_id,
+            &pending.request_id,
+            decision,
+            None,
+            &format!("{}:{}", cfg.provider.as_str(), msg.sender_id),
+            true,
+        )
+        .await;
+        if let crate::approval::ResolveApprovalOutcome::Resolved { .. } = outcome {
+            if send_outbound && pending.im_message_id.is_none() {
+                let ack = crate::approval::decision_badge_label(decision);
+                let _ = deliver_proactive_message(state, &cfg.id, Some(&msg.chat_id), ack, &[]).await;
+            }
+            return Ok(None);
+        }
+    }
+
     if msg.is_group && cfg.require_mention_in_groups && !msg.mentioned_bot {
         return Ok(None);
     }
@@ -742,6 +771,13 @@ async fn execute_im_turn(
         .resolve_connectors_with_oauth(&state.store, raw_mcp_connectors, allow_private)
         .await;
 
+    let approval_scopes = state
+        .store
+        .list_approval_scopes(session_id)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|s| s.scope)
+        .collect();
     let (ev_tx, mut ev_rx) = mpsc::channel::<TurnEvent>(128);
     let req = TurnRequest {
         session_id: session_id.to_string(),
@@ -753,8 +789,8 @@ async fn execute_im_turn(
         actor_is_admin: owner_is_admin,
         history,
         permission_profile: cfg.permission_profile,
-        approval_scopes: Vec::new(),
-        allow_saved_approval_scopes: false,
+        approval_scopes,
+        allow_saved_approval_scopes: true,
         allow_user_questions: false,
         allow_web_tools: true,
         allow_goal_tools: true,
@@ -776,6 +812,12 @@ async fn execute_im_turn(
     let mut attached: Vec<(String, String, Option<String>)> = Vec::new();
     let mut final_text: Option<String> = None;
     let mut final_err: Option<String> = None;
+    let mut waiting_approval: Option<(String, tokio::time::Instant)> = None;
+    let im_approval_timeout_secs: u64 = std::env::var("OCTOS_IM_APPROVAL_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&v| v >= 15)
+        .unwrap_or(crate::approval::DEFAULT_IM_APPROVAL_TTL_SECS as u64);
 
     loop {
         let ev = tokio::select! {
@@ -783,6 +825,26 @@ async fn execute_im_turn(
             _ = slot_handle.cancelled(), if !forwarded_cancel => {
                 forwarded_cancel = true;
                 backend_handle.cancel();
+                continue;
+            }
+            _ = async {
+                match waiting_approval {
+                    Some((_, deadline)) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                if let Some((req_id, _)) = waiting_approval.take() {
+                    let _ = crate::approval::resolve_approval(
+                        state,
+                        session_id,
+                        &req_id,
+                        ApprovalDecision::Deny,
+                        None,
+                        "timeout",
+                        true,
+                    )
+                    .await;
+                }
                 continue;
             }
         };
@@ -854,10 +916,30 @@ async fn execute_im_turn(
                 );
             }
             TurnEvent::ApprovalRequested(req) => {
-                let _ = state
-                    .backend
-                    .respond_approval(session_id, &req.request_id, ApprovalDecision::Deny)
-                    .await;
+                let req_id = req.request_id.clone();
+                crate::approval::dispatch_im_approval(
+                    state,
+                    &req,
+                    None,
+                    None,
+                    &cfg.owner_user_id,
+                    Some((&cfg.id, &msg.chat_id)),
+                    im_approval_timeout_secs as i64,
+                )
+                .await;
+                waiting_approval = Some((
+                    req_id,
+                    tokio::time::Instant::now() + Duration::from_secs(im_approval_timeout_secs),
+                ));
+            }
+            TurnEvent::ApprovalDecided { request_id, .. }
+            | TurnEvent::ApprovalCancelled { request_id, .. } => {
+                if waiting_approval
+                    .as_ref()
+                    .is_some_and(|(id, _)| id == &request_id)
+                {
+                    waiting_approval = None;
+                }
             }
             TurnEvent::Completed {
                 content,

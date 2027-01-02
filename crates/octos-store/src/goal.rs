@@ -247,6 +247,7 @@ fn row_to_goal(row: &rusqlite::Row<'_>) -> rusqlite::Result<GoalRecord> {
         last_run_at: last_run_ms.map(ms_to_utc),
         last_delivery_status: row.get(19)?,
         last_delivery_error: row.get(20)?,
+        pending_approval: None,
         created_at: ms_to_utc(row.get(13)?),
         updated_at: ms_to_utc(row.get(14)?),
     })
@@ -394,6 +395,7 @@ impl Store {
             last_run_at: None,
             last_delivery_status: None,
             last_delivery_error: None,
+            pending_approval: None,
             created_at: ms_to_utc(now),
             updated_at: ms_to_utc(now),
         })
@@ -401,10 +403,25 @@ impl Store {
 
     pub fn get_goal(&self, goal_id: &str) -> Result<Option<GoalRecord>> {
         let sql = format!("SELECT {COLS} FROM goals WHERE id = ?1");
-        Ok(self
+        let mut goal = self
             .read_conn()
             .query_row(&sql, params![goal_id], row_to_goal)
-            .optional()?)
+            .optional()?;
+        if let Some(ref mut g) = goal
+            && g.status == GoalStatus::WaitingApproval
+        {
+            g.pending_approval = self.get_pending_approval_for_goal(&g.id)?;
+        }
+        Ok(goal)
+    }
+
+    pub fn set_goal_status(&self, goal_id: &str, status: GoalStatus) -> Result<Option<GoalRecord>> {
+        let now = now_ms();
+        self.lock_conn().execute(
+            "UPDATE goals SET status = ?1, updated_at_ms = ?2 WHERE id = ?3",
+            params![status.as_str(), now, goal_id],
+        )?;
+        self.get_goal(goal_id)
     }
 
     /// Return `true` if any goal (regardless of `profile_id`) is bound to `session_id`.
@@ -444,8 +461,15 @@ impl Store {
         let conn = self.read_conn();
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map(rusqlite::params_from_iter(vals.iter()), row_to_goal)?;
-        rows.collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(Into::into)
+        let mut goals: Vec<GoalRecord> = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(stmt);
+        drop(conn);
+        for g in &mut goals {
+            if g.status == GoalStatus::WaitingApproval {
+                g.pending_approval = self.get_pending_approval_for_goal(&g.id)?;
+            }
+        }
+        Ok(goals)
     }
 
     /// Return active goals with remaining turns that are due by `interval_secs`,

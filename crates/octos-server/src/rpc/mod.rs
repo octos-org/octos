@@ -611,6 +611,27 @@ pub async fn dispatch_with_connection_and_origin(
         methods::APPROVAL_RESPOND => {
             let p: ApprovalRespondParams = parse_params(params)?;
             let _ = load_session_for_write(state, identity, &p.session_id)?;
+            // If this approval was persisted by IM / Goal approval coordinator, resolve via the
+            // canonical path so slow-path WaitingApproval Goals resume and IM cards update too.
+            match crate::approval::resolve_approval(
+                state,
+                &p.session_id,
+                &p.request_id,
+                p.decision,
+                p.scope.as_deref(),
+                &format!("web:{}", identity.user.id),
+                true,
+            )
+            .await
+            {
+                crate::approval::ResolveApprovalOutcome::Resolved { .. } => {
+                    return Ok(json!({ "ok": true }));
+                }
+                crate::approval::ResolveApprovalOutcome::AlreadyResolved => {
+                    return Ok(json!({ "ok": true, "already_resolved": true }));
+                }
+                crate::approval::ResolveApprovalOutcome::NotFound => {}
+            }
             let pending_tool_name = state
                 .hub
                 .pending_approval_tool(&p.session_id, &p.request_id)

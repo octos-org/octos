@@ -6,6 +6,7 @@
 //! - Profiles, LLM routes, and external MCP connector configs (`config`)
 //! - Minimal team workspaces, invitations, and per-workspace seat grants (`team`)
 
+pub mod approval;
 pub mod auth;
 pub mod board;
 pub mod config;
@@ -32,6 +33,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
+pub use approval::PendingApprovalRow;
 pub use auth::AuthSessionRecord;
 pub use config::LlmRouteSecret;
 pub use crypto::MasterKey;
@@ -301,6 +303,32 @@ fn run_migrations(conn: &Connection) -> Result<()> {
             PRIMARY KEY (session_id, scope),
             FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
         );
+
+        CREATE TABLE IF NOT EXISTS pending_approvals (
+            request_id TEXT PRIMARY KEY,
+            session_id TEXT NOT NULL,
+            turn_id TEXT NOT NULL,
+            goal_id TEXT,
+            owner_user_id TEXT NOT NULL,
+            tool_name TEXT NOT NULL,
+            summary TEXT NOT NULL,
+            input_json TEXT NOT NULL,
+            suggested_scope TEXT,
+            im_channel_id TEXT,
+            im_chat_id TEXT,
+            im_message_id TEXT,
+            status TEXT NOT NULL DEFAULT 'pending',
+            decision TEXT,
+            decided_scope TEXT,
+            decided_by TEXT,
+            created_at_ms INTEGER NOT NULL,
+            expires_at_ms INTEGER NOT NULL,
+            decided_at_ms INTEGER
+        );
+        CREATE INDEX IF NOT EXISTS idx_pending_approvals_im_chat
+            ON pending_approvals(im_channel_id, im_chat_id, status, created_at_ms DESC);
+        CREATE INDEX IF NOT EXISTS idx_pending_approvals_goal
+            ON pending_approvals(goal_id, status);
 
         CREATE TABLE IF NOT EXISTS team_state (
             singleton INTEGER PRIMARY KEY CHECK (singleton = 1),

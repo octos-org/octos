@@ -1239,6 +1239,7 @@ pub struct SessionSearchResult {
 pub enum GoalStatus {
     Active,
     Paused,
+    WaitingApproval,
     Completed,
     Failed,
     Cancelled,
@@ -1249,6 +1250,7 @@ impl GoalStatus {
         match self {
             Self::Active => "active",
             Self::Paused => "paused",
+            Self::WaitingApproval => "waiting_approval",
             Self::Completed => "completed",
             Self::Failed => "failed",
             Self::Cancelled => "cancelled",
@@ -1259,6 +1261,7 @@ impl GoalStatus {
         match raw.trim().to_ascii_lowercase().as_str() {
             "active" => Some(Self::Active),
             "paused" => Some(Self::Paused),
+            "waiting_approval" => Some(Self::WaitingApproval),
             "completed" => Some(Self::Completed),
             "failed" => Some(Self::Failed),
             "cancelled" | "canceled" => Some(Self::Cancelled),
@@ -1367,6 +1370,8 @@ pub struct GoalRecord {
     pub last_delivery_status: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_delivery_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_approval: Option<PendingApproval>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }

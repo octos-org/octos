@@ -1,6 +1,7 @@
 //! Thin Axum HTTP + OUP WebSocket server with minimal multi-user auth and pluggable `TurnBackend`.
 
 pub mod admin;
+pub mod approval;
 pub mod auth;
 pub mod backend;
 pub mod board_bridge;

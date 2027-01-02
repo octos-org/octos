@@ -24,6 +24,33 @@ use super::store::ImChannelConfig;
 const TELEGRAM_POLL_TIMEOUT_SECS: u64 = 25;
 const MAX_RETRY_AFTER_SECS: u64 = 10;
 
+#[derive(Debug, Clone)]
+pub struct TelegramCallbackAction {
+    pub callback_query_id: String,
+    pub sender_id: String,
+    pub chat_id: String,
+    pub message_id: Option<i64>,
+    pub data: String,
+}
+
+/// Parse an inbound Telegram `callback_query` (inline keyboard button tap).
+pub fn parse_telegram_callback_query(upd: &Value) -> Option<TelegramCallbackAction> {
+    let cq = upd.get("callback_query")?;
+    let callback_query_id = cq.get("id")?.as_str()?.to_string();
+    let data = cq.get("data")?.as_str()?.to_string();
+    let sender_id = cq.pointer("/from/id")?.as_i64()?.to_string();
+    let msg = cq.get("message")?;
+    let chat_id = msg.pointer("/chat/id")?.as_i64()?.to_string();
+    let message_id = msg.get("message_id").and_then(Value::as_i64);
+    Some(TelegramCallbackAction {
+        callback_query_id,
+        sender_id,
+        chat_id,
+        message_id,
+        data,
+    })
+}
+
 pub fn telegram_api_base(cfg: &ImChannelConfig) -> String {
     cfg.credentials
         .api_base_url
@@ -351,6 +378,14 @@ pub async fn run_telegram_poller(
                             && uid >= offset
                         {
                             offset = uid + 1;
+                        }
+                        if let Some(cb) = parse_telegram_callback_query(upd) {
+                            let st = state.clone();
+                            let cid = channel_id.clone();
+                            tokio::spawn(async move {
+                                crate::approval::handle_telegram_callback(&st, &cid, cb).await;
+                            });
+                            continue;
                         }
                         if let Some(msg) = parse_telegram_update(upd) {
                             let st = state.clone();
@@ -929,6 +964,136 @@ async fn send_telegram_text_chunk(
 
     let err_code = val.get("error_code").and_then(Value::as_i64);
     bail!("Telegram sendMessage failed (HTTP {status}, error_code={err_code:?})");
+}
+
+fn format_telegram_approval_html(
+    approval: &octos_ui_protocol::PendingApproval,
+    goal_title: Option<&str>,
+    resolved_badge: Option<&str>,
+) -> String {
+    let esc = |s: &str| {
+        s.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+    };
+    let title = match goal_title {
+        Some(t) => format!("🔐 <b>后台任务「{}」请求审批</b>", esc(t)),
+        None => "🔐 <b>Octos 请求操作审批</b>".to_string(),
+    };
+    let preview = crate::approval::format_approval_preview(approval);
+    let mut text = format!(
+        "{title}\n\n<b>工具</b>：<code>{}</code>\n<b>说明</b>：{}\n<b>参数</b>：\n<pre>{}</pre>",
+        esc(&approval.tool_name),
+        esc(&approval.summary),
+        esc(&preview),
+    );
+    if let Some(badge) = resolved_badge {
+        text.push_str(&format!("\n\n<b>状态</b>：{}", esc(badge)));
+    }
+    text
+}
+
+/// Send an interactive Telegram approval card with inline Approve / Allow Session / Deny buttons.
+/// Returns the created Telegram `message_id` for later in-place editing.
+pub async fn send_telegram_approval_card(
+    cfg: &ImChannelConfig,
+    chat_id: &str,
+    approval: &octos_ui_protocol::PendingApproval,
+    goal_title: Option<&str>,
+    allow_private: bool,
+) -> Result<Option<i64>> {
+    let token = cfg
+        .credentials
+        .bot_token
+        .as_deref()
+        .filter(|t| is_safe_telegram_token(t))
+        .ok_or_else(|| eyre!("Telegram bot_token missing or invalid"))?;
+    let raw_base = telegram_api_base(cfg);
+    let (client, base) = build_safe_im_client(&raw_base, allow_private, OUTBOUND_TIMEOUT).await?;
+    let url = format!("{base}/bot{token}/sendMessage");
+    let text = format_telegram_approval_html(approval, goal_title, None);
+    let payload = json!({
+        "chat_id": chat_id,
+        "text": text,
+        "parse_mode": "HTML",
+        "reply_markup": {
+            "inline_keyboard": [
+                [
+                    { "text": "✅ 允许一次", "callback_data": format!("ap:1:{}", approval.request_id) },
+                    { "text": "❌ 拒绝", "callback_data": format!("ap:0:{}", approval.request_id) }
+                ],
+                [
+                    { "text": "✅ 本会话允许", "callback_data": format!("ap:s:{}", approval.request_id) }
+                ]
+            ]
+        }
+    });
+    let (status, val) = post_telegram_message_once(&client, &url, &payload).await?;
+    if !status.is_success() || val.get("ok").and_then(Value::as_bool) != Some(true) {
+        let code = val.get("error_code").and_then(Value::as_i64);
+        bail!("Telegram approval card failed (HTTP {status}, error_code={code:?})");
+    }
+    Ok(val.pointer("/result/message_id").and_then(Value::as_i64))
+}
+
+pub async fn answer_telegram_callback_query(
+    cfg: &ImChannelConfig,
+    callback_query_id: &str,
+    text: &str,
+    allow_private: bool,
+) -> Result<()> {
+    let token = cfg
+        .credentials
+        .bot_token
+        .as_deref()
+        .filter(|t| is_safe_telegram_token(t))
+        .ok_or_else(|| eyre!("Telegram bot_token missing or invalid"))?;
+    let raw_base = telegram_api_base(cfg);
+    let (client, base) = build_safe_im_client(&raw_base, allow_private, OUTBOUND_TIMEOUT).await?;
+    let url = format!("{base}/bot{token}/answerCallbackQuery");
+    let _ = client
+        .post(&url)
+        .json(&json!({
+            "callback_query_id": callback_query_id,
+            "text": text,
+            "show_alert": false,
+        }))
+        .send()
+        .await;
+    Ok(())
+}
+
+pub async fn edit_telegram_approval_message(
+    cfg: &ImChannelConfig,
+    chat_id: &str,
+    message_id: i64,
+    approval: &octos_ui_protocol::PendingApproval,
+    goal_title: Option<&str>,
+    badge: &str,
+    allow_private: bool,
+) -> Result<()> {
+    let token = cfg
+        .credentials
+        .bot_token
+        .as_deref()
+        .filter(|t| is_safe_telegram_token(t))
+        .ok_or_else(|| eyre!("Telegram bot_token missing or invalid"))?;
+    let raw_base = telegram_api_base(cfg);
+    let (client, base) = build_safe_im_client(&raw_base, allow_private, OUTBOUND_TIMEOUT).await?;
+    let url = format!("{base}/bot{token}/editMessageText");
+    let text = format_telegram_approval_html(approval, goal_title, Some(badge));
+    let _ = client
+        .post(&url)
+        .json(&json!({
+            "chat_id": chat_id,
+            "message_id": message_id,
+            "text": text,
+            "parse_mode": "HTML",
+            "reply_markup": { "inline_keyboard": [] },
+        }))
+        .send()
+        .await;
+    Ok(())
 }
 
 async fn upload_telegram_file(

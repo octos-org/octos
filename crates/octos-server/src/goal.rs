@@ -119,10 +119,39 @@ impl GoalRunner {
                 if *shutdown_rx.borrow() {
                     break;
                 }
-                let Ok(due) = state
-                    .store
-                    .list_due_active_goals(Utc::now().timestamp_millis())
-                else {
+                // Sweep overdue durable pending approvals and restore waiting goals cleanly.
+                let now_ms = Utc::now().timestamp_millis();
+                if let Ok(expired_rows) = state.store.expire_overdue_pending_approvals(now_ms) {
+                    for row in expired_rows {
+                        state
+                            .hub
+                            .resolve_pending_approval(&row.session_id, &row.request_id)
+                            .await;
+                        if let Some(gid) = row.goal_id.as_deref()
+                            && let Ok(Some(g)) = state.store.get_goal(gid)
+                            && g.status == GoalStatus::WaitingApproval
+                        {
+                            let next = if is_recurring_goal(&g) {
+                                GoalStatus::Active
+                            } else {
+                                GoalStatus::Paused
+                            };
+                            if let Ok(Some(updated)) = state.store.set_goal_status(gid, next) {
+                                emit_goal_updated(&state, &updated);
+                            }
+                        }
+                        let st_card = state.clone();
+                        tokio::spawn(async move {
+                            crate::approval::update_dispatched_im_card(
+                                &st_card,
+                                &row,
+                                ApprovalDecision::Deny,
+                            )
+                            .await;
+                        });
+                    }
+                }
+                let Ok(due) = state.store.list_due_active_goals(now_ms) else {
                     continue;
                 };
                 for goal in due {
@@ -186,7 +215,7 @@ fn summarize_reply(text: &str) -> String {
     format!("{}...", &t[..end])
 }
 
-fn emit_goal_updated(state: &AppState, goal: &GoalRecord) {
+pub(crate) fn emit_goal_updated(state: &AppState, goal: &GoalRecord) {
     state.hub.emit_session_event(
         &goal.session_id,
         None,
@@ -484,7 +513,7 @@ async fn execute_goal_turn(
 
     let mut delivery_payload: Option<GoalTurnOutput> = None;
     let mut updated = match outcome {
-        Some(Ok(output)) => {
+        Some(GoalTurnOutcome::Completed(output)) => {
             let clean_text = strip_goal_complete_lines(&output.text);
             let display_text = if clean_text.is_empty() {
                 output.text.trim().to_string()
@@ -520,7 +549,26 @@ async fn execute_goal_turn(
                 .map_err(store_err)?
                 .unwrap_or(goal)
         }
-        Some(Err(err)) => {
+        Some(GoalTurnOutcome::WaitingApproval) => {
+            if let Some(ref run) = run_record {
+                let _ = state.store.finish_goal_run(
+                    &run.id,
+                    "waiting_approval",
+                    Some("Waiting for user approval via IM or Web"),
+                    None,
+                    None,
+                    &[],
+                );
+            }
+            let current = state
+                .store
+                .get_goal(&goal.id)
+                .map_err(store_err)?
+                .unwrap_or(goal);
+            emit_goal_updated(state, &current);
+            return Ok(current);
+        }
+        Some(GoalTurnOutcome::Failed(err)) => {
             let Some(current) = state.store.get_goal(&goal.id).map_err(store_err)? else {
                 return Ok(goal);
             };
@@ -621,6 +669,12 @@ async fn execute_goal_turn(
     Ok(updated)
 }
 
+enum GoalTurnOutcome {
+    Completed(GoalTurnOutput),
+    WaitingApproval,
+    Failed(String),
+}
+
 struct GoalTurnOutput {
     text: String,
     attached: Vec<(String, String, Option<String>)>,
@@ -708,9 +762,9 @@ async fn run_registered_goal_turn(
     slot_handle: &TurnHandle,
     event_context: Option<&str>,
     mut shutdown_rx: Option<&mut watch::Receiver<bool>>,
-) -> Result<Option<Result<GoalTurnOutput, String>>, RpcError> {
+) -> Result<Option<GoalTurnOutcome>, RpcError> {
     if slot_handle.is_cancelled() {
-        return Ok(Some(Err("turn interrupted".into())));
+        return Ok(Some(GoalTurnOutcome::Failed("turn interrupted".into())));
     }
     let prompt_input = if let Some(ev) = event_context {
         format!(
@@ -803,6 +857,33 @@ async fn run_registered_goal_turn(
         .resolve_connectors_with_oauth(&state.store, raw_mcp_connectors, allow_private)
         .await;
 
+    let interactive_approval_target: Option<(String, String)> =
+        goal.delivery_channel_id.as_deref().and_then(|cid| {
+            let chat = goal
+                .delivery_chat_id
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    state
+                        .im
+                        .store
+                        .get(cid)
+                        .and_then(|ch| ch.recent_chats.first().map(|rc| rc.chat_id.clone()))
+                })?;
+            Some((cid.to_string(), chat))
+        });
+    let approval_scopes: Vec<String> = if interactive_approval_target.is_some() {
+        state
+            .store
+            .list_approval_scopes(&sess.session_id)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|s| s.scope)
+            .collect()
+    } else {
+        Vec::new()
+    };
+
     let (ev_tx, mut ev_rx) = mpsc::channel::<TurnEvent>(128);
     let req = TurnRequest {
         session_id: sess.session_id.clone(),
@@ -814,8 +895,8 @@ async fn run_registered_goal_turn(
         actor_is_admin: owner_is_admin,
         history,
         permission_profile: sess.permission_profile,
-        approval_scopes: Vec::new(),
-        allow_saved_approval_scopes: false,
+        approval_scopes,
+        allow_saved_approval_scopes: interactive_approval_target.is_some(),
         allow_user_questions: false,
         allow_web_tools: true,
         allow_goal_tools: false,
@@ -845,12 +926,18 @@ async fn run_registered_goal_turn(
 
     let mut acc = String::new();
     let mut attached: Vec<(String, String, Option<String>)> = Vec::new();
-    let mut outcome: Option<Result<GoalTurnOutput, String>> = None;
+    let mut outcome: Option<GoalTurnOutcome> = None;
+    let mut waiting_approval_deadline: Option<tokio::time::Instant> = None;
+    let live_approval_wait_secs: u64 = std::env::var("OCTOS_GOAL_LIVE_APPROVAL_WAIT_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&v| v >= 5)
+        .unwrap_or(5 * 60);
     loop {
         if shutdown_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
             slot_handle.cancel();
             backend_handle.cancel();
-            outcome = Some(Err("server shutting down".into()));
+            outcome = Some(GoalTurnOutcome::Failed("server shutting down".into()));
             break;
         }
         let ev = tokio::select! {
@@ -859,6 +946,16 @@ async fn run_registered_goal_turn(
                 forwarded_cancel = true;
                 backend_handle.cancel();
                 continue;
+            }
+            _ = async {
+                match waiting_approval_deadline {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                backend_handle.cancel();
+                outcome = Some(GoalTurnOutcome::WaitingApproval);
+                break;
             }
             should_stop = async {
                 match shutdown_rx.as_mut() {
@@ -869,7 +966,7 @@ async fn run_registered_goal_turn(
                 if should_stop {
                     slot_handle.cancel();
                     backend_handle.cancel();
-                    outcome = Some(Err("server shutting down".into()));
+                    outcome = Some(GoalTurnOutcome::Failed("server shutting down".into()));
                     break;
                 }
                 continue;
@@ -942,22 +1039,46 @@ async fn run_registered_goal_turn(
                 );
             }
             TurnEvent::ApprovalRequested(approval) => {
-                let request_id = approval.request_id.clone();
-                let tool_name = approval.tool_name.clone();
-                let _ = state
-                    .backend
-                    .respond_approval(&sess.session_id, &request_id, ApprovalDecision::Deny)
+                if let Some((ref cid, ref chat_id)) = interactive_approval_target {
+                    crate::approval::dispatch_im_approval(
+                        state,
+                        &approval,
+                        Some(&goal.id),
+                        Some(&goal.title),
+                        &goal.profile_id,
+                        Some((cid.as_str(), chat_id.as_str())),
+                        crate::approval::DEFAULT_GOAL_APPROVAL_TTL_SECS,
+                    )
                     .await;
-                state.hub.emit_session_event(
-                    &sess.session_id,
-                    Some(turn_id),
-                    events::APPROVAL_DECIDED,
-                    json!({
-                        "request_id": request_id,
-                        "decision": ApprovalDecision::Deny,
-                        "reason": format!("autonomous goal denied approval for `{tool_name}`"),
-                    }),
-                );
+                    if let Ok(Some(waiting_goal)) =
+                        state.store.set_goal_status(&goal.id, GoalStatus::WaitingApproval)
+                    {
+                        emit_goal_updated(state, &waiting_goal);
+                    }
+                    waiting_approval_deadline = Some(
+                        tokio::time::Instant::now() + Duration::from_secs(live_approval_wait_secs),
+                    );
+                } else {
+                    let request_id = approval.request_id.clone();
+                    let tool_name = approval.tool_name.clone();
+                    let _ = state
+                        .backend
+                        .respond_approval(&sess.session_id, &request_id, ApprovalDecision::Deny)
+                        .await;
+                    state.hub.emit_session_event(
+                        &sess.session_id,
+                        Some(turn_id),
+                        events::APPROVAL_DECIDED,
+                        json!({
+                            "request_id": request_id,
+                            "decision": ApprovalDecision::Deny,
+                            "reason": format!("autonomous goal denied approval for `{tool_name}`"),
+                        }),
+                    );
+                }
+            }
+            TurnEvent::ApprovalDecided { .. } | TurnEvent::ApprovalCancelled { .. } => {
+                waiting_approval_deadline = None;
             }
             TurnEvent::UserQuestionRequested(question) => {
                 let request_id = question.request_id.clone();
@@ -1019,7 +1140,7 @@ async fn run_registered_goal_turn(
                 {
                     let message =
                         state.report_unsaved_reply(&sess.session_id, turn_id, usage.as_ref());
-                    outcome = Some(Err(message.into()));
+                    outcome = Some(GoalTurnOutcome::Failed(message.into()));
                     break;
                 }
                 state.hub.emit_session_event(
@@ -1028,7 +1149,7 @@ async fn run_registered_goal_turn(
                     events::TURN_COMPLETED,
                     json!({ "turn_id": turn_id, "usage": usage }),
                 );
-                outcome = Some(Ok(GoalTurnOutput { text, attached }));
+                outcome = Some(GoalTurnOutcome::Completed(GoalTurnOutput { text, attached }));
                 break;
             }
             TurnEvent::Error {
@@ -1056,7 +1177,7 @@ async fn run_registered_goal_turn(
                     events::TURN_ERROR,
                     json!({ "turn_id": turn_id, "message": message, "usage": usage }),
                 );
-                outcome = Some(Err(message));
+                outcome = Some(GoalTurnOutcome::Failed(message));
                 break;
             }
             _ => {}
@@ -1384,6 +1505,7 @@ pub async fn handle_goal_update(
         .map_err(|e| RpcError::invalid_params(e.to_string()))?
         .ok_or_else(|| RpcError::not_found(format!("goal not found: {}", p.goal_id)))?;
     if matches!(updated.status, GoalStatus::Paused | GoalStatus::Cancelled) {
+        let _ = state.store.cancel_pending_approvals_for_goal(&updated.id);
         let _ = state.hub.interrupt_turn(&updated.session_id, None).await;
     } else if updated.status == GoalStatus::Active {
         state.goals.notify();
@@ -1418,6 +1540,7 @@ pub async fn handle_goal_delete(
     p: GoalIdParams,
 ) -> Result<Value, RpcError> {
     let existing = load_goal(state, identity, &p.goal_id, true)?;
+    let _ = state.store.cancel_pending_approvals_for_goal(&existing.id);
     let _ = state.hub.interrupt_turn(&existing.session_id, None).await;
     let deleted = state.store.delete_goal(&p.goal_id).map_err(store_err)?;
     Ok(json!({ "deleted": deleted, "goal_id": p.goal_id }))
