@@ -32,7 +32,8 @@ pub struct PendingApprovalRow {
 
 impl PendingApprovalRow {
     pub fn to_wire(&self) -> PendingApproval {
-        let input = serde_json::from_str(&self.input_json).unwrap_or_else(|_| serde_json::json!({}));
+        let input =
+            serde_json::from_str(&self.input_json).unwrap_or_else(|_| serde_json::json!({}));
         PendingApproval {
             request_id: self.request_id.clone(),
             session_id: self.session_id.clone(),
@@ -163,7 +164,11 @@ impl Store {
                  LIMIT 1"
             );
             if let Some(row) = conn
-                .query_row(&sql, params![im_channel_id, im_chat_id, mid], row_to_pending_approval)
+                .query_row(
+                    &sql,
+                    params![im_channel_id, im_chat_id, mid],
+                    row_to_pending_approval,
+                )
                 .optional()?
             {
                 return Ok(Some(row));
@@ -175,7 +180,11 @@ impl Store {
              ORDER BY created_at_ms DESC LIMIT 1"
         );
         Ok(conn
-            .query_row(&sql, params![im_channel_id, im_chat_id], row_to_pending_approval)
+            .query_row(
+                &sql,
+                params![im_channel_id, im_chat_id],
+                row_to_pending_approval,
+            )
             .optional()?)
     }
 
@@ -215,7 +224,10 @@ impl Store {
     }
 
     /// Expire overdue pending approvals and return the expired rows so callers can update cards/goals.
-    pub fn expire_overdue_pending_approvals(&self, now_ms_val: i64) -> Result<Vec<PendingApprovalRow>> {
+    pub fn expire_overdue_pending_approvals(
+        &self,
+        now_ms_val: i64,
+    ) -> Result<Vec<PendingApprovalRow>> {
         let conn = self.lock_conn();
         let sql = format!(
             "SELECT {COLS} FROM pending_approvals

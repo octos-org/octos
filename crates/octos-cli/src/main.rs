@@ -1161,7 +1161,11 @@ async fn run_chat(data_dir: PathBuf, args: ChatArgs) -> Result<()> {
         if let Err(err) = sync_bundled_extensions(s, SOLO_USER_ID) {
             eprintln!("warning: failed to register bundled extensions: {err}");
         }
-        if let Ok(connectors) = s.list_mcp_connectors(SOLO_USER_ID) {
+        if let Ok(raw_connectors) = s.list_mcp_connectors(SOLO_USER_ID) {
+            let oauth_mgr = octos_server::mcp_oauth::McpOAuthManager::new();
+            let connectors = oauth_mgr
+                .resolve_connectors_with_oauth(s, raw_connectors, true)
+                .await;
             for conn in connectors.into_iter().filter(|c| c.enabled) {
                 let cfg = match conn.transport {
                     McpTransport::Stdio { command, args, env } => McpConfig::Stdio {

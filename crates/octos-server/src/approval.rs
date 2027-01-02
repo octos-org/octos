@@ -26,7 +26,7 @@ pub enum ResolveApprovalOutcome {
     Resolved {
         decision: ApprovalDecision,
         resumed_goal: bool,
-        row: PendingApprovalRow,
+        row: Box<PendingApprovalRow>,
     },
     AlreadyResolved,
     NotFound,
@@ -79,12 +79,12 @@ pub fn parse_approval_text_reply(raw: &str) -> Option<ApprovalDecision> {
         .trim()
         .to_ascii_lowercase();
     match cleaned.as_str() {
-        "批准" | "同意" | "允许" | "允许一次" | "确认" | "执行" | "ok" | "approve"
-        | "allow" | "allow once" | "yes" | "y" => Some(ApprovalDecision::AllowOnce),
+        "批准" | "同意" | "允许" | "允许一次" | "确认" | "执行" | "ok" | "approve" | "allow"
+        | "allow once" | "yes" | "y" => Some(ApprovalDecision::AllowOnce),
         "本会话允许" | "总是允许" | "始终允许" | "以后都允许" | "allow session" | "always"
         | "always allow" => Some(ApprovalDecision::AllowSession),
-        "拒绝" | "不同意" | "取消" | "不执行" | "驳回" | "deny" | "reject" | "cancel"
-        | "no" | "n" => Some(ApprovalDecision::Deny),
+        "拒绝" | "不同意" | "取消" | "不执行" | "驳回" | "deny" | "reject" | "cancel" | "no"
+        | "n" => Some(ApprovalDecision::Deny),
         _ => None,
     }
 }
@@ -303,10 +303,7 @@ pub async fn resolve_approval(
                     if let Ok(Some(goal)) = state.store.get_goal(goal_id) {
                         let next_status = if goal.cron_expr.is_some()
                             || goal.interval_secs.is_some()
-                            || goal
-                                .trigger
-                                .as_ref()
-                                .is_some_and(|t| t.is_recurring())
+                            || goal.trigger.as_ref().is_some_and(|t| t.is_recurring())
                         {
                             GoalStatus::Active
                         } else {
@@ -333,7 +330,7 @@ pub async fn resolve_approval(
     ResolveApprovalOutcome::Resolved {
         decision,
         resumed_goal,
-        row: claimed,
+        row: Box::new(claimed),
     }
 }
 
@@ -517,7 +514,8 @@ pub async fn handle_feishu_card_action(
         return toast("warning", "审批请求已过期或不存在");
     };
     if row.im_channel_id.as_deref() != Some(channel_id)
-        || (!action.chat_id.is_empty() && row.im_chat_id.as_deref() != Some(action.chat_id.as_str()))
+        || (!action.chat_id.is_empty()
+            && row.im_chat_id.as_deref() != Some(action.chat_id.as_str()))
     {
         return toast("error", "审批会话不匹配");
     }
@@ -584,9 +582,18 @@ mod tests {
 
     #[test]
     fn text_reply_parser_handles_zh_and_en_decisions() {
-        assert_eq!(parse_approval_text_reply("批准"), Some(ApprovalDecision::AllowOnce));
-        assert_eq!(parse_approval_text_reply("允许！"), Some(ApprovalDecision::AllowOnce));
-        assert_eq!(parse_approval_text_reply("Yes."), Some(ApprovalDecision::AllowOnce));
+        assert_eq!(
+            parse_approval_text_reply("批准"),
+            Some(ApprovalDecision::AllowOnce)
+        );
+        assert_eq!(
+            parse_approval_text_reply("允许！"),
+            Some(ApprovalDecision::AllowOnce)
+        );
+        assert_eq!(
+            parse_approval_text_reply("Yes."),
+            Some(ApprovalDecision::AllowOnce)
+        );
         assert_eq!(
             parse_approval_text_reply("本会话允许"),
             Some(ApprovalDecision::AllowSession)
@@ -595,8 +602,14 @@ mod tests {
             parse_approval_text_reply("always"),
             Some(ApprovalDecision::AllowSession)
         );
-        assert_eq!(parse_approval_text_reply("拒绝"), Some(ApprovalDecision::Deny));
-        assert_eq!(parse_approval_text_reply("deny"), Some(ApprovalDecision::Deny));
+        assert_eq!(
+            parse_approval_text_reply("拒绝"),
+            Some(ApprovalDecision::Deny)
+        );
+        assert_eq!(
+            parse_approval_text_reply("deny"),
+            Some(ApprovalDecision::Deny)
+        );
         assert_eq!(parse_approval_text_reply("帮我查一下今天的天气"), None);
     }
 
@@ -610,7 +623,10 @@ mod tests {
         ] {
             let data = format!("ap:{code}:{req_id}");
             assert!(data.len() <= 64, "telegram limit exceeded: {}", data.len());
-            assert_eq!(parse_telegram_callback_data(&data), Some((expected, req_id.as_str())));
+            assert_eq!(
+                parse_telegram_callback_data(&data),
+                Some((expected, req_id.as_str()))
+            );
         }
         assert_eq!(parse_telegram_callback_data("other:1:abc"), None);
     }

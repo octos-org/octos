@@ -376,7 +376,9 @@ async fn run_poll_trigger_goal(
         }
         Err(err) => {
             tracing::warn!(goal_id = %goal.id, error = %err, "proactive trigger poll failed");
-            let _ = state.store.record_goal_trigger_check(&goal.id, now_ms, None);
+            let _ = state
+                .store
+                .record_goal_trigger_check(&goal.id, now_ms, None);
             Ok(None)
         }
     }
@@ -624,7 +626,9 @@ async fn execute_goal_turn(
     if let Some(output) = delivery_payload {
         if crate::goal_trigger::response_skips_delivery(&output.text) {
             if let Some(ref run) = run_record {
-                let _ = state.store.update_goal_run_delivery(&run.id, "skipped", None);
+                let _ = state
+                    .store
+                    .update_goal_run_delivery(&run.id, "skipped", None);
             }
             let _ = state
                 .store
@@ -726,9 +730,8 @@ async fn deliver_goal_result_to_im(
         effective_is_admin,
         attached,
     );
-    let clean_reply = crate::goal_trigger::strip_goal_no_notify_lines(
-        &strip_goal_complete_lines(reply_text),
-    );
+    let clean_reply =
+        crate::goal_trigger::strip_goal_no_notify_lines(&strip_goal_complete_lines(reply_text));
     let body_text = if clean_reply.is_empty() {
         reply_text.trim()
     } else {

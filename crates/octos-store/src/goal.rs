@@ -630,7 +630,11 @@ impl Store {
                 None
             };
         }
-        let trigger_json = cur.trigger.as_ref().map(serde_json::to_string).transpose()?;
+        let trigger_json = cur
+            .trigger
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
         let now = now_ms();
         if reset_cursor {
             self.lock_conn().execute(

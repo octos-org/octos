@@ -461,7 +461,8 @@ pub async fn dispatch_inbound_message(
         if let crate::approval::ResolveApprovalOutcome::Resolved { .. } = outcome {
             if send_outbound && pending.im_message_id.is_none() {
                 let ack = crate::approval::decision_badge_label(decision);
-                let _ = deliver_proactive_message(state, &cfg.id, Some(&msg.chat_id), ack, &[]).await;
+                let _ =
+                    deliver_proactive_message(state, &cfg.id, Some(&msg.chat_id), ack, &[]).await;
             }
             return Ok(None);
         }

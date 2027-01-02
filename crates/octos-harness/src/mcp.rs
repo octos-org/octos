@@ -325,11 +325,7 @@ impl McpManager {
         specs
     }
 
-    fn is_eligible(
-        tool: &RemoteTool,
-        allowed: Option<&[String]>,
-        disabled: &[String],
-    ) -> bool {
+    fn is_eligible(tool: &RemoteTool, allowed: Option<&[String]>, disabled: &[String]) -> bool {
         if tool.remote_name == "workflow_driver" {
             return false;
         }
@@ -340,11 +336,7 @@ impl McpManager {
     }
 
     /// Count eligible non-`workflow_driver` MCP tools after disabled/allowlist filtering.
-    pub(crate) fn eligible_count(
-        &self,
-        allowed: Option<&[String]>,
-        disabled: &[String],
-    ) -> usize {
+    pub(crate) fn eligible_count(&self, allowed: Option<&[String]>, disabled: &[String]) -> usize {
         self.tools
             .values()
             .filter(|tool| Self::is_eligible(tool, allowed, disabled))
@@ -559,7 +551,11 @@ impl McpManager {
         }
 
         scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
-        scored.into_iter().take(cap).map(|(_, _, spec)| spec).collect()
+        scored
+            .into_iter()
+            .take(cap)
+            .map(|(_, _, spec)| spec)
+            .collect()
     }
 
     /// True if `local_name` is a connected MCP tool marked read-only (never destructive).

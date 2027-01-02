@@ -833,6 +833,10 @@ pub struct McpConnectorStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub authorization: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth_provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth_ready_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
 
@@ -896,6 +900,30 @@ pub struct McpOAuthRevokeParams {
     #[serde(default)]
     pub session_id: Option<String>,
     pub connector_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpOAuthDevicePollParams {
+    #[serde(default)]
+    pub session_id: Option<String>,
+    pub flow_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpOAuthProviderSetParams {
+    pub provider: String,
+    #[serde(default)]
+    pub client_id: Option<String>,
+    #[serde(default)]
+    pub client_secret: Option<String>,
+    /// Optional raw GCP `client_secret_*.json` content (`web` or `installed`) to import directly.
+    #[serde(default)]
+    pub credentials_json: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpOAuthProviderDeleteParams {
+    pub provider: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

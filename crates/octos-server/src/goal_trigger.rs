@@ -8,11 +8,11 @@ use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::Arc;
 
+use axum::Json;
 use axum::body::Bytes;
 use axum::extract::{Path as AxumPath, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
-use axum::Json;
 use chrono::{DateTime, Duration, Utc};
 use eyre::{Result, bail};
 use octos_harness::{McpConfig, McpManager};
@@ -30,7 +30,9 @@ const MAX_TRIGGER_EVENT_CHARS: usize = 4_000;
 const MAX_WEBHOOK_BODY_BYTES: usize = 256 * 1024;
 
 pub(crate) enum TriggerEval {
-    Idle { next_cursor: Option<String> },
+    Idle {
+        next_cursor: Option<String>,
+    },
     Fired {
         event_context: String,
         next_cursor: Option<String>,
@@ -161,10 +163,11 @@ fn resolve_local_tool_name(mgr: &McpManager, requested: &str) -> Result<String> 
         return Ok(matched.name.clone());
     }
     let needle = requested.to_ascii_lowercase();
-    if let Some(matched) = specs
-        .iter()
-        .find(|s| s.name.to_ascii_lowercase().ends_with(&format!("__{needle}")))
-    {
+    if let Some(matched) = specs.iter().find(|s| {
+        s.name
+            .to_ascii_lowercase()
+            .ends_with(&format!("__{needle}"))
+    }) {
         return Ok(matched.name.clone());
     }
     bail!("MCP tool `{requested}` not found on connector")
@@ -211,7 +214,16 @@ fn extract_item_id(item: &Value, id_field: Option<&str>) -> Option<String> {
     {
         return value_as_id(val);
     }
-    for key in ["id", "message_id", "threadId", "event_id", "run_id", "number", "html_url", "url"] {
+    for key in [
+        "id",
+        "message_id",
+        "threadId",
+        "event_id",
+        "run_id",
+        "number",
+        "html_url",
+        "url",
+    ] {
         if let Some(val) = item.get(key)
             && let Some(id) = value_as_id(val)
         {
@@ -345,18 +357,21 @@ pub(crate) async fn evaluate_poll_trigger(
             let (conn_name, mgr) =
                 connect_single_mcp(state, &goal.profile_id, connector_id, &goal.workspace_root)
                     .await?;
-            let local_tool = if let Some(req) = tool_name.as_deref().filter(|s| !s.trim().is_empty()) {
-                resolve_local_tool_name(&mgr, req)?
-            } else {
-                mgr.specs()
-                    .into_iter()
-                    .find(|s| {
-                        let lc = s.name.to_ascii_lowercase();
-                        lc.contains("list_events") || lc.contains("list-events") || lc.ends_with("__events")
-                    })
-                    .map(|s| s.name)
-                    .ok_or_else(|| eyre::eyre!("no list_events tool found on `{conn_name}`"))?
-            };
+            let local_tool =
+                if let Some(req) = tool_name.as_deref().filter(|s| !s.trim().is_empty()) {
+                    resolve_local_tool_name(&mgr, req)?
+                } else {
+                    mgr.specs()
+                        .into_iter()
+                        .find(|s| {
+                            let lc = s.name.to_ascii_lowercase();
+                            lc.contains("list_events")
+                                || lc.contains("list-events")
+                                || lc.ends_with("__events")
+                        })
+                        .map(|s| s.name)
+                        .ok_or_else(|| eyre::eyre!("no list_events tool found on `{conn_name}`"))?
+                };
             let now = Utc::now();
             let lead = i64::from((*lead_mins).clamp(1, 24 * 60));
             let window_start = now - Duration::minutes(2);
@@ -493,6 +508,41 @@ pub fn dispatch_im_event_triggers(
     }
 }
 
+/// Extract a short string field value (`"key": "value"`) from a UTF-8 JSON payload
+/// without constructing an unbounded dynamic DOM tree from untrusted webhook bytes.
+fn extract_json_string_field(raw: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    let mut offset = 0usize;
+    while let Some(rel) = raw[offset..].find(&needle) {
+        let after_key = offset + rel + needle.len();
+        let rest = raw[after_key..].trim_start();
+        if let Some(after_colon) = rest.strip_prefix(':') {
+            let val_rest = after_colon.trim_start();
+            if let Some(inner) = val_rest.strip_prefix('"') {
+                let mut out = String::new();
+                let mut escaped = false;
+                for ch in inner.chars().take(128) {
+                    if escaped {
+                        out.push(ch);
+                        escaped = false;
+                        continue;
+                    }
+                    match ch {
+                        '\\' => escaped = true,
+                        '"' => {
+                            let trimmed = out.trim();
+                            return (!trimmed.is_empty()).then(|| trimmed.to_string());
+                        }
+                        other => out.push(other),
+                    }
+                }
+            }
+        }
+        offset = after_key;
+    }
+    None
+}
+
 /// Public signed Goal webhook endpoint: `POST /api/goals/webhook/{goal_id}/{secret}`.
 /// Supports both direct path-secret authentication and GitHub `X-Hub-Signature-256` HMAC.
 pub async fn handle_goal_webhook(
@@ -544,7 +594,10 @@ pub async fn handle_goal_webhook(
         .get("x-hub-signature-256")
         .and_then(|v| v.to_str().ok())
     {
-        let expected_sig = format!("sha256={}", hex_lower(&hmac_sha256(secret.as_bytes(), &body)));
+        let expected_sig = format!(
+            "sha256={}",
+            hex_lower(&hmac_sha256(secret.as_bytes(), &body))
+        );
         if !ct_eq(sig_hdr, &expected_sig) {
             return (
                 StatusCode::UNAUTHORIZED,
@@ -561,16 +614,10 @@ pub async fn handle_goal_webhook(
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned);
 
-    let body_json = serde_json::from_slice::<Value>(&body).ok();
-    let body_action = body_json
-        .as_ref()
-        .and_then(|v| {
-            v.get("action")
-                .or_else(|| v.pointer("/workflow_run/conclusion"))
-                .or_else(|| v.get("event"))
-        })
-        .and_then(Value::as_str)
-        .map(ToOwned::to_owned);
+    let body_text = String::from_utf8_lossy(&body);
+    let body_action = extract_json_string_field(&body_text, "action")
+        .or_else(|| extract_json_string_field(&body_text, "conclusion"))
+        .or_else(|| extract_json_string_field(&body_text, "event"));
 
     if !event_filter.is_empty() {
         let matched = event_filter.iter().any(|flt| {
@@ -598,16 +645,12 @@ pub async fn handle_goal_webhook(
         }
     }
 
-    let pretty_body = body_json
-        .as_ref()
-        .and_then(|v| serde_json::to_string_pretty(v).ok())
-        .unwrap_or_else(|| String::from_utf8_lossy(&body).to_string());
     let ctx = format!(
         "Source: Webhook trigger (provider={}, event={}, action={})\nPayload:\n{}",
         provider.as_deref().unwrap_or("generic"),
         event_name.as_deref().unwrap_or("unknown"),
         body_action.as_deref().unwrap_or("-"),
-        truncate_chars(&pretty_body, MAX_TRIGGER_EVENT_CHARS),
+        truncate_chars(body_text.trim(), MAX_TRIGGER_EVENT_CHARS),
     );
     let spawned = state
         .goals

@@ -30,6 +30,7 @@ mod notebook_zip;
 mod oasp_api;
 pub mod oasp_probe;
 mod oasp_rpc;
+pub mod oauth_broker;
 pub mod peers;
 pub mod rpc;
 mod session_title;
@@ -225,6 +226,11 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/api/goals/webhook/{goal_id}/{secret}",
             post(goal_trigger::handle_goal_webhook),
         );
+    let public_routes = if std::env::var("OCTOS_ENABLE_OAUTH_BROKER").as_deref() == Ok("1") {
+        public_routes.merge(oauth_broker::oauth_broker_router().with_state(()))
+    } else {
+        public_routes
+    };
 
     let protected_routes = Router::new()
         // WebSocket JSON-RPC 2.0 endpoint

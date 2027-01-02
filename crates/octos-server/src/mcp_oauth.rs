@@ -27,6 +27,7 @@ use uuid::Uuid;
 
 const OAUTH_META_PREFIX: &str = "mcp_oauth:";
 const OAUTH_CLIENT_META_PREFIX: &str = "mcp_oauth_client:";
+const OAUTH_PROVIDER_META_PREFIX: &str = "mcp_oauth_provider:";
 const MAX_OAUTH_HTTP_BYTES: usize = 256 * 1024;
 const OAUTH_HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 const OAUTH_DISCOVERY_TOTAL_TIMEOUT: Duration = Duration::from_secs(25);
@@ -60,6 +61,14 @@ pub struct McpOAuthRecord {
     pub expires_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub broker_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub broker_provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_header: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_prefix: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -69,6 +78,16 @@ pub struct McpOAuthStartResult {
     pub redirect_uri: String,
     pub completion: String,
     pub expires_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification_uri: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification_uri_complete: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub poll_interval_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_in_secs: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -89,7 +108,32 @@ struct PendingOAuthFlow {
     client_id: String,
     client_secret: Option<String>,
     scope: Option<String>,
+    broker_url: Option<String>,
+    broker_provider: Option<String>,
+    token_header: Option<String>,
+    token_prefix: Option<String>,
+    feishu_json_token: bool,
     expires_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone)]
+struct PendingDeviceFlow {
+    connector_id: String,
+    connector_url: String,
+    profile_id: String,
+    owner_user_id: String,
+    client_id: String,
+    device_code: String,
+    token_endpoint: String,
+    poll_interval_secs: u64,
+    scope: Option<String>,
+    expires_at: DateTime<Utc>,
+}
+
+#[derive(Debug)]
+pub enum DevicePollOutcome {
+    Pending { poll_interval_secs: u64 },
+    Completed(Box<McpOAuthRecord>),
 }
 
 #[derive(Debug, Clone)]
@@ -992,10 +1036,292 @@ fn validate_redirect_uri(
     Ok((parsed.into(), "web_origin"))
 }
 
+/// Detect canonical well-known OAuth provider family for an MCP endpoint URL.
+pub fn oauth_provider_for_url(raw_url: &str) -> Option<&'static str> {
+    let parsed = Url::parse(raw_url).ok()?;
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    if is_google_domain_host(&host) {
+        Some("google")
+    } else if host == "api.githubcopilot.com"
+        || host == "github.com"
+        || host.ends_with(".github.com")
+        || host.ends_with(".githubcopilot.com")
+    {
+        Some("github")
+    } else if host == "mcp.feishu.cn"
+        || host == "open.feishu.cn"
+        || host.ends_with(".feishu.cn")
+        || host == "mcp.larksuite.com"
+        || host == "open.larksuite.com"
+        || host.ends_with(".larksuite.com")
+    {
+        Some("feishu")
+    } else if host == "slack.com" || host.ends_with(".slack.com") {
+        Some("slack")
+    } else {
+        None
+    }
+}
+
+/// Optional configured stateless OAuth broker base URL (`OCTOS_OAUTH_BROKER_URL` or
+/// compile-time `OCTOS_DEFAULT_OAUTH_BROKER_URL`). Setting `OCTOS_OAUTH_BROKER_URL=""`
+/// explicitly disables hosted broker mode for air-gapped / local-only privacy.
+pub fn oauth_broker_url() -> Option<String> {
+    match std::env::var("OCTOS_OAUTH_BROKER_URL") {
+        Ok(val) => {
+            let trimmed = val.trim().trim_end_matches('/').to_string();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed)
+            }
+        }
+        Err(_) => option_env!("OCTOS_DEFAULT_OAUTH_BROKER_URL")
+            .map(|s| s.trim().trim_end_matches('/').to_string())
+            .filter(|s| !s.is_empty()),
+    }
+}
+
+fn provider_meta_key(profile_id: &str, provider: &str) -> String {
+    format!(
+        "{OAUTH_PROVIDER_META_PREFIX}{}:{}",
+        profile_id.trim(),
+        provider.trim().to_ascii_lowercase()
+    )
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoredProviderOAuthClient {
+    pub provider: String,
+    pub client_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_secret: Option<String>,
+}
+
+/// Parse a raw Google Cloud Console `client_secret_*.json` (both `"web"` and `"installed"`
+/// Desktop app formats) into `(client_id, client_secret)`.
+pub fn parse_google_credentials_json(raw: &str) -> Result<(String, Option<String>)> {
+    let val: serde_json::Value = serde_json::from_str(raw.trim())
+        .map_err(|e| eyre!("invalid Google OAuth credentials JSON: {e}"))?;
+    let section = val
+        .get("web")
+        .or_else(|| val.get("installed"))
+        .unwrap_or(&val);
+    let client_id = section
+        .get("client_id")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| eyre!("Google credentials JSON missing `client_id`"))?
+        .to_string();
+    let client_secret = section
+        .get("client_secret")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    Ok((client_id, client_secret))
+}
+
+pub fn save_provider_oauth_client(
+    store: &Store,
+    profile_id: &str,
+    provider: &str,
+    client_id: &str,
+    client_secret: Option<&str>,
+) -> Result<()> {
+    let cid = client_id.trim();
+    if cid.is_empty() {
+        bail!("OAuth client_id must not be empty");
+    }
+    let prov = provider.trim().to_ascii_lowercase();
+    if !matches!(prov.as_str(), "google" | "github" | "feishu" | "slack") {
+        bail!("unsupported OAuth provider `{provider}`");
+    }
+    let cfg = StoredProviderOAuthClient {
+        provider: prov.clone(),
+        client_id: cid.to_string(),
+        client_secret: client_secret
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned),
+    };
+    let encrypted = store.encrypt_secret(&serde_json::to_string(&cfg)?)?;
+    store.set_meta(&provider_meta_key(profile_id, &prov), &encrypted)?;
+    Ok(())
+}
+
+pub fn load_provider_oauth_client(
+    store: &Store,
+    profile_id: &str,
+    provider: &str,
+) -> Result<Option<StoredProviderOAuthClient>> {
+    let Some(raw) = store.get_meta(&provider_meta_key(profile_id, provider))? else {
+        return Ok(None);
+    };
+    let decrypted = store.decrypt_secret(&raw)?;
+    let cfg: StoredProviderOAuthClient = serde_json::from_str(&decrypted)?;
+    if cfg.client_id.trim().is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(cfg))
+}
+
+/// Load a shared profile-scoped provider OAuth credential, automatically bootstrapping from
+/// any already-configured sibling connector of the same provider (e.g. if Gmail already has
+/// Google OAuth credentials saved, Drive/Calendar/Docs/Sheets inherit them automatically).
+pub fn load_provider_oauth_client_with_bootstrap(
+    store: &Store,
+    profile_id: &str,
+    provider: &str,
+) -> Option<StoredProviderOAuthClient> {
+    if let Ok(Some(cfg)) = load_provider_oauth_client(store, profile_id, provider) {
+        return Some(cfg);
+    }
+    let connectors = store.list_mcp_connectors(profile_id).ok()?;
+    for conn in connectors {
+        let McpTransport::Http { ref url, .. } = conn.transport else {
+            continue;
+        };
+        if oauth_provider_for_url(url) != Some(provider) {
+            continue;
+        }
+        if let Ok(Some(raw)) = store.get_meta(&oauth_client_meta_key(&conn.id))
+            && let Ok(dec) = store.decrypt_secret(&raw)
+            && let Ok(saved) = serde_json::from_str::<StoredOAuthClientConfig>(&dec)
+            && !saved.client_id.trim().is_empty()
+        {
+            return Some(StoredProviderOAuthClient {
+                provider: provider.to_string(),
+                client_id: saved.client_id,
+                client_secret: saved.client_secret,
+            });
+        }
+        if let Ok(Some(rec)) = load_oauth_record(store, &conn.id)
+            && !rec.client_id.trim().is_empty()
+        {
+            return Some(StoredProviderOAuthClient {
+                provider: provider.to_string(),
+                client_id: rec.client_id,
+                client_secret: rec.client_secret,
+            });
+        }
+    }
+    None
+}
+
+pub fn delete_provider_oauth_client(
+    store: &Store,
+    profile_id: &str,
+    provider: &str,
+) -> Result<bool> {
+    store.delete_meta(&provider_meta_key(profile_id, provider))
+}
+
+pub fn list_provider_oauth_clients(store: &Store, profile_id: &str) -> Vec<serde_json::Value> {
+    let mut out = Vec::new();
+    for prov in ["google", "github", "feishu", "slack"] {
+        if let Some(cfg) = load_provider_oauth_client_with_bootstrap(store, profile_id, prov) {
+            let masked_id = if cfg.client_id.len() > 14 {
+                format!(
+                    "{}…{}",
+                    &cfg.client_id[..8],
+                    &cfg.client_id[cfg.client_id.len() - 6..]
+                )
+            } else {
+                cfg.client_id.clone()
+            };
+            out.push(serde_json::json!({
+                "provider": prov,
+                "configured": true,
+                "has_secret": cfg.client_secret.is_some(),
+                "client_id_hint": masked_id,
+            }));
+        }
+    }
+    out
+}
+
+fn resolve_github_device_client_id(
+    store: &Store,
+    profile_id: &str,
+    explicit_id: Option<&str>,
+) -> Option<String> {
+    if let Some(cid) = explicit_id.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(cid.to_string());
+    }
+    if let Ok(val) = std::env::var("OCTOS_GITHUB_OAUTH_CLIENT_ID")
+        && !val.trim().is_empty()
+    {
+        return Some(val.trim().to_string());
+    }
+    if let Some(val) = option_env!("OCTOS_DEFAULT_GITHUB_CLIENT_ID")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(val.to_string());
+    }
+    load_provider_oauth_client_with_bootstrap(store, profile_id, "github").map(|c| c.client_id)
+}
+
+/// Inspect server-side OAuth readiness for a connector so the Web UI knows whether
+/// 1-click sign-in is immediately available (`broker`, `device_code`, `provider`,
+/// `custom_client`, `env`, `dcr`) or if a user-supplied Client ID is still needed.
+pub fn inspect_oauth_ready_mode(
+    store: &Store,
+    connector: &McpConnectorConfig,
+    profile_id: &str,
+) -> (Option<String>, Option<String>) {
+    let McpTransport::Http { ref url, .. } = connector.transport else {
+        return (None, None);
+    };
+    let provider = oauth_provider_for_url(url);
+    let prov_owned = provider.map(ToOwned::to_owned);
+
+    if let Some(prov) = provider {
+        if oauth_broker_url().is_some() {
+            return (prov_owned, Some("broker".into()));
+        }
+        if prov == "github" && resolve_github_device_client_id(store, profile_id, None).is_some() {
+            return (prov_owned, Some("device_code".into()));
+        }
+        if load_provider_oauth_client_with_bootstrap(store, profile_id, prov).is_some() {
+            return (prov_owned, Some("provider".into()));
+        }
+        if let Ok(Some(_)) = store.get_meta(&oauth_client_meta_key(&connector.id)) {
+            return (prov_owned, Some("custom_client".into()));
+        }
+        let token_ep = match prov {
+            "google" => "https://oauth2.googleapis.com/token",
+            "github" => "https://github.com/login/oauth/access_token",
+            "slack" => "https://slack.com/api/oauth.v2.access",
+            "feishu" => "https://open.feishu.cn/open-apis/authen/v2/oauth/token",
+            _ => "",
+        };
+        if !token_ep.is_empty()
+            && env_client_credentials_for_token_endpoint(url, token_ep).is_some()
+        {
+            return (prov_owned, Some("env".into()));
+        }
+        return (prov_owned, Some("client_id_required".into()));
+    }
+
+    if store
+        .get_meta(&oauth_client_meta_key(&connector.id))
+        .ok()
+        .flatten()
+        .is_some()
+    {
+        return (None, Some("custom_client".into()));
+    }
+    (None, Some("dcr".into()))
+}
+
 /// Manages active MCP OAuth 2.1 authorization flows and per-connector token refresh locking.
 #[derive(Default)]
 pub struct McpOAuthManager {
     flows: Mutex<HashMap<String, PendingOAuthFlow>>,
+    device_flows: Mutex<HashMap<String, PendingDeviceFlow>>,
     refresh_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
@@ -1018,6 +1344,10 @@ impl McpOAuthManager {
     pub fn cancel_connector_flows(&self, connector_id: &str) {
         {
             let mut guard = self.flows.lock().unwrap_or_else(|e| e.into_inner());
+            guard.retain(|_, f| f.connector_id != connector_id);
+        }
+        {
+            let mut guard = self.device_flows.lock().unwrap_or_else(|e| e.into_inner());
             guard.retain(|_, f| f.connector_id != connector_id);
         }
         {
@@ -1047,12 +1377,218 @@ impl McpOAuthManager {
             bail!("OAuth requires an HTTP connector");
         };
         let eff_allow_private = oauth_allow_private(url, allow_private);
-        let (redirect, completion) = validate_redirect_uri(redirect_uri, connection_origin)?;
-        let meta = discover_oauth_metadata(url, eff_allow_private).await?;
+        let provider = oauth_provider_for_url(url);
         let explicit_id = custom_client_id.map(str::trim).filter(|s| !s.is_empty());
         let explicit_secret = custom_client_secret
             .map(str::trim)
             .filter(|s| !s.is_empty());
+
+        // Path A: Stateless OAuth Broker (1-click zero-config for Google / GitHub / Slack / Feishu)
+        if explicit_id.is_none()
+            && let Some(prov) = provider
+            && let Some(broker_base) = oauth_broker_url()
+        {
+            let (redirect, completion) = validate_redirect_uri(redirect_uri, connection_origin)?;
+            let scopes = if prov == "google" {
+                discover_oauth_metadata(url, eff_allow_private)
+                    .await
+                    .ok()
+                    .and_then(|m| select_google_scopes(&m.scopes))
+            } else {
+                None
+            };
+            let state = random_urlsafe_token();
+            let code_verifier = random_urlsafe_token();
+            let code_challenge = pkce_s256_challenge(&code_verifier);
+            let broker_start_url = format!("{broker_base}/v1/oauth/start");
+            let broker_allow_priv = allow_private || broker_base.starts_with("http://127.0.0.1");
+            let (client, canonical_url) = build_pinned_http_client(
+                &broker_start_url,
+                broker_allow_priv,
+                OAUTH_HTTP_TIMEOUT,
+                None,
+                Some(OAUTH_HTTP_TIMEOUT),
+            )
+            .await
+            .map_err(|msg| eyre!("OAuth broker start failed: {msg}"))?;
+            let resp = client
+                .post(&canonical_url)
+                .header("Accept", "application/json")
+                .json(&serde_json::json!({
+                    "provider": prov,
+                    "scopes": scopes,
+                    "code_challenge": code_challenge,
+                    "local_state": state,
+                    "return_uri": redirect,
+                }))
+                .send()
+                .await
+                .map_err(|e| eyre!("OAuth broker start failed: {}", e.without_url()))?;
+            if resp.status().is_success() {
+                let bytes = read_bounded_response_bytes(resp, MAX_OAUTH_HTTP_BYTES).await?;
+                let val: serde_json::Value = serde_json::from_slice(&bytes)?;
+                if let Some(auth_url) = val
+                    .get("authorization_url")
+                    .and_then(serde_json::Value::as_str)
+                {
+                    let flow_id = format!("mof_{}", Uuid::now_v7().simple());
+                    let expires_at = Utc::now() + chrono::Duration::seconds(FLOW_TTL_SECS);
+                    let (token_header, token_prefix) = if prov == "feishu" {
+                        (Some("X-Lark-MCP-UAT".to_string()), Some(String::new()))
+                    } else {
+                        (None, None)
+                    };
+                    let flow = PendingOAuthFlow {
+                        connector_id: connector.id.clone(),
+                        connector_url: url.trim().to_string(),
+                        profile_id: profile_id.to_string(),
+                        owner_user_id: owner_user_id.to_string(),
+                        state,
+                        code_verifier,
+                        redirect_uri: redirect.clone(),
+                        resource_url: url.trim().to_string(),
+                        issuer: broker_base.clone(),
+                        iss_parameter_supported: false,
+                        authorization_endpoint: auth_url.to_string(),
+                        token_endpoint: format!("{broker_base}/v1/oauth/exchange"),
+                        revocation_endpoint: None,
+                        client_id: format!("broker:{prov}"),
+                        client_secret: None,
+                        scope: scopes,
+                        broker_url: Some(broker_base),
+                        broker_provider: Some(prov.to_string()),
+                        token_header,
+                        token_prefix,
+                        feishu_json_token: false,
+                        expires_at,
+                    };
+                    self.store_pending_flow(flow_id.clone(), flow)?;
+                    return Ok(McpOAuthStartResult {
+                        flow_id,
+                        authorization_url: auth_url.to_string(),
+                        redirect_uri: redirect,
+                        completion: completion.to_string(),
+                        expires_at: expires_at.to_rfc3339(),
+                        user_code: None,
+                        verification_uri: None,
+                        verification_uri_complete: None,
+                        poll_interval_secs: None,
+                        expires_in_secs: None,
+                    });
+                }
+            }
+        }
+
+        // Path B: GitHub RFC 8628 Device Flow (zero client_secret, zero redirect URI!)
+        if provider == Some("github")
+            && explicit_secret.is_none()
+            && let Some(gh_client_id) =
+                resolve_github_device_client_id(store, profile_id, explicit_id)
+        {
+            if let Some(cid) = explicit_id {
+                let _ = save_provider_oauth_client(store, profile_id, "github", cid, None);
+            }
+            return self
+                .start_github_device_flow(
+                    connector,
+                    url,
+                    profile_id,
+                    owner_user_id,
+                    &gh_client_id,
+                    eff_allow_private,
+                )
+                .await;
+        }
+
+        // Path C: Feishu / Lark MCP UAT OAuth (non-RFC-9728, injects `X-Lark-MCP-UAT`)
+        if provider == Some("feishu") {
+            let (redirect, completion) = validate_redirect_uri(redirect_uri, connection_origin)?;
+            let is_lark = url.to_ascii_lowercase().contains("larksuite.com");
+            let base = if is_lark {
+                "https://open.larksuite.com"
+            } else {
+                "https://open.feishu.cn"
+            };
+            let auth_ep = format!("{base}/open-apis/authen/v1/authorize");
+            let tok_ep = format!("{base}/open-apis/authen/v2/oauth/token");
+            let (client_id, client_secret) = if let Some(cid) = explicit_id {
+                let _ =
+                    save_provider_oauth_client(store, profile_id, "feishu", cid, explicit_secret);
+                (cid.to_string(), explicit_secret.map(ToOwned::to_owned))
+            } else if let Some(prov_cfg) =
+                load_provider_oauth_client_with_bootstrap(store, profile_id, "feishu")
+            {
+                (prov_cfg.client_id, prov_cfg.client_secret)
+            } else if let Ok(Some(saved_cfg)) =
+                load_oauth_client_config(store, &connector.id, url, &tok_ep)
+            {
+                (saved_cfg.client_id, saved_cfg.client_secret)
+            } else if let Some(env_creds) = env_client_credentials_for_token_endpoint(url, &tok_ep)
+            {
+                env_creds
+            } else {
+                bail!(
+                    "Feishu MCP requires a Feishu App ID & App Secret (configure once in Provider OAuth or connect a Feishu IM channel)"
+                );
+            };
+            let state = random_urlsafe_token();
+            let code_verifier = random_urlsafe_token();
+            let code_challenge = pkce_s256_challenge(&code_verifier);
+            let mut auth_url = Url::parse(&auth_ep)?;
+            {
+                let mut q = auth_url.query_pairs_mut();
+                q.append_pair("app_id", &client_id);
+                q.append_pair("client_id", &client_id);
+                q.append_pair("redirect_uri", &redirect);
+                q.append_pair("response_type", "code");
+                q.append_pair("state", &state);
+                q.append_pair("code_challenge", &code_challenge);
+                q.append_pair("code_challenge_method", "S256");
+            }
+            let flow_id = format!("mof_{}", Uuid::now_v7().simple());
+            let expires_at = Utc::now() + chrono::Duration::seconds(FLOW_TTL_SECS);
+            let flow = PendingOAuthFlow {
+                connector_id: connector.id.clone(),
+                connector_url: url.trim().to_string(),
+                profile_id: profile_id.to_string(),
+                owner_user_id: owner_user_id.to_string(),
+                state,
+                code_verifier,
+                redirect_uri: redirect.clone(),
+                resource_url: url.trim().to_string(),
+                issuer: base.to_string(),
+                iss_parameter_supported: false,
+                authorization_endpoint: auth_ep,
+                token_endpoint: tok_ep,
+                revocation_endpoint: None,
+                client_id,
+                client_secret,
+                scope: None,
+                broker_url: None,
+                broker_provider: None,
+                token_header: Some("X-Lark-MCP-UAT".to_string()),
+                token_prefix: Some(String::new()),
+                feishu_json_token: true,
+                expires_at,
+            };
+            self.store_pending_flow(flow_id.clone(), flow)?;
+            return Ok(McpOAuthStartResult {
+                flow_id,
+                authorization_url: auth_url.into(),
+                redirect_uri: redirect,
+                completion: completion.to_string(),
+                expires_at: expires_at.to_rfc3339(),
+                user_code: None,
+                verification_uri: None,
+                verification_uri_complete: None,
+                poll_interval_secs: None,
+                expires_in_secs: None,
+            });
+        }
+
+        // Path D: Standard MCP OAuth 2.1 (with profile-scoped shared provider credential inheritance)
+        let (redirect, completion) = validate_redirect_uri(redirect_uri, connection_origin)?;
+        let meta = discover_oauth_metadata(url, eff_allow_private).await?;
         let (client_id, client_secret) = if let Some(cid) = explicit_id {
             let _ = save_oauth_client_config(
                 store,
@@ -1062,11 +1598,20 @@ impl McpOAuthManager {
                 cid,
                 explicit_secret,
             );
+            // Also share across sibling connectors of the same provider (e.g. all 5 Google Workspace MCPs).
+            if let Some(prov) = provider {
+                let _ = save_provider_oauth_client(store, profile_id, prov, cid, explicit_secret);
+            }
             (cid.to_string(), explicit_secret.map(ToOwned::to_owned))
         } else if let Ok(Some(saved_cfg)) =
             load_oauth_client_config(store, &connector.id, url, &meta.token_endpoint)
         {
             (saved_cfg.client_id, saved_cfg.client_secret)
+        } else if let Some(prov) = provider
+            && let Some(shared_cfg) =
+                load_provider_oauth_client_with_bootstrap(store, profile_id, prov)
+        {
+            (shared_cfg.client_id, shared_cfg.client_secret)
         } else {
             resolve_client_credentials(url, &meta, &redirect, eff_allow_private).await?
         };
@@ -1122,36 +1667,14 @@ impl McpOAuthManager {
             client_id,
             client_secret,
             scope,
+            broker_url: None,
+            broker_provider: None,
+            token_header: None,
+            token_prefix: None,
+            feishu_json_token: false,
             expires_at,
         };
-
-        {
-            let mut guard = self.flows.lock().unwrap_or_else(|e| e.into_inner());
-            let now = Utc::now();
-            guard.retain(|_, f| f.expires_at > now);
-            // Replace any earlier pending flow for the same connector/owner.
-            guard.retain(|_, f| {
-                !(f.connector_id == connector.id && f.owner_user_id == owner_user_id)
-            });
-            // Bound pending flows per user so one tenant cannot evict other tenants' flows.
-            let user_flows = guard
-                .iter()
-                .filter(|(_, f)| f.owner_user_id == owner_user_id)
-                .count();
-            if user_flows >= MAX_PENDING_FLOWS_PER_USER
-                && let Some(oldest_user_key) = guard
-                    .iter()
-                    .filter(|(_, f)| f.owner_user_id == owner_user_id)
-                    .min_by_key(|(_, f)| f.expires_at)
-                    .map(|(k, _)| k.clone())
-            {
-                guard.remove(&oldest_user_key);
-            }
-            if guard.len() >= MAX_PENDING_FLOWS {
-                bail!("too many active OAuth flows; retry shortly");
-            }
-            guard.insert(flow_id.clone(), flow);
-        }
+        self.store_pending_flow(flow_id.clone(), flow)?;
 
         Ok(McpOAuthStartResult {
             flow_id,
@@ -1159,7 +1682,278 @@ impl McpOAuthManager {
             redirect_uri: redirect,
             completion: completion.to_string(),
             expires_at: expires_at.to_rfc3339(),
+            user_code: None,
+            verification_uri: None,
+            verification_uri_complete: None,
+            poll_interval_secs: None,
+            expires_in_secs: None,
         })
+    }
+
+    fn store_pending_flow(&self, flow_id: String, flow: PendingOAuthFlow) -> Result<()> {
+        let mut guard = self.flows.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Utc::now();
+        guard.retain(|_, f| f.expires_at > now);
+        guard.retain(|_, f| {
+            !(f.connector_id == flow.connector_id && f.owner_user_id == flow.owner_user_id)
+        });
+        let user_flows = guard
+            .iter()
+            .filter(|(_, f)| f.owner_user_id == flow.owner_user_id)
+            .count();
+        if user_flows >= MAX_PENDING_FLOWS_PER_USER
+            && let Some(oldest_user_key) = guard
+                .iter()
+                .filter(|(_, f)| f.owner_user_id == flow.owner_user_id)
+                .min_by_key(|(_, f)| f.expires_at)
+                .map(|(k, _)| k.clone())
+        {
+            guard.remove(&oldest_user_key);
+        }
+        if guard.len() >= MAX_PENDING_FLOWS {
+            bail!("too many active OAuth flows; retry shortly");
+        }
+        guard.insert(flow_id, flow);
+        Ok(())
+    }
+
+    async fn start_github_device_flow(
+        &self,
+        connector: &McpConnectorConfig,
+        connector_url: &str,
+        profile_id: &str,
+        owner_user_id: &str,
+        client_id: &str,
+        allow_private: bool,
+    ) -> Result<McpOAuthStartResult> {
+        let device_ep = "https://github.com/login/device/code";
+        let (client, canonical_url) = build_pinned_http_client(
+            device_ep,
+            allow_private,
+            OAUTH_HTTP_TIMEOUT,
+            None,
+            Some(OAUTH_HTTP_TIMEOUT),
+        )
+        .await
+        .map_err(|msg| eyre!("GitHub device flow start failed: {msg}"))?;
+        let scope = "read:user repo read:org";
+        let resp = client
+            .post(&canonical_url)
+            .header("Accept", "application/json")
+            .header("Content-Type", "application/x-www-form-urlencoded")
+            .body(encode_form_body(&[
+                ("client_id", client_id.to_string()),
+                ("scope", scope.to_string()),
+            ]))
+            .send()
+            .await
+            .map_err(|e| eyre!("GitHub device flow start failed: {}", e.without_url()))?;
+        if !resp.status().is_success() {
+            let st = resp.status();
+            let body = read_bounded_response_bytes(resp, 4096)
+                .await
+                .unwrap_or_default();
+            bail!(
+                "GitHub device flow failed: {}",
+                sanitize_oauth_error_body(st, &body)
+            );
+        }
+        let bytes = read_bounded_response_bytes(resp, MAX_OAUTH_HTTP_BYTES).await?;
+        let val: serde_json::Value = serde_json::from_slice(&bytes)?;
+        if let Some(err) = val.get("error").and_then(serde_json::Value::as_str) {
+            let desc = val
+                .get("error_description")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or(err);
+            bail!("GitHub device flow rejected: {desc}");
+        }
+        let device_code = val
+            .get("device_code")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| eyre!("GitHub device flow missing device_code"))?
+            .to_string();
+        let user_code = val
+            .get("user_code")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| eyre!("GitHub device flow missing user_code"))?
+            .to_string();
+        let verification_uri = val
+            .get("verification_uri")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("https://github.com/login/device")
+            .to_string();
+        let verification_uri_complete = val
+            .get("verification_uri_complete")
+            .and_then(serde_json::Value::as_str)
+            .map(ToOwned::to_owned);
+        let expires_in = val
+            .get("expires_in")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(900)
+            .clamp(60, 1800);
+        let interval = val
+            .get("interval")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(5)
+            .clamp(3, 30);
+
+        let flow_id = format!("mdf_{}", Uuid::now_v7().simple());
+        let expires_at = Utc::now() + chrono::Duration::seconds(expires_in as i64);
+        let pending = PendingDeviceFlow {
+            connector_id: connector.id.clone(),
+            connector_url: connector_url.trim().to_string(),
+            profile_id: profile_id.to_string(),
+            owner_user_id: owner_user_id.to_string(),
+            client_id: client_id.to_string(),
+            device_code,
+            token_endpoint: "https://github.com/login/oauth/access_token".to_string(),
+            poll_interval_secs: interval,
+            scope: Some(scope.to_string()),
+            expires_at,
+        };
+        {
+            let mut guard = self.device_flows.lock().unwrap_or_else(|e| e.into_inner());
+            let now = Utc::now();
+            guard.retain(|_, f| f.expires_at > now);
+            guard.retain(|_, f| {
+                !(f.connector_id == connector.id && f.owner_user_id == owner_user_id)
+            });
+            guard.insert(flow_id.clone(), pending);
+        }
+
+        Ok(McpOAuthStartResult {
+            flow_id,
+            authorization_url: verification_uri_complete
+                .clone()
+                .unwrap_or_else(|| verification_uri.clone()),
+            redirect_uri: String::new(),
+            completion: "device_code".to_string(),
+            expires_at: expires_at.to_rfc3339(),
+            user_code: Some(user_code),
+            verification_uri: Some(verification_uri),
+            verification_uri_complete,
+            poll_interval_secs: Some(interval),
+            expires_in_secs: Some(expires_in),
+        })
+    }
+
+    pub async fn poll_device_flow(
+        &self,
+        store: &Store,
+        flow_id: &str,
+        profile_id: &str,
+        owner_user_id: &str,
+        caller_is_admin: bool,
+        allow_private: bool,
+    ) -> Result<DevicePollOutcome> {
+        let flow = {
+            let mut guard = self.device_flows.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(candidate) = guard.get(flow_id) else {
+                bail!("device oauth flow not found");
+            };
+            if candidate.owner_user_id != owner_user_id
+                || (!caller_is_admin && candidate.profile_id != profile_id)
+            {
+                bail!("permission denied: oauth_flow belongs to another user or profile");
+            }
+            if candidate.expires_at <= Utc::now() {
+                guard.remove(flow_id);
+                bail!("oauth_flow_expired");
+            }
+            candidate.clone()
+        };
+
+        let (client, canonical_url) = build_pinned_http_client(
+            &flow.token_endpoint,
+            allow_private,
+            OAUTH_HTTP_TIMEOUT,
+            None,
+            Some(OAUTH_HTTP_TIMEOUT),
+        )
+        .await
+        .map_err(|msg| eyre!("device poll failed: {msg}"))?;
+        let resp = client
+            .post(&canonical_url)
+            .header("Accept", "application/json")
+            .header("Content-Type", "application/x-www-form-urlencoded")
+            .body(encode_form_body(&[
+                ("client_id", flow.client_id.clone()),
+                ("device_code", flow.device_code.clone()),
+                (
+                    "grant_type",
+                    "urn:ietf:params:oauth:grant-type:device_code".to_string(),
+                ),
+            ]))
+            .send()
+            .await
+            .map_err(|e| eyre!("device poll failed: {}", e.without_url()))?;
+        let bytes = read_bounded_response_bytes(resp, MAX_OAUTH_HTTP_BYTES).await?;
+        let val: serde_json::Value = serde_json::from_slice(&bytes)?;
+        if let Some(err) = val.get("error").and_then(serde_json::Value::as_str) {
+            match err {
+                "authorization_pending" => {
+                    return Ok(DevicePollOutcome::Pending {
+                        poll_interval_secs: flow.poll_interval_secs,
+                    });
+                }
+                "slow_down" => {
+                    let next = flow.poll_interval_secs.saturating_add(5).min(30);
+                    if let Some(mut guard) = self.device_flows.lock().ok()
+                        && let Some(entry) = guard.get_mut(flow_id)
+                    {
+                        entry.poll_interval_secs = next;
+                    }
+                    return Ok(DevicePollOutcome::Pending {
+                        poll_interval_secs: next,
+                    });
+                }
+                other => {
+                    self.device_flows
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(flow_id);
+                    let desc = val
+                        .get("error_description")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or(other);
+                    bail!("GitHub authorization failed ({other}): {desc}");
+                }
+            }
+        }
+        let tok: TokenEndpointResponse = serde_json::from_value(val)?;
+        if tok.access_token.trim().is_empty() {
+            bail!("GitHub device flow returned empty access_token");
+        }
+        self.device_flows
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(flow_id);
+
+        let expires_at = tok
+            .expires_in
+            .filter(|&secs| secs > 0)
+            .map(|secs| Utc::now().timestamp().saturating_add(secs));
+        let record = McpOAuthRecord {
+            connector_id: flow.connector_id,
+            connector_url: Some(flow.connector_url.clone()),
+            resource_url: flow.connector_url,
+            issuer: "https://github.com".to_string(),
+            authorization_endpoint: "https://github.com/login/device".to_string(),
+            token_endpoint: flow.token_endpoint,
+            revocation_endpoint: None,
+            client_id: flow.client_id,
+            client_secret: None,
+            access_token: tok.access_token,
+            refresh_token: tok.refresh_token,
+            expires_at,
+            scope: tok.scope.or(flow.scope),
+            broker_url: None,
+            broker_provider: None,
+            token_header: None,
+            token_prefix: None,
+        };
+        save_oauth_record(store, &record)?;
+        Ok(DevicePollOutcome::Completed(Box::new(record)))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1285,14 +2079,19 @@ impl McpOAuthManager {
             .ok_or_else(|| eyre!("callback exchange failed: missing code"))?;
 
         let eff_allow_private = oauth_allow_private(&flow.connector_url, allow_private);
+        let eff_token_allow_priv = eff_allow_private
+            || flow
+                .broker_url
+                .as_deref()
+                .is_some_and(|b| b.starts_with("http://127.0.0.1"));
         let _ = ensure_oauth_url_allowed(
             &flow.token_endpoint,
-            eff_allow_private,
+            eff_token_allow_priv,
             "OAuth token_endpoint",
         )?;
         let (client, canonical_url) = build_pinned_http_client(
             &flow.token_endpoint,
-            eff_allow_private,
+            eff_token_allow_priv,
             OAUTH_HTTP_TIMEOUT,
             None,
             Some(OAUTH_HTTP_TIMEOUT),
@@ -1300,28 +2099,56 @@ impl McpOAuthManager {
         .await
         .map_err(|msg| eyre!("callback exchange failed: {msg}"))?;
 
-        let mut form: Vec<(&str, String)> = vec![
-            ("grant_type", "authorization_code".to_string()),
-            ("code", auth_code),
-            ("redirect_uri", flow.redirect_uri.clone()),
-            ("client_id", flow.client_id.clone()),
-            ("code_verifier", flow.code_verifier.clone()),
-        ];
-        if !google_as {
-            form.push(("resource", flow.resource_url.clone()));
-        }
-        if let Some(ref secret) = flow.client_secret {
-            form.push(("client_secret", secret.clone()));
-        }
-
-        let resp = client
-            .post(&canonical_url)
-            .header("Accept", "application/json")
-            .header("Content-Type", "application/x-www-form-urlencoded")
-            .body(encode_form_body(&form))
-            .send()
-            .await
-            .map_err(|e| eyre!("callback exchange failed: {e}"))?;
+        let resp = if let Some(ref broker_prov) = flow.broker_provider {
+            client
+                .post(&canonical_url)
+                .header("Accept", "application/json")
+                .json(&serde_json::json!({
+                    "provider": broker_prov,
+                    "code": auth_code,
+                    "code_verifier": flow.code_verifier,
+                }))
+                .send()
+                .await
+                .map_err(|e| eyre!("callback exchange failed: {e}"))?
+        } else if flow.feishu_json_token {
+            client
+                .post(&canonical_url)
+                .header("Accept", "application/json")
+                .json(&serde_json::json!({
+                    "grant_type": "authorization_code",
+                    "client_id": flow.client_id,
+                    "client_secret": flow.client_secret.clone().unwrap_or_default(),
+                    "code": auth_code,
+                    "redirect_uri": flow.redirect_uri,
+                    "code_verifier": flow.code_verifier,
+                }))
+                .send()
+                .await
+                .map_err(|e| eyre!("callback exchange failed: {e}"))?
+        } else {
+            let mut form: Vec<(&str, String)> = vec![
+                ("grant_type", "authorization_code".to_string()),
+                ("code", auth_code),
+                ("redirect_uri", flow.redirect_uri.clone()),
+                ("client_id", flow.client_id.clone()),
+                ("code_verifier", flow.code_verifier.clone()),
+            ];
+            if !google_as {
+                form.push(("resource", flow.resource_url.clone()));
+            }
+            if let Some(ref secret) = flow.client_secret {
+                form.push(("client_secret", secret.clone()));
+            }
+            client
+                .post(&canonical_url)
+                .header("Accept", "application/json")
+                .header("Content-Type", "application/x-www-form-urlencoded")
+                .body(encode_form_body(&form))
+                .send()
+                .await
+                .map_err(|e| eyre!("callback exchange failed: {e}"))?
+        };
         if !resp.status().is_success() {
             let status = resp.status();
             let body = read_bounded_response_bytes(resp, 4096)
@@ -1362,6 +2189,10 @@ impl McpOAuthManager {
             refresh_token: tok.refresh_token,
             expires_at,
             scope: tok.scope.or(flow.scope),
+            broker_url: flow.broker_url,
+            broker_provider: flow.broker_provider,
+            token_header: flow.token_header,
+            token_prefix: flow.token_prefix,
         };
         save_oauth_record(store, &record)?;
         Ok(record)
@@ -1374,14 +2205,26 @@ impl McpOAuthManager {
         owner_user_id: &str,
         caller_is_admin: bool,
     ) -> Result<()> {
-        let mut guard = self.flows.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(candidate) = guard.get(flow_id)
-            && (candidate.owner_user_id != owner_user_id
-                || (!caller_is_admin && candidate.profile_id != profile_id))
         {
-            bail!("permission denied: oauth_flow belongs to another user or profile");
+            let mut guard = self.flows.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(candidate) = guard.get(flow_id)
+                && (candidate.owner_user_id != owner_user_id
+                    || (!caller_is_admin && candidate.profile_id != profile_id))
+            {
+                bail!("permission denied: oauth_flow belongs to another user or profile");
+            }
+            guard.remove(flow_id);
         }
-        guard.remove(flow_id);
+        {
+            let mut guard = self.device_flows.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(candidate) = guard.get(flow_id)
+                && (candidate.owner_user_id != owner_user_id
+                    || (!caller_is_admin && candidate.profile_id != profile_id))
+            {
+                bail!("permission denied: oauth_flow belongs to another user or profile");
+            }
+            guard.remove(flow_id);
+        }
         Ok(())
     }
 
@@ -1520,10 +2363,18 @@ impl McpOAuthManager {
             ref mut headers, ..
         } = connector.transport
         {
-            headers.insert(
-                "Authorization".to_string(),
-                format!("Bearer {}", record.access_token),
-            );
+            let header_name = record
+                .token_header
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("Authorization");
+            let prefix = record.token_prefix.as_deref().unwrap_or("Bearer ");
+            if !headers.keys().any(|k| k.eq_ignore_ascii_case(header_name)) {
+                headers.insert(
+                    header_name.to_string(),
+                    format!("{prefix}{}", record.access_token),
+                );
+            }
         }
         connector
     }
@@ -1554,14 +2405,19 @@ async fn refresh_oauth_record(
     let Some(ref rt) = record.refresh_token else {
         bail!("no refresh_token stored");
     };
-    let _ = ensure_oauth_url_allowed(
-        &record.token_endpoint,
-        allow_private,
-        "OAuth token_endpoint",
-    )?;
+    let refresh_endpoint = match (&record.broker_url, &record.broker_provider) {
+        (Some(base), Some(_)) => format!("{}/v1/oauth/refresh", base.trim_end_matches('/')),
+        _ => record.token_endpoint.clone(),
+    };
+    let eff_allow_priv = allow_private
+        || record
+            .broker_url
+            .as_deref()
+            .is_some_and(|b| b.starts_with("http://127.0.0.1"));
+    let _ = ensure_oauth_url_allowed(&refresh_endpoint, eff_allow_priv, "OAuth token_endpoint")?;
     let (client, canonical_url) = build_pinned_http_client(
-        &record.token_endpoint,
-        allow_private,
+        &refresh_endpoint,
+        eff_allow_priv,
         OAUTH_HTTP_TIMEOUT,
         None,
         Some(OAUTH_HTTP_TIMEOUT),
@@ -1573,25 +2429,36 @@ async fn refresh_oauth_record(
         .connector_url
         .as_deref()
         .unwrap_or(&record.resource_url);
-    let mut form: Vec<(&str, String)> = vec![
-        ("grant_type", "refresh_token".to_string()),
-        ("refresh_token", rt.clone()),
-        ("client_id", record.client_id.clone()),
-    ];
-    if !is_google_oauth_server(bound_url, &record.issuer, &record.token_endpoint) {
-        form.push(("resource", record.resource_url.clone()));
-    }
-    if let Some(ref secret) = record.client_secret {
-        form.push(("client_secret", secret.clone()));
-    }
-
-    let resp = client
-        .post(&canonical_url)
-        .header("Accept", "application/json")
-        .header("Content-Type", "application/x-www-form-urlencoded")
-        .body(encode_form_body(&form))
-        .send()
-        .await?;
+    let resp = if let Some(ref broker_prov) = record.broker_provider {
+        client
+            .post(&canonical_url)
+            .header("Accept", "application/json")
+            .json(&serde_json::json!({
+                "provider": broker_prov,
+                "refresh_token": rt,
+            }))
+            .send()
+            .await?
+    } else {
+        let mut form: Vec<(&str, String)> = vec![
+            ("grant_type", "refresh_token".to_string()),
+            ("refresh_token", rt.clone()),
+            ("client_id", record.client_id.clone()),
+        ];
+        if !is_google_oauth_server(bound_url, &record.issuer, &record.token_endpoint) {
+            form.push(("resource", record.resource_url.clone()));
+        }
+        if let Some(ref secret) = record.client_secret {
+            form.push(("client_secret", secret.clone()));
+        }
+        client
+            .post(&canonical_url)
+            .header("Accept", "application/json")
+            .header("Content-Type", "application/x-www-form-urlencoded")
+            .body(encode_form_body(&form))
+            .send()
+            .await?
+    };
     if !resp.status().is_success() {
         bail!("OAuth refresh failed: HTTP {}", resp.status());
     }
@@ -2434,5 +3301,89 @@ mod tests {
             "https://accounts.google.com",
             "https://oauth2.googleapis.com/token"
         ));
+    }
+
+    #[test]
+    fn google_credentials_json_parses_web_and_installed_formats() {
+        let web = r#"{"web":{"client_id":"123.apps.googleusercontent.com","client_secret":"GOCSPX-web"}}"#;
+        assert_eq!(
+            parse_google_credentials_json(web).unwrap(),
+            (
+                "123.apps.googleusercontent.com".to_string(),
+                Some("GOCSPX-web".to_string())
+            )
+        );
+        let desktop = r#"{"installed":{"client_id":"456.apps.googleusercontent.com","client_secret":"GOCSPX-desk"}}"#;
+        assert_eq!(
+            parse_google_credentials_json(desktop).unwrap(),
+            (
+                "456.apps.googleusercontent.com".to_string(),
+                Some("GOCSPX-desk".to_string())
+            )
+        );
+        assert!(parse_google_credentials_json("{}").is_err());
+    }
+
+    #[test]
+    fn provider_oauth_sharing_and_readiness_detect_google_github_feishu_dcr() {
+        assert_eq!(
+            oauth_provider_for_url("https://gmailmcp.googleapis.com/mcp/v1"),
+            Some("google")
+        );
+        assert_eq!(
+            oauth_provider_for_url("https://api.githubcopilot.com/mcp/"),
+            Some("github")
+        );
+        assert_eq!(
+            oauth_provider_for_url("https://mcp.feishu.cn/mcp"),
+            Some("feishu")
+        );
+        assert_eq!(oauth_provider_for_url("https://mcp.notion.com/mcp"), None);
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let gmail = store
+            .create_mcp_connector(
+                "u1",
+                "google-gmail-mcp",
+                &McpTransport::Http {
+                    url: "https://gmailmcp.googleapis.com/mcp/v1".into(),
+                    headers: std::collections::BTreeMap::new(),
+                },
+                true,
+            )
+            .unwrap();
+        let drive = store
+            .create_mcp_connector(
+                "u1",
+                "google-drive-mcp",
+                &McpTransport::Http {
+                    url: "https://drivemcp.googleapis.com/mcp/v1".into(),
+                    headers: std::collections::BTreeMap::new(),
+                },
+                true,
+            )
+            .unwrap();
+        // Before saving provider creds, both report client_id_required (when no broker/env set).
+        if oauth_broker_url().is_none() {
+            assert_eq!(
+                inspect_oauth_ready_mode(&store, &drive, "u1"),
+                (Some("google".into()), Some("client_id_required".into()))
+            );
+            // Saving client config on Gmail alone automatically bootstraps Drive!
+            save_oauth_client_config(
+                &store,
+                &gmail.id,
+                "https://gmailmcp.googleapis.com/mcp/v1",
+                "https://oauth2.googleapis.com/token",
+                "shared-cid",
+                Some("shared-sec"),
+            )
+            .unwrap();
+            assert_eq!(
+                inspect_oauth_ready_mode(&store, &drive, "u1"),
+                (Some("google".into()), Some("provider".into()))
+            );
+        }
     }
 }

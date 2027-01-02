@@ -788,8 +788,7 @@ async fn handle_feishu_webhook(
     }
 
     if let Some(action) = feishu::parse_feishu_card_action(&payload) {
-        let card_resp =
-            crate::approval::handle_feishu_card_action(&state, &cfg.id, action).await;
+        let card_resp = crate::approval::handle_feishu_card_action(&state, &cfg.id, action).await;
         return Ok(Json(card_resp).into_response());
     }
 

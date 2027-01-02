@@ -1064,7 +1064,9 @@ pub struct FeishuCardAction {
 
 /// Parse Feishu Card JSON 2.0 `card.action.trigger` callback payload (WS or HTTP webhook).
 pub fn parse_feishu_card_action(payload: &Value) -> Option<FeishuCardAction> {
-    let event_type = payload.pointer("/header/event_type").and_then(Value::as_str);
+    let event_type = payload
+        .pointer("/header/event_type")
+        .and_then(Value::as_str);
     if event_type != Some("card.action.trigger") {
         return None;
     }
@@ -1220,8 +1222,16 @@ pub async fn send_feishu_approval_card(
     let (client, base) = build_safe_im_client(&raw_base, allow_private, OUTBOUND_TIMEOUT).await?;
     let token = get_tenant_access_token(&client, &base, cfg).await?;
     let card = build_feishu_approval_card(approval, goal_title, None);
-    post_feishu_message(&client, &base, &token, chat_id, None, "interactive", &card.to_string())
-        .await
+    post_feishu_message(
+        &client,
+        &base,
+        &token,
+        chat_id,
+        None,
+        "interactive",
+        &card.to_string(),
+    )
+    .await
 }
 
 pub async fn patch_feishu_card(

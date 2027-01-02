@@ -816,8 +816,7 @@ impl Agent {
             && active_mcp.eligible_count(active_tools, &self.config.disabled_tools)
                 > MCP_DEFER_THRESHOLD;
         if mcp_deferred {
-            let catalog =
-                active_mcp.catalog_summary(active_tools, &self.config.disabled_tools);
+            let catalog = active_mcp.catalog_summary(active_tools, &self.config.disabled_tools);
             if !catalog.is_empty() {
                 if !session_instructions.is_empty() {
                     session_instructions.push_str("\n\n");
@@ -1353,7 +1352,8 @@ impl Tools for McpTools<'_> {
         if self.deferred && name == "tool_search" {
             return true;
         }
-        self.mcp.has_eligible_tool(name, self.allowed, self.disabled)
+        self.mcp
+            .has_eligible_tool(name, self.allowed, self.disabled)
     }
 
     fn read_only(&self, call: &ToolCall) -> bool {
@@ -1384,14 +1384,9 @@ impl Tools for McpTools<'_> {
                 .and_then(Value::as_u64)
                 .map(|v| v as usize)
                 .unwrap_or(10);
-            let matched = self.mcp.search(
-                query,
-                server,
-                &names,
-                limit,
-                self.allowed,
-                self.disabled,
-            );
+            let matched =
+                self.mcp
+                    .search(query, server, &names, limit, self.allowed, self.disabled);
             if matched.is_empty() {
                 return Output::ok(
                     "No matching MCP tools found. Try broader keywords or specify `server` from `<mcp-tools>`.",
@@ -1410,12 +1405,7 @@ impl Tools for McpTools<'_> {
                 matched.len()
             )];
             for spec in matched {
-                let first_line = spec
-                    .description
-                    .lines()
-                    .next()
-                    .unwrap_or("")
-                    .trim();
+                let first_line = spec.description.lines().next().unwrap_or("").trim();
                 let short_desc: String = first_line.chars().take(160).collect();
                 if short_desc.is_empty() {
                     lines.push(format!("- `{}`", spec.name));
