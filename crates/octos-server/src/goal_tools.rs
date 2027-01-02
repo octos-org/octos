@@ -10,8 +10,8 @@ use async_trait::async_trait;
 use chrono::{Local, Utc};
 use octos_harness::{Block, Output, ToolCall, ToolSpec, Tools};
 use octos_ui_protocol::{
-    GoalCreateParams, GoalIdParams, GoalListParams, GoalRecord, GoalStatus, GoalUpdateParams,
-    PermissionProfile, UserRole,
+    GoalCreateParams, GoalIdParams, GoalListParams, GoalRecord, GoalStatus, GoalTrigger,
+    GoalUpdateParams, PermissionProfile, UserRole,
 };
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
@@ -217,7 +217,11 @@ impl Tools for GoalTools {
                     "prompt": { "type": "string", "description": "Self-contained instructions executed on each scheduled run" },
                     "cron_expr": { "type": "string", "description": "Optional 5-field cron expression (min hour dom month dow) in `timezone` (or UTC if omitted), e.g. '20 10 * * *' with timezone 'America/Los_Angeles'" },
                     "timezone": { "type": "string", "description": "Optional IANA timezone for cron_expr (e.g. 'America/Los_Angeles', 'Asia/Shanghai', 'UTC'). Automatically handles DST." },
-                    "interval_minutes": { "type": "integer", "minimum": 1, "description": "Optional fixed interval in minutes (alternative to cron_expr)" },
+                    "interval_minutes": { "type": "integer", "minimum": 1, "description": "Optional fixed interval in minutes (alternative to cron_expr, or polling cadence for mcp_poll/calendar_upcoming triggers)" },
+                    "trigger": {
+                        "type": "object",
+                        "description": "Optional event-driven proactive trigger. Supported kinds: `{ \"kind\": \"mcp_poll\", \"connector_id\": \"google-gmail-mcp\", \"tool_name\": \"list_messages\", \"arguments\": {...}, \"match_contains\": \"...\" }`, `{ \"kind\": \"calendar_upcoming\", \"connector_id\": \"google-calendar-mcp\", \"lead_mins\": 15 }`, `{ \"kind\": \"im_event\", \"channel_id\": \"...\", \"on_mention\": true, \"keywords\": [\"告警\"] }`, `{ \"kind\": \"webhook\", \"provider\": \"github\", \"event_filter\": [\"workflow_run.failure\"] }`, or `{ \"kind\": \"run_at\", \"at_ms\": 1790000000000 }`."
+                    },
                     "max_turns": { "type": "integer", "minimum": 1, "description": "Maximum number of scheduled runs before completion (default 10; use e.g. 365 for recurring daily jobs)" },
                     "deliver_to_im": { "type": "boolean", "description": "Whether to deliver results to the current IM conversation (defaults to true in IM chats, false in Web chat unless delivery_channel_id is provided)" },
                     "delivery_channel_id": { "type": "string", "description": "Optional explicit IM channel ID (from goal_list) to push results to" },
@@ -245,6 +249,7 @@ impl Tools for GoalTools {
                     "cron_expr": { "type": "string", "description": "New 5-field cron expression (empty string clears cron)" },
                     "timezone": { "type": "string", "description": "New IANA timezone name (e.g. 'America/Los_Angeles', empty string clears to UTC)" },
                     "interval_minutes": { "type": "integer", "minimum": 0, "description": "New interval in minutes (0 clears interval)" },
+                    "trigger": { "description": "Optional updated proactive trigger object (or null to clear trigger)" },
                     "max_turns": { "type": "integer", "minimum": 1 },
                     "delivery_channel_id": { "type": "string", "description": "New IM channel ID (empty string disables IM delivery)" },
                     "delivery_chat_id": { "type": "string", "description": "New IM chat ID (empty string uses latest active chat)" }
@@ -402,6 +407,13 @@ impl Tools for GoalTools {
                     .ok()
                     .flatten()
                     .and_then(|s| s.team_workspace_id);
+                let trigger: Option<GoalTrigger> = match call.arguments.get("trigger") {
+                    None | Some(Value::Null) => None,
+                    Some(val) => match serde_json::from_value::<GoalTrigger>(val.clone()) {
+                        Ok(tr) => Some(tr),
+                        Err(e) => return json_err(format!("invalid trigger: {e}")),
+                    },
+                };
                 let params = GoalCreateParams {
                     title: title.to_string(),
                     prompt: prompt.to_string(),
@@ -417,6 +429,7 @@ impl Tools for GoalTools {
                     interval_secs,
                     cron_expr,
                     timezone,
+                    trigger,
                     delivery_channel_id,
                     delivery_chat_id,
                 };
@@ -520,6 +533,14 @@ impl Tools for GoalTools {
                         .map(ToOwned::to_owned)
                 });
 
+                let trigger: Option<Option<GoalTrigger>> = match call.arguments.get("trigger") {
+                    None => None,
+                    Some(Value::Null) => Some(None),
+                    Some(val) => match serde_json::from_value::<GoalTrigger>(val.clone()) {
+                        Ok(tr) => Some(Some(tr)),
+                        Err(e) => return json_err(format!("invalid trigger: {e}")),
+                    },
+                };
                 let params = GoalUpdateParams {
                     goal_id: goal_id.to_string(),
                     title: str_arg(&call.arguments, "title").map(ToOwned::to_owned),
@@ -529,6 +550,7 @@ impl Tools for GoalTools {
                     interval_secs,
                     cron_expr,
                     timezone,
+                    trigger,
                     delivery_channel_id,
                     delivery_chat_id,
                 };

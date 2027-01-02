@@ -582,7 +582,7 @@ impl McpManager {
     }
 
     /// Invoke a connected MCP tool directly and parse its first text payload as JSON.
-    pub(crate) async fn call_json(
+    pub async fn call_json(
         &self,
         local_name: &str,
         arguments: serde_json::Value,

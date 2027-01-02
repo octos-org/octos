@@ -9,6 +9,7 @@ pub mod ext;
 pub mod files;
 pub mod goal;
 pub mod goal_tools;
+pub mod goal_trigger;
 pub mod harness_backend;
 pub mod hub;
 pub mod im;
@@ -217,6 +218,11 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route(
             "/api/im/webhook/{id}/{secret}",
             get(im::webhook_verify).post(im::webhook_inbound),
+        )
+        // Public signed Goal trigger webhooks (GitHub / generic proactive event triggers)
+        .route(
+            "/api/goals/webhook/{goal_id}/{secret}",
+            post(goal_trigger::handle_goal_webhook),
         );
 
     let protected_routes = Router::new()

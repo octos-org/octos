@@ -3,7 +3,9 @@
 use chrono::{Datelike, Duration, Timelike};
 use chrono_tz::Tz;
 use eyre::{Result, bail};
-use octos_ui_protocol::{GoalDeliverableRecord, GoalRecord, GoalRunRecord, GoalStatus};
+use octos_ui_protocol::{
+    GoalDeliverableRecord, GoalRecord, GoalRunRecord, GoalStatus, GoalTrigger,
+};
 use rusqlite::{OptionalExtension, params};
 use uuid::Uuid;
 
@@ -20,6 +22,7 @@ pub struct GoalPatch<'a> {
     pub interval_secs: Option<Option<u64>>,
     pub cron_expr: Option<Option<&'a str>>,
     pub timezone: Option<Option<&'a str>>,
+    pub trigger: Option<Option<&'a GoalTrigger>>,
     pub delivery_channel_id: Option<Option<&'a str>>,
     pub delivery_chat_id: Option<Option<&'a str>>,
 }
@@ -217,6 +220,11 @@ fn row_to_goal(row: &rusqlite::Row<'_>) -> rusqlite::Result<GoalRecord> {
     let status_raw: String = row.get(5)?;
     let (max_t, run_t, iv): (i64, i64, Option<i64>) = (row.get(7)?, row.get(8)?, row.get(9)?);
     let last_run_ms: Option<i64> = row.get(18)?;
+    let trigger_raw: Option<String> = row.get(21)?;
+    let trigger: Option<GoalTrigger> = trigger_raw
+        .as_deref()
+        .and_then(|raw| serde_json::from_str(raw).ok());
+    let last_checked_ms: Option<i64> = row.get(22)?;
     Ok(GoalRecord {
         id: row.get(0)?,
         profile_id: row.get(1)?,
@@ -230,6 +238,8 @@ fn row_to_goal(row: &rusqlite::Row<'_>) -> rusqlite::Result<GoalRecord> {
         interval_secs: iv.and_then(|v| (v >= 0).then_some(v as u64)),
         cron_expr: row.get(10)?,
         timezone: row.get(17)?,
+        trigger,
+        last_checked_at: last_checked_ms.map(ms_to_utc),
         delivery_channel_id: row.get(15)?,
         delivery_chat_id: row.get(16)?,
         last_summary: row.get(11)?,
@@ -269,7 +279,8 @@ fn row_to_goal_run(row: &rusqlite::Row<'_>) -> rusqlite::Result<GoalRunRecord> {
 const COLS: &str = "id, profile_id, workspace_root, title, prompt, status, session_id, \
     max_turns, turns_run, interval_secs, cron_expr, last_summary, last_error, \
     created_at_ms, updated_at_ms, delivery_channel_id, delivery_chat_id, \
-    timezone, last_run_at_ms, last_delivery_status, last_delivery_error";
+    timezone, last_run_at_ms, last_delivery_status, last_delivery_error, \
+    trigger_json, last_checked_at_ms";
 
 const RUN_COLS: &str = "id, goal_id, turn_id, turn_number, status, started_at_ms, finished_at_ms, \
     summary, output_text, error, delivery_status, delivery_error, deliverables_json";
@@ -290,12 +301,45 @@ impl Store {
         delivery_channel_id: Option<&str>,
         delivery_chat_id: Option<&str>,
     ) -> Result<GoalRecord> {
+        self.create_goal_with_trigger(
+            profile_id,
+            workspace_root,
+            title,
+            prompt,
+            session_id,
+            max_turns,
+            interval_secs,
+            cron_expr,
+            timezone,
+            None,
+            delivery_channel_id,
+            delivery_chat_id,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_goal_with_trigger(
+        &self,
+        profile_id: &str,
+        workspace_root: &str,
+        title: &str,
+        prompt: &str,
+        session_id: &str,
+        max_turns: Option<u32>,
+        interval_secs: Option<u64>,
+        cron_expr: Option<&str>,
+        timezone: Option<&str>,
+        trigger: Option<&GoalTrigger>,
+        delivery_channel_id: Option<&str>,
+        delivery_chat_id: Option<&str>,
+    ) -> Result<GoalRecord> {
         let (title, prompt) = (title.trim(), prompt.trim());
         if title.is_empty() || prompt.is_empty() {
             bail!("goal title and prompt must not be empty");
         }
         let cron_clean = clean_cron(cron_expr)?;
         let tz_clean = clean_timezone(timezone)?;
+        let trigger_json = trigger.map(serde_json::to_string).transpose()?;
         let delivery_channel = clean_opt(delivery_channel_id);
         let delivery_chat = delivery_channel
             .as_ref()
@@ -307,8 +351,9 @@ impl Store {
             "INSERT INTO goals (id, profile_id, workspace_root, title, prompt, status, session_id,
                 max_turns, turns_run, interval_secs, cron_expr, timezone, last_summary, last_error,
                 last_run_at_ms, last_delivery_status, last_delivery_error, created_at_ms,
-                updated_at_ms, delivery_channel_id, delivery_chat_id)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,0,?9,?10,?11,NULL,NULL,NULL,NULL,NULL,?12,?12,?13,?14)",
+                updated_at_ms, delivery_channel_id, delivery_chat_id, trigger_json,
+                trigger_cursor, last_checked_at_ms)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,0,?9,?10,?11,NULL,NULL,NULL,NULL,NULL,?12,?12,?13,?14,?15,NULL,NULL)",
             params![
                 &id,
                 profile_id,
@@ -324,6 +369,7 @@ impl Store {
                 now,
                 delivery_channel.as_deref(),
                 delivery_chat.as_deref(),
+                trigger_json.as_deref(),
             ],
         )?;
         Ok(GoalRecord {
@@ -339,6 +385,8 @@ impl Store {
             interval_secs: interval.map(|v| v as u64),
             cron_expr: cron_clean,
             timezone: tz_clean,
+            trigger: trigger.cloned(),
+            last_checked_at: None,
             delivery_channel_id: delivery_channel,
             delivery_chat_id: delivery_chat,
             last_summary: None,
@@ -400,13 +448,14 @@ impl Store {
             .map_err(Into::into)
     }
 
-    /// Return active goals with remaining turns that are due by `interval_secs` or `cron_expr`.
+    /// Return active goals with remaining turns that are due by `interval_secs`,
+    /// `cron_expr`, poll-based `trigger` (`mcp_poll` / `calendar_upcoming`), or `run_at`.
     pub fn list_due_active_goals(&self, now_ms_val: i64) -> Result<Vec<GoalRecord>> {
         let sql = format!(
             "SELECT {COLS} FROM goals
              WHERE status = 'active' AND turns_run < max_turns
-               AND (interval_secs IS NOT NULL OR cron_expr IS NOT NULL)
-             ORDER BY COALESCE(last_run_at_ms, 0) ASC, created_at_ms ASC"
+               AND (interval_secs IS NOT NULL OR cron_expr IS NOT NULL OR trigger_json IS NOT NULL)
+             ORDER BY COALESCE(last_checked_at_ms, last_run_at_ms, 0) ASC, created_at_ms ASC"
         );
         let conn = self.read_conn();
         let mut stmt = conn.prepare(&sql)?;
@@ -414,14 +463,86 @@ impl Store {
         let mut out = Vec::new();
         for row in rows {
             let goal = row?;
-            let last_run = goal.last_run_at.map(|dt| dt.timestamp_millis());
-            let iv_due = goal.interval_secs.is_some_and(|s| {
-                last_run.is_none_or(|prev| now_ms_val - prev >= (s as i64) * 1000)
-            });
-            let cr_due = goal.cron_expr.as_deref().is_some_and(|e| {
-                cron_is_due_in_tz(e, goal.timezone.as_deref(), last_run, now_ms_val)
-            });
-            if iv_due || cr_due {
+            let due = match &goal.trigger {
+                Some(GoalTrigger::McpPoll { .. } | GoalTrigger::CalendarUpcoming { .. }) => {
+                    let poll_secs = goal.interval_secs.unwrap_or(300).max(30);
+                    let last_check = goal.last_checked_at.map(|dt| dt.timestamp_millis());
+                    last_check.is_none_or(|prev| now_ms_val - prev >= (poll_secs as i64) * 1000)
+                }
+                Some(GoalTrigger::RunAt { at_ms }) => goal.turns_run == 0 && now_ms_val >= *at_ms,
+                Some(GoalTrigger::ImEvent { .. } | GoalTrigger::Webhook { .. }) => {
+                    // Push-driven triggers do not poll unless an explicit cron schedule is also set.
+                    let last_run = goal.last_run_at.map(|dt| dt.timestamp_millis());
+                    goal.cron_expr.as_deref().is_some_and(|e| {
+                        cron_is_due_in_tz(e, goal.timezone.as_deref(), last_run, now_ms_val)
+                    })
+                }
+                None => {
+                    let last_run = goal.last_run_at.map(|dt| dt.timestamp_millis());
+                    let iv_due = goal.interval_secs.is_some_and(|s| {
+                        last_run.is_none_or(|prev| now_ms_val - prev >= (s as i64) * 1000)
+                    });
+                    let cr_due = goal.cron_expr.as_deref().is_some_and(|e| {
+                        cron_is_due_in_tz(e, goal.timezone.as_deref(), last_run, now_ms_val)
+                    });
+                    iv_due || cr_due
+                }
+            };
+            if due {
+                out.push(goal);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn get_goal_trigger_cursor(&self, goal_id: &str) -> Result<Option<String>> {
+        Ok(self
+            .read_conn()
+            .query_row(
+                "SELECT trigger_cursor FROM goals WHERE id = ?1",
+                params![goal_id],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten())
+    }
+
+    pub fn record_goal_trigger_check(
+        &self,
+        goal_id: &str,
+        checked_at_ms: i64,
+        cursor: Option<&str>,
+    ) -> Result<()> {
+        if let Some(c) = cursor {
+            self.lock_conn().execute(
+                "UPDATE goals SET last_checked_at_ms = ?1, trigger_cursor = ?2 WHERE id = ?3",
+                params![checked_at_ms, c, goal_id],
+            )?;
+        } else {
+            self.lock_conn().execute(
+                "UPDATE goals SET last_checked_at_ms = ?1 WHERE id = ?2",
+                params![checked_at_ms, goal_id],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Return all active goals with an `im_event` trigger matching `channel_id`.
+    pub fn list_active_im_event_goals(&self, channel_id: &str) -> Result<Vec<GoalRecord>> {
+        let sql = format!(
+            "SELECT {COLS} FROM goals
+             WHERE status = 'active' AND turns_run < max_turns AND trigger_json IS NOT NULL"
+        );
+        let conn = self.read_conn();
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map([], row_to_goal)?;
+        let mut out = Vec::new();
+        for row in rows {
+            let goal = row?;
+            if matches!(
+                &goal.trigger,
+                Some(GoalTrigger::ImEvent { channel_id: cid, .. }) if cid == channel_id
+            ) {
                 out.push(goal);
             }
         }
@@ -464,6 +585,14 @@ impl Store {
         if let Some(tz) = patch.timezone {
             cur.timezone = clean_timezone(tz)?;
         }
+        let mut reset_cursor = false;
+        if let Some(tr) = patch.trigger {
+            let next = tr.cloned();
+            if next != cur.trigger {
+                cur.trigger = next;
+                reset_cursor = true;
+            }
+        }
         if let Some(ch) = patch.delivery_channel_id {
             cur.delivery_channel_id = clean_opt(ch);
             if cur.delivery_channel_id.is_none() {
@@ -477,26 +606,53 @@ impl Store {
                 None
             };
         }
+        let trigger_json = cur.trigger.as_ref().map(serde_json::to_string).transpose()?;
         let now = now_ms();
-        self.lock_conn().execute(
-            "UPDATE goals SET title=?1, prompt=?2, status=?3, max_turns=?4,
-             interval_secs=?5, cron_expr=?6, timezone=?7, last_error=?8, updated_at_ms=?9,
-             delivery_channel_id=?10, delivery_chat_id=?11 WHERE id=?12",
-            params![
-                &cur.title,
-                &cur.prompt,
-                cur.status.as_str(),
-                cur.max_turns as i64,
-                cur.interval_secs.map(|v| v as i64),
-                cur.cron_expr.as_deref(),
-                cur.timezone.as_deref(),
-                cur.last_error.as_deref(),
-                now,
-                cur.delivery_channel_id.as_deref(),
-                cur.delivery_chat_id.as_deref(),
-                goal_id
-            ],
-        )?;
+        if reset_cursor {
+            self.lock_conn().execute(
+                "UPDATE goals SET title=?1, prompt=?2, status=?3, max_turns=?4,
+                 interval_secs=?5, cron_expr=?6, timezone=?7, last_error=?8, updated_at_ms=?9,
+                 delivery_channel_id=?10, delivery_chat_id=?11, trigger_json=?12,
+                 trigger_cursor=NULL, last_checked_at_ms=NULL WHERE id=?13",
+                params![
+                    &cur.title,
+                    &cur.prompt,
+                    cur.status.as_str(),
+                    cur.max_turns as i64,
+                    cur.interval_secs.map(|v| v as i64),
+                    cur.cron_expr.as_deref(),
+                    cur.timezone.as_deref(),
+                    cur.last_error.as_deref(),
+                    now,
+                    cur.delivery_channel_id.as_deref(),
+                    cur.delivery_chat_id.as_deref(),
+                    trigger_json.as_deref(),
+                    goal_id
+                ],
+            )?;
+            cur.last_checked_at = None;
+        } else {
+            self.lock_conn().execute(
+                "UPDATE goals SET title=?1, prompt=?2, status=?3, max_turns=?4,
+                 interval_secs=?5, cron_expr=?6, timezone=?7, last_error=?8, updated_at_ms=?9,
+                 delivery_channel_id=?10, delivery_chat_id=?11, trigger_json=?12 WHERE id=?13",
+                params![
+                    &cur.title,
+                    &cur.prompt,
+                    cur.status.as_str(),
+                    cur.max_turns as i64,
+                    cur.interval_secs.map(|v| v as i64),
+                    cur.cron_expr.as_deref(),
+                    cur.timezone.as_deref(),
+                    cur.last_error.as_deref(),
+                    now,
+                    cur.delivery_channel_id.as_deref(),
+                    cur.delivery_chat_id.as_deref(),
+                    trigger_json.as_deref(),
+                    goal_id
+                ],
+            )?;
+        }
         cur.updated_at = ms_to_utc(now);
         Ok(Some(cur))
     }

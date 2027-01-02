@@ -370,7 +370,10 @@ fn run_migrations(conn: &Connection) -> Result<()> {
             created_at_ms INTEGER NOT NULL,
             updated_at_ms INTEGER NOT NULL,
             delivery_channel_id TEXT,
-            delivery_chat_id TEXT
+            delivery_chat_id TEXT,
+            trigger_json TEXT,
+            trigger_cursor TEXT,
+            last_checked_at_ms INTEGER
         );
 
         CREATE TABLE IF NOT EXISTS goal_runs (
@@ -577,6 +580,9 @@ fn run_migrations(conn: &Connection) -> Result<()> {
     ensure_column(conn, "goals", "timezone", "TEXT")?;
     ensure_column(conn, "goals", "last_delivery_status", "TEXT")?;
     ensure_column(conn, "goals", "last_delivery_error", "TEXT")?;
+    ensure_column(conn, "goals", "trigger_json", "TEXT")?;
+    ensure_column(conn, "goals", "trigger_cursor", "TEXT")?;
+    ensure_column(conn, "goals", "last_checked_at_ms", "INTEGER")?;
     Ok(())
 }
 

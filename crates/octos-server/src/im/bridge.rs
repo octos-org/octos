@@ -410,9 +410,6 @@ pub async fn dispatch_inbound_message(
     if !cfg.enabled {
         return Ok(None);
     }
-    if msg.is_group && cfg.require_mention_in_groups && !msg.mentioned_bot {
-        return Ok(None);
-    }
     if !cfg.allowed_senders.is_empty()
         && !cfg
             .allowed_senders
@@ -436,6 +433,14 @@ pub async fn dispatch_inbound_message(
         msg.sender_name.as_deref(),
         msg.context_token.as_deref(),
     );
+
+    // Fire any proactive `ImEvent` goal watchers (e.g. group keyword / `@` monitor)
+    // before group-mention gating so passive watchers work without replying in-channel.
+    crate::goal_trigger::dispatch_im_event_triggers(state, &cfg, &msg);
+
+    if msg.is_group && cfg.require_mention_in_groups && !msg.mentioned_bot {
+        return Ok(None);
+    }
 
     let (owner_record, owner_is_admin, denied_reason) = check_channel_owner_access(state, &cfg)?;
     if let Some(reason) = denied_reason {

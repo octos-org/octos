@@ -235,7 +235,22 @@ async fn handle_socket(
 ) {
     let (mut ws_tx, mut ws_rx) = socket.split();
     let (out_tx, mut out_rx) = mpsc::channel::<String>(256);
-    let subscribed_sessions: Arc<RwLock<HashSet<String>>> = Arc::new(RwLock::new(HashSet::new()));
+    let subscribed_sessions: Arc<RwLock<HashSet<String>>> = {
+        let mut initial = HashSet::new();
+        // Auto-subscribe authenticated Web clients to their active goals' sessions so
+        // proactive trigger notifications & approval prompts arrive even before opening GoalsPage.
+        if let Ok(goals) = state.store.list_goals(Some(&identity.user.id), None) {
+            for g in goals {
+                if matches!(
+                    state.store.get_session(&g.session_id),
+                    Ok(Some(sess)) if crate::rpc::authorize_session_read(&state, &identity, &sess).is_ok()
+                ) {
+                    initial.insert(g.session_id);
+                }
+            }
+        }
+        Arc::new(RwLock::new(initial))
+    };
     let connection_id = format!("ws_{}", uuid::Uuid::now_v7().simple());
     let (direct_tx, mut direct_rx) =
         mpsc::unbounded_channel::<RpcNotification<serde_json::Value>>();
